@@ -26,7 +26,7 @@ public:
     ~PlanningPanel();
 
     std::string getName() const override { return "Planning"; }
-    void update() override {}
+    void update() override;
     void render() override;
 
 private:
@@ -46,6 +46,7 @@ private:
         float collimator = static_cast<float>(ArcSpec{}.collimatorAngle);
     };
     std::vector<ArcUi> m_arcs{ArcUi{}};
+    int m_arcCtxRow = -1; // row targeted by the open right-click menu
     float m_optSpacing = static_cast<float>(VmatSettings{}.optimizationSpacingDeg);   // degrees per arc sector
     float m_cpSpacing = static_cast<float>(VmatSettings{}.controlPointSpacingDeg);    // degrees per control point
 

@@ -7,6 +7,7 @@
 #include "dose/FluenceDoseOperator.hpp"
 #include "utils/Logger.hpp"
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <cmath>
 #include <sstream>
 
@@ -46,7 +47,7 @@ PlanningPanel::PlanningPanel(GuiAppState& state) : m_state(state) {
 void PlanningPanel::renderImportedPlan() {
     const ImportedPlan* imported = m_state.patientData->getImportedPlan();
     if (!imported || imported->beams.empty()) return;
-    if (!ImGui::CollapsingHeader("Imported RTPLAN", ImGuiTreeNodeFlags_DefaultOpen)) return;
+    if (!layout::accentHeader("Imported RTPLAN", ImGuiTreeNodeFlags_DefaultOpen)) return;
     ImGui::Indent();
 
     double totalMu = 0.0;
@@ -129,6 +130,23 @@ PlanningPanel::~PlanningPanel() {
     if (m_dijThread.joinable()) m_dijThread.join();
 }
 
+void PlanningPanel::update() {
+    if (m_isGeneratingStf && m_stfGenerationDone.exchange(false)) {
+        if (m_stfThread.joinable()) m_stfThread.join();
+        m_isGeneratingStf = false;
+        m_state.taskRunning = false;
+        m_state.workingPlan = m_state.plan;
+    }
+
+    if (m_isCalculatingDij && m_dijCalcDone.exchange(false)) {
+        if (m_dijThread.joinable()) m_dijThread.join();
+        m_isCalculatingDij = false;
+        m_state.cancelFlag = false;
+        m_state.taskRunning = false;
+        Logger::info("Dij calculation complete");
+    }
+}
+
 void PlanningPanel::render() {
     if (!m_visible) return;
 
@@ -144,7 +162,7 @@ void PlanningPanel::render() {
     renderImportedPlan();
 
     // ── Radiation Mode ──
-    if (ImGui::CollapsingHeader("Radiation Mode", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (layout::accentHeader("Radiation Mode", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Indent();
         layout::combo("Mode", &m_radiationModeIdx, kRadiationModes, IM_ARRAYSIZE(kRadiationModes));
         layout::combo("Machine", &m_machineIdx, kMachines, IM_ARRAYSIZE(kMachines));
@@ -158,37 +176,77 @@ void PlanningPanel::render() {
     }
 
     // ── Delivery technique ──
-    if (ImGui::CollapsingHeader("Delivery", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (layout::accentHeader("Delivery", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Indent();
         static const char* kDelivery[] = { "SMLC (step-and-shoot IMRT)", "VMAT (arcs)" };
         layout::combo("Technique", &m_deliveryIdx, kDelivery, IM_ARRAYSIZE(kDelivery));
         if (m_deliveryIdx == 1) {
             ImGui::TextDisabled("VMAT is optimized with direct aperture optimization (DAO): apertures and MU\n"
                                 "are optimized against the objectives at increasing control point resolution.");
-            int toRemove = -1;
-            for (size_t a = 0; a < m_arcs.size(); ++a) {
-                auto& arc = m_arcs[a];
-                ImGui::PushID(static_cast<int>(a));
-                ImGui::Text("Arc %zu", a + 1);
-                ImGui::SameLine();
-                if (m_arcs.size() > 1 && ImGui::SmallButton("Remove")) toRemove = static_cast<int>(a);
-                ImGui::SetNextItemWidth(80);
-                ImGui::InputFloat("Start##arc", &arc.start, 0.0f, 0.0f, "%.1f");
-                ImGui::SameLine();
-                ImGui::SetNextItemWidth(80);
-                ImGui::InputFloat("Stop##arc", &arc.stop, 0.0f, 0.0f, "%.1f");
-                ImGui::SameLine();
-                int dir = arc.clockwise ? 0 : 1;
-                static const char* kDir[] = { "CW", "CCW" };
-                if (layout::combo("##dir", &dir, kDir, IM_ARRAYSIZE(kDir))) arc.clockwise = (dir == 0);
-                ImGui::SetNextItemWidth(80);
-                ImGui::InputFloat("Couch##arc", &arc.couch, 0.0f, 0.0f, "%.1f");
-                ImGui::SameLine();
-                ImGui::SetNextItemWidth(80);
-                ImGui::InputFloat("Collimator##arc", &arc.collimator, 0.0f, 0.0f, "%.1f");
-                ImGui::PopID();
+            // Arcs styled like the dose list: dense bordered table, compact
+            // columns, and right-click on a row to delete it.
+            const float fieldW = 80.0f;
+            // Zero horizontal cell padding so the inputs touch the cell
+            // borders (the default 8px gap reads as black space between cells).
+            ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(0.0f, 2.0f));
+            if (ImGui::BeginTable("Arcs", 5,
+                                  ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                      ImGuiTableFlags_NoSavedSettings,
+                                  layout::tableSize(m_arcs.size(), ImGui::GetFrameHeight()))) {
+                ImGui::TableSetupColumn("Start", ImGuiTableColumnFlags_WidthFixed, fieldW);
+                ImGui::TableSetupColumn("Stop", ImGuiTableColumnFlags_WidthFixed, fieldW);
+                ImGui::TableSetupColumn("Dir", ImGuiTableColumnFlags_WidthFixed,
+                                        layout::comboWidth("CCW") + 8.0f);
+                ImGui::TableSetupColumn("Couch", ImGuiTableColumnFlags_WidthFixed, fieldW);
+                ImGui::TableSetupColumn("Collimator", ImGuiTableColumnFlags_WidthFixed,
+                                        std::max(fieldW, ImGui::CalcTextSize("Collimator").x + 8.0f));
+                ImGui::TableHeadersRow();
+
+                int toRemove = -1;
+                for (size_t a = 0; a < m_arcs.size(); ++a) {
+                    auto& arc = m_arcs[a];
+                    ImGui::PushID(static_cast<int>(a));
+                    ImGui::TableNextRow();
+
+                    ImGui::TableNextColumn();
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::InputFloat("##start", &arc.start, 0.0f, 0.0f, "%.1f");
+                    ImGui::TableNextColumn();
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::InputFloat("##stop", &arc.stop, 0.0f, 0.0f, "%.1f");
+                    ImGui::TableNextColumn();
+                    int dir = arc.clockwise ? 0 : 1;
+                    static const char* kDir[] = { "CW", "CCW" };
+                    ImGui::SetNextItemWidth(-1);
+                    if (ImGui::Combo("##dir", &dir, kDir, IM_ARRAYSIZE(kDir))) arc.clockwise = (dir == 0);
+                    ImGui::TableNextColumn();
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::InputFloat("##couch", &arc.couch, 0.0f, 0.0f, "%.1f");
+                    ImGui::TableNextColumn();
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::InputFloat("##coll", &arc.collimator, 0.0f, 0.0f, "%.1f");
+                    ImGui::PopID();
+                }
+                // Right-click on a row: Delete context menu. TableGetHoveredRow()
+                // counts the header row, so arc index = hovered row - 1.
+                const int hoveredRow = ImGui::TableGetHoveredRow() - 1;
+                ImGui::EndTable();
+
+                if (hoveredRow >= 0 &&
+                    ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                    m_arcCtxRow = hoveredRow;
+                    ImGui::OpenPopup("ArcCtxMenu");
+                }
+                if (ImGui::BeginPopup("ArcCtxMenu")) {
+                    if (m_arcCtxRow >= 0 && m_arcCtxRow < static_cast<int>(m_arcs.size())) {
+                        ImGui::TextDisabled("Arc %d", m_arcCtxRow + 1);
+                        if (ImGui::MenuItem("Delete")) toRemove = m_arcCtxRow;
+                    }
+                    ImGui::EndPopup();
+                }
+                if (toRemove >= 0) m_arcs.erase(m_arcs.begin() + toRemove);
             }
-            if (toRemove >= 0) m_arcs.erase(m_arcs.begin() + toRemove);
+            ImGui::PopStyleVar();
             if (ImGui::SmallButton("+ Add arc")) {
                 ArcUi next = m_arcs.back();
                 std::swap(next.start, next.stop);   // second arc returns the other way
@@ -225,8 +283,9 @@ void PlanningPanel::render() {
     const bool isVmat = (m_deliveryIdx == 1);
 
     // ── Fractions ──
-    if (ImGui::CollapsingHeader("Fractions", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (layout::accentHeader("Fractions", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Indent();
+        ImGui::SetNextItemWidth(120.0f);
         ImGui::InputInt("Num Fractions", &m_numFractions);
         if (m_numFractions < 1) m_numFractions = 1;
         ImGui::Unindent();
@@ -234,7 +293,7 @@ void PlanningPanel::render() {
 
     if (!isVmat) {
     // ── Gantry Angles ──
-    if (ImGui::CollapsingHeader("Gantry Angles", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (layout::accentHeader("Gantry Angles", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Indent();
         ImGui::RadioButton("Range##gantry", &m_gantryMode, 0); ImGui::SameLine();
         ImGui::RadioButton("List##gantry", &m_gantryMode, 1);
@@ -261,7 +320,7 @@ void PlanningPanel::render() {
     }
 
     // ── Couch Angles ──
-    if (ImGui::CollapsingHeader("Couch Angles", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (layout::accentHeader("Couch Angles", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Indent();
         ImGui::RadioButton("Range##couch", &m_couchMode, 0); ImGui::SameLine();
         ImGui::RadioButton("List##couch", &m_couchMode, 1);
@@ -297,7 +356,7 @@ void PlanningPanel::render() {
     }
 
     // ── Collimator Angles ──
-    if (ImGui::CollapsingHeader("Collimator Angles")) {
+    if (layout::accentHeader("Collimator Angles")) {
         ImGui::Indent();
         InputTextMultilineString("##collimatorList", &m_collimatorListBuf, ImVec2(-1, ImGui::GetTextLineHeight() * 3));
         if (ImGui::IsItemHovered())
@@ -341,8 +400,9 @@ void PlanningPanel::render() {
 
     // ── Bixel Width (only for generic machines) ──
     if (!kIsPhaseSpace[m_machineIdx]) {
-        if (ImGui::CollapsingHeader("Bixel Width", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (layout::accentHeader("Bixel Width", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::Indent();
+            ImGui::SetNextItemWidth(120.0f);
             ImGui::InputFloat("Width (mm)", &m_bixelWidth, 0.0f, 0.0f, "%.1f");
             ImGui::Unindent();
         }
@@ -376,7 +436,7 @@ void PlanningPanel::render() {
     // ── Create Plan button ──
     if (!paramsValid) ImGui::BeginDisabled();
 
-    if (ImGui::Button("Create Plan", layout::fullWidthButtonSize("Create Plan", 30))) {
+    if (layout::primaryButton("Create Plan", layout::fullWidthButtonSize("Create Plan", 30))) {
         // A new plan starts without dose; existing doses keep their own plan
         m_state.startNewPlan();
 
@@ -436,6 +496,7 @@ void PlanningPanel::render() {
                 if (result.stfProps) m_state.stfProps = result.stfProps;
                 if (result.stf) m_state.stf = result.stf;
                 m_planCreated = true;
+                m_state.planJustCreated = true;
 
                 const auto& stfP = m_state.plan->getStfProperties();
                 Logger::info("Plan created: " + std::to_string(stfP.numOfBeams) +
@@ -459,13 +520,6 @@ void PlanningPanel::render() {
         ImGui::TextColored(getThemeColors().progressText, "Creating plan...");
         ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), ImVec2(-1, 0));
 
-        if (m_stfGenerationDone) {
-            m_stfThread.join();
-            m_isGeneratingStf = false;
-            m_stfGenerationDone = false;
-            m_state.taskRunning = false;
-            m_state.workingPlan = m_state.plan;
-        }
     }
 
     // Show plan status
@@ -506,8 +560,8 @@ void PlanningPanel::render() {
 
     const bool daoPlan = isVmat;
     if (daoPlan) {
-        if (ImGui::CollapsingHeader("Dose Settings (DAO)", ImGuiTreeNodeFlags_DefaultOpen)) {
-            ImGui::Text("Dose Grid Resolution:");
+        if (layout::accentHeader("Dose Settings (DAO)", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::SeparatorText("Dose Grid Resolution");
             ImGui::SetNextItemWidth(95.0f);
             ImGui::InputFloat("##daoRes0", &m_doseResolution[0], 0.0f, 0.0f, "%.2f");
             ImGui::SameLine();
@@ -518,26 +572,31 @@ void PlanningPanel::render() {
             ImGui::InputFloat("##daoRes2", &m_doseResolution[2], 0.0f, 0.0f, "%.2f");
             ImGui::SameLine();
             ImGui::TextUnformatted("mm");
-            static const char* kBackends[] = { "CPU", "Auto", "CUDA" };
-            layout::combo("Compute backend", &m_computeBackendIdx, kBackends, IM_ARRAYSIZE(kBackends));
-            ImGui::SetNextItemWidth(120);
-            ImGui::InputInt("GPU budget (MiB, 0=auto)", &m_gpuMemoryBudgetMiB);
-            if (m_gpuMemoryBudgetMiB < 0) m_gpuMemoryBudgetMiB = 0;
-            ImGui::SetNextItemWidth(120);
-            ImGui::InputFloat("Fluence pixel (mm)", &m_fluencePixelMm, 0.0f, 0.0f, "%.1f");
-            if (m_fluencePixelMm < 0.5f) m_fluencePixelMm = 0.5f;
-            ImGui::Checkbox("Skip external/body voxels", &m_excludeExternal);
-            ImGui::SetNextItemWidth(120);
-            ImGui::InputInt("Threads (0=all)", &m_numThreads);
-            if (m_numThreads < 0) m_numThreads = 0;
-            ImGui::TextDisabled("Next: set the objectives in the Optimization panel and run DAO.");
+            // Compute tuning is rarely touched: keep it behind a disclosure.
+            if (ImGui::CollapsingHeader("Advanced (compute)##dao")) {
+                ImGui::Indent();
+                static const char* kBackends[] = { "CPU", "Auto", "CUDA" };
+                layout::combo("Compute backend", &m_computeBackendIdx, kBackends, IM_ARRAYSIZE(kBackends));
+                ImGui::SetNextItemWidth(120);
+                ImGui::InputInt("GPU budget (MiB, 0=auto)", &m_gpuMemoryBudgetMiB);
+                if (m_gpuMemoryBudgetMiB < 0) m_gpuMemoryBudgetMiB = 0;
+                ImGui::SetNextItemWidth(120);
+                ImGui::InputFloat("Fluence pixel (mm)", &m_fluencePixelMm, 0.0f, 0.0f, "%.1f");
+                if (m_fluencePixelMm < 0.5f) m_fluencePixelMm = 0.5f;
+                ImGui::Checkbox("Skip external/body voxels", &m_excludeExternal);
+                ImGui::SetNextItemWidth(120);
+                ImGui::InputInt("Threads (0=all)", &m_numThreads);
+                if (m_numThreads < 0) m_numThreads = 0;
+                ImGui::Unindent();
+            }
+            layout::nextStepHint("set the objectives in the Optimization workspace (F3) and run DAO.");
         }
         m_state.daoDose = {{static_cast<double>(m_doseResolution[0]), static_cast<double>(m_doseResolution[1]),
                             static_cast<double>(m_doseResolution[2])},
                            m_numThreads, m_excludeExternal, static_cast<double>(m_fluencePixelMm),
                            static_cast<DoseComputeBackend>(m_computeBackendIdx),
                            static_cast<size_t>(m_gpuMemoryBudgetMiB)};
-    } else if (ImGui::CollapsingHeader("Dose Calculation", ImGuiTreeNodeFlags_DefaultOpen)) {
+    } else if (layout::accentHeader("Dose Calculation", ImGuiTreeNodeFlags_DefaultOpen)) {
         bool canCalcDose = m_state.stfGenerated() && !m_state.isPhaseSpaceMachine();
 
         if (!m_state.stfGenerated()) {
@@ -546,7 +605,7 @@ void PlanningPanel::render() {
 
         // Dose grid resolution
         if (canCalcDose && !m_isCalculatingDij) {
-            ImGui::Text("Dose Grid Resolution:");
+            ImGui::SeparatorText("Dose Grid Resolution");
             ImGui::SetNextItemWidth(95.0f);
             ImGui::InputFloat("##doseRes0", &m_doseResolution[0], 0.0f, 0.0f, "%.2f");
             ImGui::SameLine();
@@ -568,54 +627,59 @@ void PlanningPanel::render() {
                                   "and beam); every iteration convolves the fluence of each beam instead.\n"
                                   "Use it for many beams (VMAT). Bixels diverge from the source in this mode.");
             const bool matrixFree = (m_engineIdx == 1);
-            if (matrixFree) {
-                static const char* kBackends[] = { "CPU", "Auto", "CUDA" };
-                layout::combo("Compute backend", &m_computeBackendIdx, kBackends, IM_ARRAYSIZE(kBackends));
+            // Engine tuning is rarely touched; keep it behind a disclosure so
+            // the panel shows mainly the grid resolution and the run button.
+            if (ImGui::CollapsingHeader("Advanced (memory / speed)")) {
+                ImGui::Indent();
+                if (matrixFree) {
+                    static const char* kBackends[] = { "CPU", "Auto", "CUDA" };
+                    layout::combo("Compute backend", &m_computeBackendIdx, kBackends, IM_ARRAYSIZE(kBackends));
+                    ImGui::SetNextItemWidth(120);
+                    ImGui::InputInt("GPU budget (MiB, 0=auto)", &m_gpuMemoryBudgetMiB);
+                    if (m_gpuMemoryBudgetMiB < 0) m_gpuMemoryBudgetMiB = 0;
+                    ImGui::SetNextItemWidth(120);
+                    ImGui::InputFloat("Fluence pixel (mm)", &m_fluencePixelMm, 0.0f, 0.0f, "%.1f");
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("1.5 mm: about 1%% mean difference to the stored Dij.\n"
+                                          "0.5 mm: about 0.1%%, but 9x the FFT cost.\nSnapped to an odd multiple of 0.5 mm.");
+                    if (m_fluencePixelMm < 0.5f) m_fluencePixelMm = 0.5f;
+                }
+
+                if (!matrixFree) {
                 ImGui::SetNextItemWidth(120);
-                ImGui::InputInt("GPU budget (MiB, 0=auto)", &m_gpuMemoryBudgetMiB);
-                if (m_gpuMemoryBudgetMiB < 0) m_gpuMemoryBudgetMiB = 0;
-                ImGui::SetNextItemWidth(120);
-                ImGui::InputFloat("Fluence pixel (mm)", &m_fluencePixelMm, 0.0f, 0.0f, "%.1f");
+                ImGui::InputFloat("Relative Threshold (%%)", &m_relativeThreshold, 0.0f, 0.0f, "%.4f");
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("1.5 mm: about 1%% mean difference to the stored Dij.\n"
-                                      "0.5 mm: about 0.1%%, but 9x the FFT cost.\nSnapped to an odd multiple of 0.5 mm.");
-                if (m_fluencePixelMm < 0.5f) m_fluencePixelMm = 0.5f;
-            }
-            ImGui::Text("Memory / Speed Options:");
+                    ImGui::SetTooltip("Discard entries below this %% of each bixel's max dose.\n"
+                                      "Higher = less RAM, less accurate at depth.\n"
+                                      "1%% is too coarse (about -15%% dose at 10 cm).\n"
+                                      "Recommended: 0.01%%. Set 0 to disable.");
 
-            if (!matrixFree) {
-            ImGui::SetNextItemWidth(120);
-            ImGui::InputFloat("Relative Threshold (%%)", &m_relativeThreshold, 0.0f, 0.0f, "%.4f");
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Discard entries below this %% of each bixel's max dose.\n"
-                                  "Higher = less RAM, less accurate at depth.\n"
-                                  "1%% is too coarse (about -15%% dose at 10 cm).\n"
-                                  "Recommended: 0.01%%. Set 0 to disable.");
-
-            ImGui::Checkbox("Skip external/body voxels", &m_excludeExternal);
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("No Dij rows for voxels that are only in the body outline.\n"
-                                  "Saves a lot of RAM; the final dose cube is recomputed\n"
-                                  "directly after optimization. Objectives on the body\n"
-                                  "structure will not work with this option.");
-
-            ImGui::SetNextItemWidth(120);
-            ImGui::InputFloat("Absolute Threshold", &m_absoluteThreshold, 0.0f, 0.0f, "%.1f");
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Discard dose entries below this value (Gy).\n"
-                                  "Removes noise from far-field kernel tails.\n"
-                                  "Recommended: 1e-6.");
-            if (m_absoluteThreshold < 0.0f) m_absoluteThreshold = 0.0f;
-            } else {
                 ImGui::Checkbox("Skip external/body voxels", &m_excludeExternal);
-            }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("No Dij rows for voxels that are only in the body outline.\n"
+                                      "Saves a lot of RAM; the final dose cube is recomputed\n"
+                                      "directly after optimization. Objectives on the body\n"
+                                      "structure will not work with this option.");
 
-            ImGui::SetNextItemWidth(120);
-            ImGui::InputInt("Threads (0=all)", &m_numThreads);
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Number of OpenMP threads.\n"
-                                  "0 = use all available CPU cores.");
-            if (m_numThreads < 0) m_numThreads = 0;
+                ImGui::SetNextItemWidth(120);
+                ImGui::InputFloat("Absolute Threshold", &m_absoluteThreshold, 0.0f, 0.0f, "%.1f");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Discard dose entries below this value (Gy).\n"
+                                      "Removes noise from far-field kernel tails.\n"
+                                      "Recommended: 1e-6.");
+                if (m_absoluteThreshold < 0.0f) m_absoluteThreshold = 0.0f;
+                } else {
+                    ImGui::Checkbox("Skip external/body voxels", &m_excludeExternal);
+                }
+
+                ImGui::SetNextItemWidth(120);
+                ImGui::InputInt("Threads (0=all)", &m_numThreads);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Number of OpenMP threads.\n"
+                                      "0 = use all available CPU cores.");
+                if (m_numThreads < 0) m_numThreads = 0;
+                ImGui::Unindent();
+            }
         }
 
         if (m_isCalculatingDij) {
@@ -632,20 +696,11 @@ void PlanningPanel::render() {
                 m_state.cancelFlag = true;
             }
 
-            if (m_dijCalcDone) {
-                m_dijThread.join();
-                m_isCalculatingDij = false;
-                m_dijCalcDone = false;
-                m_state.cancelFlag = false;
-                m_state.taskRunning = false;
-
-                Logger::info("Dij calculation complete");
-            }
         } else {
             if (!canCalcDose) ImGui::BeginDisabled();
 
             const char* calculateLabel = m_engineIdx == 1 ? "Build matrix-free model" : "Calculate Dij";
-            if (ImGui::Button(calculateLabel, layout::fullWidthButtonSize(calculateLabel, 30))) {
+            if (layout::primaryButton(calculateLabel, layout::fullWidthButtonSize(calculateLabel, 30))) {
                 m_state.resetDij();
                 m_isCalculatingDij = true;
                 m_dijCalcDone = false;
@@ -691,6 +746,7 @@ void PlanningPanel::render() {
                         m_dijStatusMessage = !result.dij ? "Matrix-free model ready" :
                             result.cacheHit ? "Loaded from cache" :
                             "Computed (nnz=" + std::to_string(result.dij->getNumNonZeros()) + ")";
+                        m_state.dijJustComputed = true;
                     } catch (const std::exception& e) {
                         Logger::error("Dij calculation failed: " + std::string(e.what()));
                         m_dijStatusMessage = "Error: " + std::string(e.what());

@@ -21,7 +21,7 @@ public:
     ~LeafSequencingPanel();
 
     std::string getName() const override { return "Leaf Sequencing"; }
-    void update() override {}
+    void update() override;
     void render() override;
 
 private:

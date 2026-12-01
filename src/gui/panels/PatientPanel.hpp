@@ -2,6 +2,7 @@
 
 #include "IPanel.hpp"
 #include "../AppState.hpp"
+#include "../Workspaces.hpp"
 #include "core/PatientData.hpp"
 #include "io/DicomImporter.hpp"
 #include "ImportedPlanDoseView.hpp"
@@ -28,7 +29,11 @@ public:
     bool isImporting() const { return m_isImporting; }
 
     void importDicom(const std::string& path);
-    
+
+    // Current workspace: drives whether the Structures list starts expanded
+    // and closes the modal Import dialog when leaving Import/Contouring.
+    void setWorkspace(Workspace ws);
+
 private:
     void renderImportDialog();
     void renderFileBrowser();
@@ -47,6 +52,10 @@ private:
     unsigned int m_eyeClosedTexture;
     
     // UI state
+    Workspace m_workspace = Workspace::ImportContouring;
+    // -1 = user-controlled; 0/1 = force the Structures header closed/open
+    // once, on the next frame (set when the workspace changes).
+    int m_forceStructOpen = 1;
     bool m_showImportDialog = false;
     char m_dicomPath[512] = "";
     bool m_isImporting = false;

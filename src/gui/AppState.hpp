@@ -104,6 +104,7 @@ struct GuiAppState {
     std::vector<int> statsDoseIds;
     const PatientData* statsPatient = nullptr;
     double statsPrescribedDose = 0.0;
+    const StructureSet* statsStructSet = nullptr;
     int activeOptDoseId = -1; // which optimization dose produced current weights
 
     // ── Plan of each dose ──
@@ -143,6 +144,11 @@ struct GuiAppState {
 
     /// Set to true when optimization finishes; Application reads & resets it to switch DVH tab.
     std::atomic<bool> optimizationJustFinished{false};
+    /// Workflow step-completion flags: panels set them, Application consumes
+    /// them to suggest switching to the next workspace.
+    std::atomic<bool> dicomImportJustFinished{false};
+    std::atomic<bool> planJustCreated{false};
+    std::atomic<bool> dijJustComputed{false};
 
     // Workflow state
     bool dicomLoaded() const { return patientData != nullptr; }
@@ -204,12 +210,17 @@ struct GuiAppState {
             doseIds.push_back(candidate.id);
             comparisonGrids.push_back(*candidate.grid);
         }
+        // The staged import adds the dose before structures exist, so stats
+        // computed then are empty; drop the cache whenever the structure set
+        // (or doses/patient/prescription) changes.
+        const StructureSet* ss = patient.getStructureSet();
         if (doseIds != statsDoseIds || statsPatient != &patient ||
-            statsPrescribedDose != prescribedDose) {
+            statsPrescribedDose != prescribedDose || statsStructSet != ss) {
             statsCache.clear();
             statsDoseIds = std::move(doseIds);
             statsPatient = &patient;
             statsPrescribedDose = prescribedDose;
+            statsStructSet = ss;
         }
         auto it = statsCache.find(entry->id);
         if (it != statsCache.end()) return it->second;
@@ -398,6 +409,7 @@ struct GuiAppState {
         dosePlans.clear(); parkedPlans.clear(); workingPlan.reset(); importedPlan.reset(); importedDelivery.reset();
         importedSequences.clear();
         statsDoseIds.clear(); statsPatient = nullptr; statsPrescribedDose = 0.0;
+        statsStructSet = nullptr;
     }
 };
 

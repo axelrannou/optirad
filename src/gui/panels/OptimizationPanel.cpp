@@ -24,6 +24,39 @@ OptimizationPanel::~OptimizationPanel() {
     if (m_optThread.joinable()) m_optThread.join();
 }
 
+void OptimizationPanel::update() {
+    if (!m_isOptimizing || !m_optimizationDone.exchange(false)) return;
+
+    if (m_optThread.joinable()) m_optThread.join();
+    m_isOptimizing = false;
+    m_state.taskRunning = false;
+
+    if (m_pipelineResult.weights.empty()) return;
+    m_state.optimizedWeights = std::move(m_pipelineResult.weights);
+
+    if (m_pipelineResult.doseResult) {
+        int optNum = m_state.nextOptimizationNumber();
+        int doseId = m_state.doseStore.addDose(
+            "Optimization #" + std::to_string(optNum),
+            m_pipelineResult.doseResult,
+            m_state.computeGrid);
+        m_state.incrementOptimizationCount();
+
+        m_state.cacheOptimization(doseId);
+        {
+            std::lock_guard<std::mutex> lock(m_iterMutex);
+            m_displayCache[doseId] = {m_iterationLog, m_optStatusMessage};
+        }
+
+        m_state.syncSelectedDose();
+        m_state.optimizationJustFinished = true;
+
+        const auto* selectedDose = m_state.doseStore.getSelected();
+        Logger::info("Max dose: " +
+            std::to_string(selectedDose ? selectedDose->maxDoseGy : 0.0) + " Gy");
+    }
+}
+
 void OptimizationPanel::render() {
     if (!m_visible) return;
 
@@ -65,80 +98,13 @@ void OptimizationPanel::render() {
     // The template is only built once a prescription is known (no assumed dose).
     if (!m_objectivesInitialized && m_state.patientData && m_state.patientData->getStructureSet() &&
         templatePrescription() > 0.0) {
-        const auto* ss = m_state.patientData->getStructureSet();
-        const float rx = static_cast<float>(templatePrescription());
-
-        // Curated default objectives: structure name pattern -> {typeIdx, dose, weight, volPct}
-        struct DefaultObjective {
-            std::string namePattern;  // exact match or substring
-            bool exactMatch;          // true = exact, false = contains
-            int typeIdx;              // 0=SqDev 1=SqOver 2=SqUnder 3=MinDVH 4=MaxDVH
-            float doseValue;
-            float weight;
-            float volumePct;
-        };
-        
-        std::vector<DefaultObjective> defaults = {
-            // Lungs: MaxDVH V20 <= 30%; MLD is evaluated separately.
-            {"Poumon_D",          true,  4,  20.0f, 150.0f, 30.0f},
-            {"Poumon_G",          true,  4,  20.0f, 150.0f, 30.0f},
-            // Heart: MaxDVH V40 < 30%
-            {"Coeur",             true,  4,  40.0f,  50.0f, 30.0f},
-            // Esophagus: MaxDVH V50 < 30%
-            {"Oesophage",         true,  4,  50.0f,  50.0f, 30.0f},
-            // Spinal cord: MaxDVH V45Gy <= 0%
-            {"Canal_Medullaire",  true,  4,  45.0f, 150.0f,  0.0f},
-        };
-
-        for (size_t i = 0; i < ss->getCount(); ++i) {
-            const auto* s = ss->getStructure(i);
-            if (!s) continue;
-
-            std::string name = s->getName();
-
-            if (s->getType() == "PTV") {
-                // Tested template (patient1 VMAT DAO ~ Eclipse homogeneity), all priorities 100 (volume-normalized):
-                // Lower D98% >= Rx, Upper 0% <= 105% Rx (caps the maximum) and Squared Deviation to Rx, which
-                // makes the target dose homogeneous.
-                ObjectiveConfig obj;
-                obj.structureName = name;
-                obj.weight = 100.0f;
-                obj.typeIdx = 3;        // MinDVH
-                obj.doseValue = rx;
-                obj.volumePct = 98.0f;
-                m_objectives.push_back(obj);
-                obj.typeIdx = 4;        // MaxDVH
-                obj.doseValue = 1.05f * rx;
-                obj.volumePct = 0.0f;
-                m_objectives.push_back(obj);
-                obj.typeIdx = 0;        // Squared Deviation
-                obj.doseValue = rx;
-                m_objectives.push_back(obj);
-            }
-
-            for (const auto& def : defaults) {
-                bool match = def.exactMatch 
-                    ? (name == def.namePattern)
-                    : (name.find(def.namePattern) != std::string::npos);
-
-                if (match) {
-                    ObjectiveConfig obj;
-                    obj.structureName = name;
-                    obj.typeIdx = def.typeIdx;
-                    obj.doseValue = def.doseValue;
-                    obj.weight = def.weight;
-                    obj.volumePct = def.volumePct;
-                    m_objectives.push_back(obj);
-                }
-            }
-        }
-        m_objectivesInitialized = true;
+        buildTemplateObjectives();
     }
 
     // ── Objectives table ── (disabled while optimizing to avoid data races)
     const bool busy = m_isOptimizing || m_dao.running();
     if (busy) ImGui::BeginDisabled();
-    if (ImGui::CollapsingHeader("Objectives", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (layout::accentHeader("Objectives", ImGuiTreeNodeFlags_DefaultOpen)) {
         float structureWidth = ImGui::CalcTextSize("Structure").x;
         if (m_state.patientData && m_state.patientData->getStructureSet()) {
             const auto* ss = m_state.patientData->getStructureSet();
@@ -158,6 +124,7 @@ void OptimizationPanel::render() {
             volumeWidth = std::max(volumeWidth, layout::floatInputWidth(obj.volumePct));
             weightWidth = std::max(weightWidth, layout::floatInputWidth(obj.weight));
         }
+        layout::pushDenseTable();
         if (ImGui::BeginTable("ObjTable", 6,
                 ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | layout::contentTableFlags,
                 layout::tableSize(m_objectives.size(), ImGui::GetFrameHeight()))) {
@@ -245,12 +212,18 @@ void OptimizationPanel::render() {
 
             ImGui::EndTable();
         }
+        layout::popDenseTable();
 
         // Add objective button
         if (m_state.patientData && m_state.patientData->getStructureSet()) {
             ImGui::SetNextItemWidth(80);
             ImGui::InputFloat("Prescription (Gy)", &m_prescriptionGy, 0.0f, 0.0f, "%.1f");
             m_prescriptionGy = std::max(m_prescriptionGy, 0.0f);
+            // Keep Rx-derived template rows in sync with the field: typing
+            // "66" ends at 66, not at the intermediate "6".
+            if (m_templateRx > 0.0 && std::abs(templatePrescription() - m_templateRx) > 1e-3) {
+                rescaleTemplateRows(templatePrescription());
+            }
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Prescription used by the Recommended template and the NTO.\n"
                                   "0 = use the plan prescription (template) / target lower objectives (NTO).");
@@ -291,7 +264,7 @@ void OptimizationPanel::render() {
     // ── Optimizer settings ──
     ImGui::Spacing();
     if (busy) ImGui::BeginDisabled();
-    if (ImGui::CollapsingHeader("Optimizer Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (layout::accentHeader("Optimizer Settings")) {
         if (!dao) {
             ImGui::InputInt("Max Iterations", &m_maxIterations);
             if (m_maxIterations < 1) m_maxIterations = 1;
@@ -366,42 +339,6 @@ void OptimizationPanel::render() {
             renderConvergenceCurve(m_iterationLog);
         }
 
-        if (m_optimizationDone) {
-            m_optThread.join();
-            m_isOptimizing = false;
-            m_optimizationDone = false;
-            m_state.taskRunning = false;
-
-            // Transfer pipeline results to app state
-            if (!m_pipelineResult.weights.empty()) {
-                m_state.optimizedWeights = std::move(m_pipelineResult.weights);
-
-                if (m_pipelineResult.doseResult) {
-                    int optNum = m_state.nextOptimizationNumber();
-                    int doseId = m_state.doseStore.addDose(
-                        "Optimization #" + std::to_string(optNum),
-                        m_pipelineResult.doseResult,
-                        m_state.computeGrid);
-                    m_state.incrementOptimizationCount();
-
-                    // Cache optimization weights BEFORE syncSelectedDose
-                    m_state.cacheOptimization(doseId);
-
-                    // Cache display state for this optimization dose
-                    {
-                        std::lock_guard<std::mutex> lock(m_iterMutex);
-                        m_displayCache[doseId] = {m_iterationLog, m_optStatusMessage};
-                    }
-
-                    m_state.syncSelectedDose();
-                    m_state.optimizationJustFinished = true;
-
-                    const auto* selectedDose = m_state.doseStore.getSelected();
-                    Logger::info("Max dose: " +
-                        std::to_string(selectedDose ? selectedDose->maxDoseGy : 0.0) + " Gy");
-                }
-            }
-        }
     } else {
         // Optimization should be possible only when PTV constraints are present to avoid meaningless runs.
         bool canOptimize = (dao ? m_state.stf != nullptr : m_state.dijComputed()) && !m_objectives.empty() &&
@@ -425,7 +362,7 @@ void OptimizationPanel::render() {
         if (dao) {
             const bool taskBusy = m_state.taskRunning;
             if (taskBusy) ImGui::BeginDisabled();
-            if (ImGui::Button("Run DAO", layout::fullWidthButtonSize("Run DAO", 30))) {
+            if (layout::primaryButton("Run DAO", layout::fullWidthButtonSize("Run DAO", 30))) {
                 double prescriptionDose = 0.0;
                 auto specs = buildSpecs(prescriptionDose);
                 OptimizationConfig config;
@@ -434,7 +371,7 @@ void OptimizationPanel::render() {
                 m_dao.start(std::move(specs), config);
             }
             if (taskBusy) ImGui::EndDisabled();
-        } else if (ImGui::Button("Run Optimization", layout::fullWidthButtonSize("Run Optimization", 30))) {
+        } else if (layout::primaryButton("Run Optimization", layout::fullWidthButtonSize("Run Optimization", 30))) {
             // Join any previous thread before starting a new one
             if (m_optThread.joinable()) m_optThread.join();
 
@@ -581,6 +518,102 @@ std::vector<ObjectiveSpec> OptimizationPanel::buildSpecs(double& prescriptionDos
     }
     prescriptionDose = prescription();
     return specs;
+}
+
+// Builds the curated recommended template at the current template Rx. Rows
+// whose dose derives from Rx carry their dose/Rx ratio so prescription edits
+// rescale them live (see rescaleTemplateRows).
+void OptimizationPanel::buildTemplateObjectives() {
+    const auto* ss = m_state.patientData ? m_state.patientData->getStructureSet() : nullptr;
+    if (!ss) return;
+    const double rxD = templatePrescription();
+    if (rxD <= 0.0) return;
+    const float rx = static_cast<float>(rxD);
+    m_objectives.clear();
+
+    // Curated default objectives: structure name pattern -> {typeIdx, dose, weight, volPct}
+    struct DefaultObjective {
+        std::string namePattern;  // exact match or substring
+        bool exactMatch;          // true = exact, false = contains
+        int typeIdx;              // 0=SqDev 1=SqOver 2=SqUnder 3=MinDVH 4=MaxDVH
+        float doseValue;
+        float weight;
+        float volumePct;
+    };
+
+    std::vector<DefaultObjective> defaults = {
+        // Lungs: MaxDVH V20 <= 30%; MLD is evaluated separately.
+        {"Poumon_D",          true,  4,  20.0f, 150.0f, 30.0f},
+        {"Poumon_G",          true,  4,  20.0f, 150.0f, 30.0f},
+        // Heart: MaxDVH V40 < 30%
+        {"Coeur",             true,  4,  40.0f,  50.0f, 30.0f},
+        // Esophagus: MaxDVH V50 < 30%
+        {"Oesophage",         true,  4,  50.0f,  50.0f, 30.0f},
+        // Spinal cord: MaxDVH V45Gy <= 0%
+        {"Canal_Medullaire",  true,  4,  45.0f, 150.0f,  0.0f},
+    };
+
+    for (size_t i = 0; i < ss->getCount(); ++i) {
+        const auto* s = ss->getStructure(i);
+        if (!s) continue;
+
+        std::string name = s->getName();
+
+        if (s->getType() == "PTV") {
+            // Tested template (patient1 VMAT DAO ~ Eclipse homogeneity), all priorities 100 (volume-normalized):
+            // Lower D98% >= Rx, Upper 0% <= 105% Rx (caps the maximum) and Squared Deviation to Rx, which
+            // makes the target dose homogeneous.
+            ObjectiveConfig obj;
+            obj.structureName = name;
+            obj.weight = 100.0f;
+            obj.typeIdx = 3;        // MinDVH
+            obj.doseValue = rx;
+            obj.volumePct = 98.0f;
+            obj.templateRatio = 1.0f;
+            m_objectives.push_back(obj);
+            obj.typeIdx = 4;        // MaxDVH
+            obj.doseValue = 1.05f * rx;
+            obj.volumePct = 0.0f;
+            obj.templateRatio = 1.05f;
+            m_objectives.push_back(obj);
+            obj.typeIdx = 0;        // Squared Deviation
+            obj.doseValue = rx;
+            obj.templateRatio = 1.0f;
+            m_objectives.push_back(obj);
+        }
+
+        for (const auto& def : defaults) {
+            bool match = def.exactMatch
+                ? (name == def.namePattern)
+                : (name.find(def.namePattern) != std::string::npos);
+
+            if (match) {
+                ObjectiveConfig obj;
+                obj.structureName = name;
+                obj.typeIdx = def.typeIdx;
+                obj.doseValue = def.doseValue;
+                obj.weight = def.weight;
+                obj.volumePct = def.volumePct;
+                m_objectives.push_back(obj);
+            }
+        }
+    }
+    m_objectivesInitialized = true;
+    m_templateRx = rxD;
+}
+
+// Rescales Rx-derived template rows to the new prescription. A row is only
+// touched while its dose still equals templateRatio * the Rx it was built
+// with, so manually edited doses (and deleted or added rows) are preserved.
+void OptimizationPanel::rescaleTemplateRows(double newRx) {
+    for (auto& obj : m_objectives) {
+        if (obj.templateRatio <= 0.0f) continue;
+        const float expected = obj.templateRatio * static_cast<float>(m_templateRx);
+        if (std::abs(obj.doseValue - expected) < 0.05f) {
+            obj.doseValue = obj.templateRatio * static_cast<float>(newRx);
+        }
+    }
+    m_templateRx = newRx;
 }
 
 double OptimizationPanel::templatePrescription(const char** source) const {

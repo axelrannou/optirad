@@ -32,7 +32,12 @@ const ThemeColors& getThemeColors() {
     return g_colors;
 }
 
+static AppTheme g_currentTheme = AppTheme::Dark;
+
+AppTheme currentTheme() { return g_currentTheme; }
+
 void applyTheme(AppTheme theme) {
+    g_currentTheme = theme;
     ImGuiStyle& s = ImGui::GetStyle();
     ImVec4* c = s.Colors;
 
@@ -43,8 +48,9 @@ void applyTheme(AppTheme theme) {
     s.ScrollbarRounding = 3.0f;
     s.GrabRounding      = 3.0f;
     s.TabRounding       = 3.0f;
-    s.FramePadding      = {6.0f, 4.0f};
-    s.ItemSpacing       = {8.0f, 5.0f};
+    // Airier metrics: a little more breathing room between controls.
+    s.FramePadding      = {7.0f, 5.0f};
+    s.ItemSpacing       = {8.0f, 7.0f};
     s.ScrollbarSize     = 14.0f;
 
     if (theme == AppTheme::Dark) {
@@ -58,6 +64,14 @@ void applyTheme(AppTheme theme) {
         g_colors.failText = ImVec4(1.0f, 0.2f, 0.2f, 1.0f);
         g_colors.warningText = ImVec4(1.0f, 1.0f, 0.4f, 1.0f);
         g_colors.progressText = ImVec4(1.0f, 1.0f, 0.0f, 1.0f);
+
+        // Primary action button: brighter marine than regular buttons.
+        g_colors.primaryButton = ImVec4(0.245f, 0.420f, 0.655f, 1.0f);
+        g_colors.primaryButtonHovered = ImVec4(0.310f, 0.510f, 0.760f, 1.0f);
+        g_colors.primaryButtonActive = ImVec4(0.370f, 0.580f, 0.840f, 1.0f);
+        g_colors.primaryButtonText = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+        g_colors.headerText = ImVec4(0.55f, 0.72f, 0.95f, 1.0f);
+        g_colors.menuGroupBg = ImVec4(1.0f, 1.0f, 1.0f, 0.05f);
 
         // Generic, phase space specific colours
         g_colors.phaseSpace = ImVec4(0.5f, 0.8f, 1.0f, 1.0f);
@@ -110,9 +124,11 @@ void applyTheme(AppTheme theme) {
         c[ImGuiCol_ButtonActive]          = kMarineAct;
 
         // Headers (selectable, tree node, etc.)
-        c[ImGuiCol_Header]                = kMarine;
-        c[ImGuiCol_HeaderHovered]         = kMarineHov;
-        c[ImGuiCol_HeaderActive]          = kMarineAct;
+        // Quiet headers: nearly transparent background, the accent text color
+        // (layout::accentHeader) carries the hierarchy instead of blue bars.
+        c[ImGuiCol_Header]                = ImVec4(0.153f, 0.275f, 0.471f, 0.16f);
+        c[ImGuiCol_HeaderHovered]         = ImVec4(0.200f, 0.345f, 0.565f, 0.32f);
+        c[ImGuiCol_HeaderActive]          = ImVec4(0.245f, 0.420f, 0.655f, 0.45f);
 
         // Separator
         c[ImGuiCol_Separator]             = kMarineBorder;
@@ -168,6 +184,14 @@ void applyTheme(AppTheme theme) {
         g_colors.passText = ImVec4(0.0f, 0.7f, 0.0f, 1.0f);
         g_colors.failText = ImVec4(1.0f, 0.0f, 0.0f, 1.0f);
         g_colors.warningText = ImVec4(0.8f, 0.8f, 0.0f, 1.0f);
+
+        // Primary action button: saturated marine on light backgrounds.
+        g_colors.primaryButton = ImVec4(0.153f, 0.275f, 0.471f, 1.0f);
+        g_colors.primaryButtonHovered = ImVec4(0.200f, 0.345f, 0.565f, 1.0f);
+        g_colors.primaryButtonActive = ImVec4(0.245f, 0.420f, 0.655f, 1.0f);
+        g_colors.primaryButtonText = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+        g_colors.headerText = ImVec4(0.153f, 0.275f, 0.471f, 1.0f);
+        g_colors.menuGroupBg = ImVec4(0.0f, 0.0f, 0.0f, 0.06f);
         // brighter yellow but more saturated than dark theme for better visibility on light bg
         g_colors.progressText = ImVec4(1.0f, 0.8f, 0.0f, 1.0f);
 
@@ -221,10 +245,10 @@ void applyTheme(AppTheme theme) {
         c[ImGuiCol_ButtonHovered]         = kLightHov;
         c[ImGuiCol_ButtonActive]          = kLightAct;
 
-        // Headers
-        c[ImGuiCol_Header]                = kLightCtrl;
-        c[ImGuiCol_HeaderHovered]         = kLightHov;
-        c[ImGuiCol_HeaderActive]          = kLightAct;
+        // Headers (quiet, like the dark theme: hierarchy comes from text color)
+        c[ImGuiCol_Header]                = ImVec4(0.153f, 0.275f, 0.471f, 0.08f);
+        c[ImGuiCol_HeaderHovered]         = ImVec4(0.153f, 0.275f, 0.471f, 0.18f);
+        c[ImGuiCol_HeaderActive]          = ImVec4(0.153f, 0.275f, 0.471f, 0.28f);
 
         // Separator
         c[ImGuiCol_Separator]             = kLightBorder;

@@ -52,3 +52,6 @@ data/export/*
 # machine data (too large to be stored in git)
 data/machines/Varian_TrueBeam6MV
 data/validation/*.odose
+
+# ImGui window layout (generated at runtime)
+imgui.ini

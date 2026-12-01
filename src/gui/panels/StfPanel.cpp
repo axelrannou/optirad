@@ -61,7 +61,8 @@ void StfPanel::render() {
         ImGui::Spacing();
 
         // Per-beam details in a scrollable table
-        if (ImGui::CollapsingHeader("Beam Details")) {
+        if (layout::accentHeader("Beam Details")) {
+            layout::pushDenseTable();
             if (ImGui::BeginTable("BeamTable", 5,
                     ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | layout::contentTableFlags |
                     ImGuiTableFlags_ScrollY, ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 10))) {
@@ -89,13 +90,14 @@ void StfPanel::render() {
                 }
                 ImGui::EndTable();
             }
+            layout::popDenseTable();
         }
 
 
         // ── Beam visibility controls ──
         if (m_beamRenderer && m_beamRenderer->getBeamCount() > 0) {
             ImGui::Spacing();
-            if (ImGui::CollapsingHeader("Beam Visibility", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (layout::accentHeader("Beam Visibility")) {
                 // Select All / Deselect All buttons
                 if (ImGui::Button("Show All")) {
                     m_beamRenderer->setAllBeamsVisible(true);

@@ -1,5 +1,7 @@
 #include "SliceView.hpp"
 #include "../DeliveryPlayback.hpp"
+#include "../panels/DeliveryPanel.hpp"
+#include "../Theme.hpp"
 #include "utils/Logger.hpp"
 #include <imgui.h>
 #include <GL/gl.h>
@@ -196,11 +198,24 @@ void SliceView::renderControls() {
         ImGui::Text("%.1f", slicePositionMM);
     }
     
-    // Line 2: Show Contours + Show Dose on same line
+    // Line 2: Show Contours + Show Dose, plus delivery quick controls when a
+    // delivery is loaded (shared playback with BEV/Delivery panel).
     ImGui::Checkbox("Contours", &m_showContours);
     if (m_doseData) {
         ImGui::SameLine();
         ImGui::Checkbox("Dose", &m_showDose);
+    }
+    if (m_delivery && m_delivery->available()) {
+        ImGui::SameLine();
+        // Yellow label matching the delivery overlay color.
+        const ImVec4 yellow = (currentTheme() == AppTheme::Dark)
+            ? ImVec4(1.0f, 0.9f, 0.2f, 1.0f)
+            : ImVec4(0.72f, 0.55f, 0.0f, 1.0f);
+        ImGui::PushStyleColor(ImGuiCol_Text, yellow);
+        ImGui::Checkbox("Delivery", &m_showDelivery);
+        ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Show the yellow delivery overlay in this view");
     }
 }
 
@@ -318,7 +333,7 @@ void SliceView::renderSlice() {
     float uvRangeX = displayWidth / sliceDisplayW;          // > 1.0 → black padding on sides
     float uvRangeY = 1.0f;                                  // no vertical padding
     // Fit the complete delivery trajectory once, not the moving aperture, to avoid camera pumping.
-    if (m_delivery && m_delivery->showOverlays && m_delivery->available()) {
+    if (m_showDelivery && m_delivery && m_delivery->showOverlays && m_delivery->available()) {
         float fit = 1.0f;
         for (const auto& p : m_delivery->overlay().fitPoints) {
             const auto uv = deliveryUv(p);
@@ -372,7 +387,7 @@ void SliceView::renderSlice() {
     if (m_showContours && m_patientData && m_patientData->getStructureSet()) {
         renderContours();
     }
-    if (m_delivery && m_delivery->showOverlays && m_delivery->available()) renderDelivery();
+    if (m_showDelivery && m_delivery && m_delivery->showOverlays && m_delivery->available()) renderDelivery();
     
     // --- Mouse interactions ---
     

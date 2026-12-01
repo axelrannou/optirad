@@ -4,6 +4,7 @@
 #include "Renderer.hpp"
 #include "AppState.hpp"
 #include "Theme.hpp"
+#include "Workspaces.hpp"
 #include "panels/IPanel.hpp"
 #include <vector>
 #include <memory>
@@ -37,10 +38,27 @@ public:
 
 private:
     void renderMenuBar();
+    void renderWorkspacesMenu();
+    /// One-click workspace buttons + F1..F4 shortcuts shown in the menu bar.
+    void renderWorkspaceButtons();
+    /// Toast suggesting the next workspace after a workflow step completes.
+    void renderWorkspaceSuggestion();
+    void suggestWorkspace(Workspace ws, const char* reason);
+    /// Compact play/pause + speed + overlay toggle for delivery, always
+    /// available in the menu bar regardless of the active workspace.
+    void renderDeliveryQuickControls();
     void render3DViewWindow();
     void setupDockLayout();
+    void setupDockLayoutFor(Workspace ws);
+    /// Switch to a task-based workspace: shows the relevant panels/views and
+    /// rebuilds the dock layout around them.
+    void applyWorkspace(Workspace ws);
+    // Switches the top-right cell between BEV on top and DVH + Dose Stats.
+    void setTopRightMode(bool bevMode);
+    void setAllPanelsVisible(bool visible);
     /// Load a PNG file into an OpenGL RGBA texture. Returns false on failure.
     static bool loadTexture(const std::string& path, GLuint* outTexture);
+    static bool loadMaskTexture(const std::string& path, GLuint* outTexture);
     
     GLFWwindow* m_window = nullptr;
     
@@ -52,10 +70,26 @@ private:
     GLuint m_themeIconTexture = 0;
     GLuint m_eyeOpenTexture = 0;
     GLuint m_eyeClosedTexture = 0;
+    GLuint m_csvIconTexture = 0;  // white mask, tinted per theme at draw time
 
     // Layout state
     bool m_layoutInitialized = false;
     bool m_view3DVisible = true;
+    Workspace m_workspace = Workspace::ImportContouring;
+    bool m_workspaceJustSwitched = false;
+    // Top-right cell mode: true = BEV on top (Dose Stats hidden, e.g. after a
+    // plan clears the imported dose); false = DVH on top + Dose Stats below.
+    bool m_bevMode = false;
+    // Raise the DVH tab repeatedly until it takes focus (the import modal
+    // steals focus back while it is closing).
+    bool m_raiseDvhTab = false;
+    bool m_useLegacyLayout = false;
+
+    // Workspace suggestion toast
+    bool m_suggestionActive = false;
+    Workspace m_suggestionWorkspace = Workspace::Planning;
+    std::string m_suggestionReason;
+    double m_suggestionExpireTime = 0.0;
     
     // Shared state
     GuiAppState m_appState;

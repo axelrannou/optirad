@@ -56,9 +56,8 @@ void PatientPanel::render() {
         const bool sideBySide = ImGui::GetContentRegionAvail().x >= minWidth * 2.0f + spacing;
         const float btnW = std::max(minWidth, sideBySide ?
             (ImGui::GetContentRegionAvail().x - spacing) * 0.5f : ImGui::GetContentRegionAvail().x);
-
         ImGui::BeginDisabled(m_state.taskRunning);
-        if (ImGui::Button("Import DICOM", ImVec2(btnW, 0)))
+        if (layout::primaryButton("Import DICOM", ImVec2(btnW, 0)))
             m_showImportDialog = true;
         ImGui::EndDisabled();
 
@@ -96,12 +95,35 @@ void PatientPanel::render() {
         renderPatientInfo();
         ImGui::Separator();
 
-        if (ImGui::CollapsingHeader("Dose", ImGuiTreeNodeFlags_DefaultOpen)) {
+        // Section headers carry counts so the state is readable while collapsed.
+        const int doseCount = static_cast<int>(m_state.doseStore.getEntries().size());
+        char doseLabel[64];
+        snprintf(doseLabel, sizeof(doseLabel), "Dose (%d)##doseSection", doseCount);
+        if (layout::accentHeader(doseLabel, ImGuiTreeNodeFlags_DefaultOpen)) {
             renderDoseList();
         }
-        
-        if (ImGui::CollapsingHeader("Structures", ImGuiTreeNodeFlags_DefaultOpen)) {
+
+        const auto* ss = m_state.patientData->getStructureSet();
+        char structLabel[64];
+        snprintf(structLabel, sizeof(structLabel), "Structures (%d)##structSection",
+                 ss ? static_cast<int>(ss->getCount()) : 0);
+        // Contour visibility is the main interaction of the import/contouring
+        // step, so this list starts expanded there; elsewhere it starts collapsed.
+        // DefaultOpen covers the first-ever render (fresh import); the one-shot
+        // force re-applies the workspace default on every workspace switch.
+        const ImGuiTreeNodeFlags structFlags =
+            (m_workspace == Workspace::ImportContouring) ? ImGuiTreeNodeFlags_DefaultOpen
+                                                         : ImGuiTreeNodeFlags_None;
+        if (m_forceStructOpen >= 0) {
+            ImGui::SetNextItemOpen(m_forceStructOpen == 1, ImGuiCond_Always);
+            m_forceStructOpen = -1;
+        }
+        if (layout::accentHeader(structLabel, structFlags)) {
             renderStructureList();
+        }
+
+        if (m_workspace != Workspace::Planning) {
+            layout::nextStepHint("configure the plan in the Planning workspace (F2).");
         }
     } else {
         ImGui::TextDisabled("No patient data loaded");
@@ -113,6 +135,14 @@ void PatientPanel::render() {
     }
     
     ImGui::End();
+}
+
+void PatientPanel::setWorkspace(Workspace ws) {
+    m_workspace = ws;
+    // Leaving Import/Contouring: the modal import popup must go away at once.
+    if (ws != Workspace::ImportContouring) m_showImportDialog = false;
+    // Structures list starts expanded only in Import/Contouring.
+    m_forceStructOpen = (ws == Workspace::ImportContouring) ? 1 : 0;
 }
 
 void PatientPanel::renderImportDialog() {
@@ -238,7 +268,7 @@ void PatientPanel::renderFileBrowser() {
 void PatientPanel::renderPatientInfo() {
     if (!m_state.patientData) return;
     
-    if (ImGui::CollapsingHeader("Patient Information", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (layout::accentHeader("Patient Information", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Indent();
         
         if (auto* patient = m_state.patientData->getPatient()) {
@@ -325,9 +355,15 @@ void PatientPanel::renderStructureList() {
         return clicked;
     };
 
+    layout::pushDenseTable();
+    // Rows contain eye image buttons: text height + frame padding, not just
+    // a text line. Underestimating adds a phantom scroll to the table.
     if (ImGui::BeginTable("Structures", 3, layout::contentTableFlags,
-                          layout::tableSize(structures->getCount(), ImGui::GetFrameHeight(),
-                                            ImGui::GetFrameHeight()))) {
+                          layout::tableSize(structures->getCount(),
+                                            ImGui::GetTextLineHeight() +
+                                                ImGui::GetStyle().FramePadding.y * 2.0f,
+                                            ImGui::GetTextLineHeight() +
+                                                ImGui::GetStyle().FramePadding.y * 2.0f))) {
         ImGui::TableSetupColumn("Name");
         ImGui::TableSetupColumn("Type");
         ImGui::TableSetupColumn("Contours");
@@ -379,6 +415,7 @@ void PatientPanel::renderStructureList() {
         
         ImGui::EndTable();
     }
+    layout::popDenseTable();
 }
 
 void PatientPanel::renderDoseList() {
@@ -396,14 +433,14 @@ void PatientPanel::renderDoseList() {
     ImGui::EndDisabled();
     ImGui::Spacing();
 
-    if (ImGui::BeginTable("DoseList", 5,
+    layout::pushDenseTable();
+    if (ImGui::BeginTable("DoseList", 4,
             ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | layout::contentTableFlags,
-            layout::tableSize(static_cast<size_t>(dm.count()), ImGui::GetFrameHeight()))) {
+            layout::tableSize(static_cast<size_t>(dm.count()), ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2.0f))) {
         ImGui::TableSetupColumn("##sel", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFrameHeight());
         ImGui::TableSetupColumn("Name");
         ImGui::TableSetupColumn("Performed on");
         ImGui::TableSetupColumn("Max (Gy)");
-        ImGui::TableSetupColumn("##del");
         ImGui::TableHeadersRow();
 
         bool taskBusy = m_state.taskRunning;
@@ -444,6 +481,13 @@ void PatientPanel::renderDoseList() {
             }
             ImGui::PopStyleColor(3);
             if (taskBusy) ImGui::EndDisabled();
+
+            // Right-click anywhere on the row: context menu with Delete.
+            if (ImGui::BeginPopupContextItem(("##dctx" + std::to_string(i)).c_str())) {
+                ImGui::TextDisabled("%s", entry->name.c_str());
+                if (ImGui::MenuItem("Delete") && !taskBusy) toRemove = i;
+                ImGui::EndPopup();
+            }
 
             // Draw selection indicator circle directly via DrawList
             float radius = ImGui::GetTextLineHeight() * 0.35f;
@@ -512,14 +556,6 @@ void PatientPanel::renderDoseList() {
             } else {
                 ImGui::TextDisabled("-");
             }
-
-            // Delete button
-            ImGui::TableNextColumn();
-            if (taskBusy) ImGui::BeginDisabled();
-            if (ImGui::SmallButton(("X##ddel" + std::to_string(i)).c_str())) {
-                toRemove = i;
-            }
-            if (taskBusy) ImGui::EndDisabled();
         }
 
         if (toRemove >= 0) {
@@ -529,6 +565,7 @@ void PatientPanel::renderDoseList() {
 
         ImGui::EndTable();
     }
+    layout::popDenseTable();
 }
 
 void PatientPanel::importDicom(const std::string& path) {
@@ -690,6 +727,7 @@ void PatientPanel::update() {
             m_state.taskRunning = false;
             m_state.taskProgress = 1.0f;
             m_state.taskStatus = m_importError.empty() ? "DICOM import complete" : m_importError;
+            if (m_importError.empty()) m_state.dicomImportJustFinished = true;
             Logger::info(m_importError.empty() ? "DICOM import successful" : "DICOM images and structures imported; RTPLAN build failed");
         }
         if (m_isImporting) startImportStage();

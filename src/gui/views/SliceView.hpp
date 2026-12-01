@@ -32,7 +32,7 @@ public:
 
     /// Set dose overlay data (nullptr to disable)
     void setDoseData(const DoseMatrix* dose, const Grid* doseGrid);
-    void setDelivery(const DeliveryPlayback* delivery) { m_delivery = delivery; }
+    void setDelivery(DeliveryPlayback* delivery) { m_delivery = delivery; }
     
 private:
     void updateTexture();
@@ -49,7 +49,7 @@ private:
     static void jetColormap(float t, unsigned char& r, unsigned char& g, unsigned char& b);
     
     PatientData* m_patientData = nullptr;
-    const DeliveryPlayback* m_delivery = nullptr;
+    DeliveryPlayback* m_delivery = nullptr;
     SliceOrientation m_orientation;
     
     size_t m_currentSlice = 0;
@@ -92,6 +92,8 @@ private:
     const Grid* m_doseGrid = nullptr;
     unsigned int m_doseTextureID = 0;
     bool m_showDose = true;
+    // Delivery overlays are opt-in per slice view (always on in the 3D view).
+    bool m_showDelivery = false;
     float m_doseAlpha = 0.8f;
     float m_doseThresholdGy = 0.5f; // Absolute dose [Gy] below which dose is not shown
     bool m_doseNeedsUpdate = true;

@@ -13,7 +13,8 @@ namespace optirad {
 /// Supports comparison of two dose maps side-by-side.
 class DoseStatsPanel : public IPanel {
 public:
-    DoseStatsPanel(GuiAppState& state);
+    /// csvIcon: texture id of a white CSV-icon mask, tinted per theme at draw time.
+    explicit DoseStatsPanel(GuiAppState& state, unsigned int csvIcon = 0);
 
     std::string getName() const override { return "Dose Statistics"; }
     void update() override {}
@@ -30,8 +31,13 @@ private:
 
     // State tracking for auto-refresh
     int m_doseVersion = -1;
+    const StructureSet* m_structSet = nullptr;
+
+    // CSV export icon (drawn in the window's tab/title bar)
+    unsigned int m_csvIcon;
 
     void computeStats();
+    void renderTabBarExportButton();
     void renderStatsTable();
     void renderCompareSelector();
     void exportStatsCSV();

@@ -14,6 +14,33 @@ LeafSequencingPanel::~LeafSequencingPanel() {
     if (m_thread.joinable()) m_thread.join();
 }
 
+void LeafSequencingPanel::update() {
+    if (!m_isRunning || !m_isDone.exchange(false)) return;
+
+    if (m_thread.joinable()) m_thread.join();
+    m_isRunning = false;
+    m_state.taskRunning = false;
+
+    if (m_pipelineResult.beamSequences.empty()) return;
+
+    m_state.leafSequences = std::move(m_pipelineResult.beamSequences);
+    m_state.deliverableWeights = std::move(m_pipelineResult.deliverableWeights);
+    m_state.deliverableStats = std::move(m_pipelineResult.deliverableStats);
+
+    if (m_pipelineResult.deliverableDose) {
+        m_state.deliverableDoseResult = m_pipelineResult.deliverableDose;
+        int seqNum = m_state.nextLeafSeqNumber();
+        int doseId = m_state.doseStore.addDose(
+            "Leaf Sequencing #" + std::to_string(seqNum),
+            m_pipelineResult.deliverableDose,
+            m_state.computeGrid);
+        m_state.incrementLeafSeqCount();
+        m_state.cacheLeafSequencing(doseId, m_state.activeOptDoseId);
+        m_displayCache[doseId] = {m_statusMessage};
+        m_state.syncSelectedDose();
+    }
+}
+
 void LeafSequencingPanel::renderArc() {
     const bool imported = m_state.arcResult && m_state.arcResult->fromGivenSequence;
     ImGui::TextUnformatted(imported ? "VMAT: leaf positions and MU of the imported RTPLAN (no DAO)"
@@ -36,7 +63,8 @@ void LeafSequencingPanel::renderArc() {
         ImGui::Text("Slowest gantry speed: %.2f deg/s | max leaf speed: %.1f mm/s",
                     seq.minGantrySpeed, seq.maxLeafSpeed);
 
-        if (ImGui::CollapsingHeader("Control Points")) {
+        if (layout::accentHeader("Control Points")) {
+            layout::pushDenseTable();
             if (ImGui::BeginTable("CpTable", 6,
                     ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | layout::contentTableFlags |
                     ImGuiTableFlags_ScrollY, ImVec2(0, 220))) {
@@ -60,6 +88,7 @@ void LeafSequencingPanel::renderArc() {
                 }
                 ImGui::EndTable();
             }
+            layout::popDenseTable();
         }
     }
 }
@@ -76,6 +105,7 @@ void LeafSequencingPanel::renderImportedSegments() {
     }
     ImGui::TextColored(getThemeColors().passText, "%zu beams | %zu segments | %.1f MU/fraction (weight %.2f)",
                        seqs.size(), segments, total * muScale, total);
+    layout::pushDenseTable();
     if (ImGui::BeginTable("ImportedSeqTable", 4,
             ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | layout::contentTableFlags | ImGuiTableFlags_ScrollY)) {
         ImGui::TableSetupScrollFreeze(0, 1);
@@ -95,6 +125,7 @@ void LeafSequencingPanel::renderImportedSegments() {
         }
         ImGui::EndTable();
     }
+    layout::popDenseTable();
 }
 
 void LeafSequencingPanel::render() {
@@ -152,7 +183,7 @@ void LeafSequencingPanel::render() {
 
     // ── Settings ──
     if (m_isRunning) ImGui::BeginDisabled();
-    if (ImGui::CollapsingHeader("Sequencer Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (layout::accentHeader("Sequencer Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::SliderInt("Intensity Levels", &m_numLevels, 5, 30);
         ImGui::InputFloat("Min Segment MU", &m_minSegmentMU, 0.1f, 1.0f, "%.1f");
         if (m_minSegmentMU < 0.0f) m_minSegmentMU = 0.0f;
@@ -173,39 +204,8 @@ void LeafSequencingPanel::render() {
                 ("Beam " + std::to_string(cur) + " / " + std::to_string(tot)).c_str());
         }
 
-        if (m_isDone) {
-            m_thread.join();
-            m_isRunning = false;
-            m_isDone = false;
-            m_state.taskRunning = false;
-
-            if (!m_pipelineResult.beamSequences.empty()) {
-                m_state.leafSequences = std::move(m_pipelineResult.beamSequences);
-                m_state.deliverableWeights = std::move(m_pipelineResult.deliverableWeights);
-                m_state.deliverableStats = std::move(m_pipelineResult.deliverableStats);
-
-                // Add deliverable dose to DoseManager
-                if (m_pipelineResult.deliverableDose) {
-                    m_state.deliverableDoseResult = m_pipelineResult.deliverableDose;
-                    int seqNum = m_state.nextLeafSeqNumber();
-                    int doseId = m_state.doseStore.addDose(
-                        "Leaf Sequencing #" + std::to_string(seqNum),
-                        m_pipelineResult.deliverableDose,
-                        m_state.computeGrid);
-                    m_state.incrementLeafSeqCount();
-
-                    // Cache leaf seq results BEFORE syncSelectedDose
-                    m_state.cacheLeafSequencing(doseId, m_state.activeOptDoseId);
-
-                    // Cache display state
-                    m_displayCache[doseId] = {m_statusMessage};
-
-                    m_state.syncSelectedDose();
-                }
-            }
-        }
     } else {
-        if (ImGui::Button("Run Leaf Sequencing", layout::fullWidthButtonSize("Run Leaf Sequencing", 30))) {
+        if (layout::primaryButton("Run Leaf Sequencing", layout::fullWidthButtonSize("Run Leaf Sequencing", 30))) {
             if (m_thread.joinable()) m_thread.join();
 
             m_state.resetLeafSequence();
@@ -263,7 +263,8 @@ void LeafSequencingPanel::render() {
         ImGui::Spacing();
         ImGui::TextColored(getThemeColors().passText, "%s", m_statusMessage.c_str());
 
-        if (ImGui::CollapsingHeader("Per-Beam Results", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (layout::accentHeader("Per-Beam Results", ImGuiTreeNodeFlags_DefaultOpen)) {
+            layout::pushDenseTable();
             if (ImGui::BeginTable("SeqTable", 4,
                     ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | layout::contentTableFlags |
                     ImGuiTableFlags_ScrollY)) {
@@ -289,6 +290,7 @@ void LeafSequencingPanel::render() {
 
                 ImGui::EndTable();
             }
+            layout::popDenseTable();
         }
     }
 

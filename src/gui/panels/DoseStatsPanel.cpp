@@ -4,6 +4,7 @@
 #include "DoseStatsCsv.hpp"
 #include "utils/Logger.hpp"
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -16,7 +17,82 @@
 
 namespace optirad {
 
-DoseStatsPanel::DoseStatsPanel(GuiAppState& state) : m_state(state) {}
+namespace {
+
+bool isTabBarButtonHovered(ImGuiWindow* window, const ImVec2& min, const ImVec2& max) {
+    ImGuiContext& g = *ImGui::GetCurrentContext();
+    if (window->DockNode && window->DockNode->VisibleWindow != window) return false;
+    ImGuiWindow* hovered = g.HoveredWindow;
+    bool windowIsHovered = hovered == window;
+    if (!windowIsHovered && window->DockNode && hovered && hovered->DockNodeAsHost) {
+        windowIsHovered = ImGui::DockNodeGetRootNode(window->DockNode) == hovered->DockNodeAsHost;
+    }
+    if (!windowIsHovered || ImGui::IsPopupOpen(
+            "##none", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
+        return false;
+    const ImVec2 mouse = ImGui::GetMousePos();
+    return mouse.x >= min.x && mouse.x < max.x && mouse.y >= min.y && mouse.y < max.y;
+}
+
+void consumeTabBarButtonClick(ImGuiWindow* window) {
+    ImGuiContext& g = *ImGui::GetCurrentContext();
+    if (g.ActiveId == window->MoveId) ImGui::ClearActiveID();
+    if (g.MovingWindow &&
+        g.MovingWindow->RootWindowDockTree == window->RootWindowDockTree)
+        g.MovingWindow = nullptr;
+}
+
+} // namespace
+
+DoseStatsPanel::DoseStatsPanel(GuiAppState& state, unsigned int csvIcon)
+    : m_state(state), m_csvIcon(csvIcon) {}
+
+// CSV export icon button drawn into the window's tab bar (docked windows) or
+// title bar (floating), mirroring DeliveryPanel::renderTabBarQuickControls.
+void DoseStatsPanel::renderTabBarExportButton() {
+    if (!m_csvIcon) return;
+
+    ImGuiWindow* win = ImGui::GetCurrentWindow();
+    const ImVec2 wpos = win->Pos;
+    const ImVec2 wsize = win->Size;
+    const float barH = ImGui::GetFrameHeight();
+    const float titleH = win->TitleBarHeight;
+    float y1, y2;
+    if (titleH > 0.0f) {
+        y1 = wpos.y + 1.0f;
+        y2 = wpos.y + titleH - 1.0f;
+    } else {
+        y1 = wpos.y - barH + 1.0f;
+        y2 = wpos.y - 1.0f;
+    }
+    if (y2 - y1 < 8.0f) return;
+
+    auto* dl = ImGui::GetForegroundDrawList();
+    const float s = barH - 6.0f;
+    const float yc = (y1 + y2) * 0.5f;
+
+    // One slot at the right end, keeping clear of the window close button.
+    const ImVec2 a(wpos.x + wsize.x - s - barH - 6.0f, yc - s * 0.5f);
+    const ImVec2 b(a.x + s, a.y + s);
+
+    const bool hover = isTabBarButtonHovered(win, a, b);
+
+    if (hover)
+        dl->AddRectFilled(a, b, ImGui::GetColorU32(ImGuiCol_HeaderHovered), 3.0f);
+
+    // The icon is loaded as a white mask; tint it with the theme text color
+    // so it matches the tab/title bar text in both themes.
+    dl->AddImage(reinterpret_cast<ImTextureID>(
+                     static_cast<unsigned long long>(m_csvIcon)),
+                 {a.x + 1.0f, a.y + 1.0f}, {b.x - 1.0f, b.y - 1.0f},
+                 ImVec2(0, 0), ImVec2(1, 1),
+                 ImGui::GetColorU32(ImGuiCol_Text));
+
+    if (hover && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        exportStatsCSV();
+        consumeTabBarButtonClick(win);
+    }
+}
 
 void DoseStatsPanel::computeStats() {
     m_stats.clear();
@@ -51,11 +127,15 @@ void DoseStatsPanel::render() {
         return;
     }
 
-    // Auto-refresh when dose manager version changes
+    // Auto-refresh when the dose set changes or structures arrive late
+    // (the staged import adds the dose before the structure set exists).
     int currentVersion = m_state.doseStore.version();
-    if (currentVersion != m_doseVersion) {
+    const StructureSet* ss =
+        m_state.patientData ? m_state.patientData->getStructureSet() : nullptr;
+    if (currentVersion != m_doseVersion || ss != m_structSet) {
         computeStats();
         m_doseVersion = currentVersion;
+        m_structSet = ss;
     }
 
     // Comparison selector
@@ -63,9 +143,8 @@ void DoseStatsPanel::render() {
         renderCompareSelector();
     }
 
-    if (ImGui::Button("Export CSV")) {
-        exportStatsCSV();
-    }
+    // Export lives as an icon button in the window's tab/title bar.
+    renderTabBarExportButton();
 
     ImGui::Spacing();
 
@@ -207,14 +286,16 @@ void DoseStatsPanel::renderStatsTable() {
 
     constexpr int numCols = 16;
 
+    layout::pushDenseTable();
     if (ImGui::BeginTable("DoseStatsTable", numCols,
             ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | layout::contentTableFlags |
-            ImGuiTableFlags_ScrollY)) {
+            ImGuiTableFlags_ScrollY | ImGuiTableFlags_Hideable)) {
 
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Structure");
-        ImGui::TableSetupColumn("Voxels");
-        ImGui::TableSetupColumn("Coverage (%)");
+        // Secondary info: hidden by default, toggle via the header menu.
+        ImGui::TableSetupColumn("Voxels", ImGuiTableColumnFlags_DefaultHide);
+        ImGui::TableSetupColumn("Coverage (%)", ImGuiTableColumnFlags_DefaultHide);
         ImGui::TableSetupColumn("Min (Gy)");
         ImGui::TableSetupColumn("Max (Gy)");
         ImGui::TableSetupColumn("Mean (Gy)");
@@ -293,6 +374,7 @@ void DoseStatsPanel::renderStatsTable() {
 
         ImGui::EndTable();
     }
+    layout::popDenseTable();
 }
 
 } // namespace optirad
