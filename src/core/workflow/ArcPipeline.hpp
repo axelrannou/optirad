@@ -62,9 +62,20 @@ struct ArcProgressSnapshot {
     bool stageFinished = false;
     DaoProgressInfo progress;
     OptimizationBreakdown breakdown;
+    double spacingDeg = 0.0;   // control point spacing of this resolution
 };
 
 using ArcProgressCallback = std::function<void(const ArcProgressSnapshot&)>;
+
+/// A DAO resolution about to be optimized, with its beams (one per control point).
+struct ArcStageInfo {
+    int stage = 1;
+    int stages = 1;
+    double spacingDeg = 0.0;
+    std::shared_ptr<const Stf> controlPointStf;   // not modified after the callback
+};
+
+using ArcStageCallback = std::function<void(const ArcStageInfo&)>;
 
 struct ArcPipelineResult {
     std::vector<ArcProgressSnapshot> progressHistory;
@@ -82,6 +93,10 @@ struct ArcPipelineResult {
 /// VMAT workflow: progressive resolution DAO from a conformal seed, then the delivered dose.
 class ArcPipeline {
 public:
+    /// Control point spacing of every DAO resolution, coarsest first: `finalSpacingDeg` doubled while it stays
+    /// at most `coarsestSpacingDeg` (e.g. 16, 8, 4, 2 deg).
+    static std::vector<double> resolutionSpacings(double finalSpacingDeg, double coarsestSpacingDeg);
+
     /// Build one beam per control point at the given angles, with the same isocenter, bixel width and
     /// target margins as the plan's fluence-optimization beams.
     static std::shared_ptr<Stf> buildControlPointStf(const Plan& plan,
@@ -103,7 +118,7 @@ public:
 
     /// `sectorStf` has one beam per arc sector (centre angle), as built for the plan; its rays (the target
     /// projection) define the conformal seed. The normal tissue objective of `config.base.nto` is added to
-    /// `objectives`.
+    /// `objectives`. `resolutionCallback` receives the beams of every resolution once they are built.
     static ArcPipelineResult run(const Stf& sectorStf,
                                  const Plan& plan,
                                  const PatientData& patientData,
@@ -111,7 +126,8 @@ public:
                                  BuiltObjectives objectives,
                                  const ArcOptimizationConfig& config,
                                  std::function<void(const std::string&)> stageCallback = nullptr,
-                                 ArcProgressCallback progressCallback = nullptr);
+                                 ArcProgressCallback progressCallback = nullptr,
+                                 ArcStageCallback resolutionCallback = nullptr);
 
     /// Final dose step of `run`: the delivered dose of `result.sequence` on `result.controlPointStf` (engine,
     /// backend and leaf-motion settings of `config`) and its statistics against `prescribedDose` (Gy, whole course).

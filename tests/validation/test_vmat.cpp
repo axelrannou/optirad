@@ -485,6 +485,13 @@ TEST(ArcPipelineTest, MuPenaltyLowersTheTotalMuWhileTheTargetStaysCovered) {
 }
 
 
+TEST(ArcPipelineTest, ResolutionSpacingsDoubleUpToTheCoarsestSpacing) {
+    EXPECT_EQ(ArcPipeline::resolutionSpacings(2.0, 16.0), (std::vector<double>{16.0, 8.0, 4.0, 2.0}));
+    EXPECT_EQ(ArcPipeline::resolutionSpacings(3.0, 16.0), (std::vector<double>{12.0, 6.0, 3.0}));
+    EXPECT_EQ(ArcPipeline::resolutionSpacings(20.0, 16.0), (std::vector<double>{20.0}));
+    EXPECT_TRUE(ArcPipeline::resolutionSpacings(0.0, 16.0).empty());
+}
+
 TEST(ArcPipelineTest, ProgressiveDaoRefinesThroughSeveralResolutionsAndRespectsTheLimits) {
     ArcFixture f;
     const Grid doseGrid = Grid::createDoseGrid(f.patient->getGrid(), {5.0, 5.0, 5.0});
@@ -495,10 +502,26 @@ TEST(ArcPipelineTest, ProgressiveDaoRefinesThroughSeveralResolutionsAndRespectsT
     cfg.coarsestSpacingDeg = 40.0;   // 40, 20, 10 deg control points: 2, 5, 9
     cfg.iterationsPerResolution = 15;
 
+    std::vector<ArcStageInfo> stages;
     const auto r = ArcPipeline::run(*f.built.stf, *f.built.plan, *f.patient, doseGrid,
-                                    ptvObjective(*f.patient, doseGrid, 60.0), cfg);
+                                    ptvObjective(*f.patient, doseGrid, 60.0), cfg, nullptr, nullptr,
+                                    [&](const ArcStageInfo& info) { stages.push_back(info); });
     ASSERT_EQ(r.sequence.controlPoints.size(), 9u);
     EXPECT_EQ(r.controlPointStf->getCount(), 9u);
+    // One beam set per resolution, one beam per control point; the last one is the result's.
+    ASSERT_EQ(stages.size(), 3u);
+    const double spacings[] = {40.0, 20.0, 10.0};
+    const size_t beams[] = {2, 5, 9};
+    for (size_t i = 0; i < stages.size(); ++i) {
+        EXPECT_EQ(stages[i].stage, static_cast<int>(i + 1));
+        EXPECT_EQ(stages[i].stages, 3);
+        EXPECT_DOUBLE_EQ(stages[i].spacingDeg, spacings[i]);
+        ASSERT_TRUE(stages[i].controlPointStf);
+        EXPECT_EQ(stages[i].controlPointStf->getCount(), beams[i]);
+    }
+    EXPECT_EQ(stages.back().controlPointStf.get(), r.controlPointStf.get());
+    for (const auto& sample : r.progressHistory)
+        EXPECT_DOUBLE_EQ(sample.spacingDeg, spacings[sample.stage - 1]);
     EXPECT_GT(r.leafIterations, 0);
     EXPECT_LT(r.finalLeafObjective, r.initialLeafObjective);
     EXPECT_NEAR(ptvMeanDose(r), 60.0, 0.25 * 60.0);

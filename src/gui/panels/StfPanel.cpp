@@ -1,5 +1,6 @@
 #include "StfPanel.hpp"
 #include "../Layout.hpp"
+#include "../Theme.hpp"
 #include "steering/PhotonIMRTStfGenerator.hpp"
 #include "../views/renderers/BeamRenderer.hpp"
 #include "utils/Logger.hpp"
@@ -35,28 +36,42 @@ void StfPanel::render() {
 
     // Show plan summary
     const auto& plan = m_state.plan;
-    const auto& stfProps = plan->getStfProperties();
+    const Stf* stf = m_state.displayStf();
     ImGui::Text("Plan: %s", plan->getName().c_str());
-    ImGui::Text("Mode: %s | Beams: %zu | Bixel: %.1f mm",
+    ImGui::Text("Mode: %s | Bixel: %.1f mm",
                 plan->getRadiationMode().c_str(),
-                stfProps.gantryAngles.size(),
-                stfProps.bixelWidth);
+                plan->getStfProperties().bixelWidth);
+
+    // VMAT beams are rebuilt at every DAO resolution (one beam per control point).
+    if (plan->isVmat()) {
+        const auto& colors = getThemeColors();
+        if (m_state.daoStageStf) {
+            ImGui::TextColored(colors.progressText, "DAO resolution %d/%d: %g deg control points",
+                               m_state.daoStage, m_state.daoStages, m_state.daoStageSpacingDeg);
+        } else if (stf != m_state.stf.get()) {
+            ImGui::TextColored(colors.passText, "Optimized arc: %g deg control points",
+                               plan->getVmatSettings().controlPointSpacingDeg);
+        } else {
+            ImGui::TextDisabled("Arc geometry before DAO (%g deg sectors).",
+                                plan->getVmatSettings().optimizationSpacingDeg);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Only used to start the DAO. Each DAO resolution builds\n"
+                                  "one beam per control point; they are shown here while it runs.");
+        }
+    }
 
     ImGui::Separator();
     ImGui::Spacing();
 
     // ── Show STF results ──
-    if (m_state.stfGenerated()) {
-        ImGui::Spacing();
-        ImGui::Separator();
-        
+    if (stf && !stf->isEmpty()) {
         if (!m_statusMessage.empty()) {
             ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "%s", m_statusMessage.c_str());
         }
 
-        ImGui::Text("Beams:  %zu", m_state.stf->getCount());
-        ImGui::Text("Rays:   %zu", m_state.stf->getTotalNumOfRays());
-        ImGui::Text("Bixels: %zu", m_state.stf->getTotalNumOfBixels());
+        ImGui::Text("Beams:  %zu", stf->getCount());
+        ImGui::Text("Rays:   %zu", stf->getTotalNumOfRays());
+        ImGui::Text("Bixels: %zu", stf->getTotalNumOfBixels());
 
         ImGui::Spacing();
 
@@ -74,8 +89,8 @@ void StfPanel::render() {
                 ImGui::TableSetupColumn("Energy");
                 ImGui::TableHeadersRow();
 
-                for (size_t i = 0; i < m_state.stf->getCount(); ++i) {
-                    const auto* beam = m_state.stf->getBeam(i);
+                for (size_t i = 0; i < stf->getCount(); ++i) {
+                    const auto* beam = stf->getBeam(i);
                     if (!beam) continue;
 
                     ImGui::TableNextRow();
@@ -113,8 +128,8 @@ void StfPanel::render() {
                 float remainH = ImGui::GetContentRegionAvail().y;
                 ImGui::BeginChild("BeamVisScroll", ImVec2(-1, remainH > 60.0f ? remainH : 200.0f),
                                   true, ImGuiWindowFlags_HorizontalScrollbar);
-                for (size_t i = 0; i < m_beamRenderer->getBeamCount(); ++i) {
-                    const auto* beam = m_state.stf->getBeam(i);
+                for (size_t i = 0; i < m_beamRenderer->getBeamCount() && i < stf->getCount(); ++i) {
+                    const auto* beam = stf->getBeam(i);
                     if (!beam) continue;
 
                     bool visible = m_beamRenderer->isBeamVisible(i);

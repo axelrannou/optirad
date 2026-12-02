@@ -537,14 +537,14 @@ void Application::run() {
         m_sagittalView->setPatientData(data);
         m_coronalView->setPatientData(data);
 
-        m_view3D->setStf(m_appState.stf.get());
-        m_stfPanel->setBeamRenderer(m_view3D->getBeamRenderer());
-
         // Complete async jobs even when their owning panel is hidden by the
         // active workspace; render() is intentionally visibility-gated.
         m_planningPanel->update();
         m_optimizationPanel->update();
         m_leafSequencingPanel->update();
+
+        m_view3D->setStf(m_appState.displayStf());
+        m_stfPanel->setBeamRenderer(m_view3D->getBeamRenderer());
 
         std::vector<const PhaseSpaceBeamSource*> sources;
         if (m_appState.phaseSpaceLoaded()) {

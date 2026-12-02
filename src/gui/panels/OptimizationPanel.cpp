@@ -25,6 +25,7 @@ OptimizationPanel::~OptimizationPanel() {
 }
 
 void OptimizationPanel::update() {
+    m_dao.update();
     if (!m_isOptimizing || !m_optimizationDone.exchange(false)) return;
 
     if (m_optThread.joinable()) m_optThread.join();

@@ -35,6 +35,14 @@ struct VmatSettings {
     std::vector<ArcSpec> arcs{ArcSpec{}};
     double optimizationSpacingDeg = 10.0; // angular width of one arc sector (one STF beam)
     double controlPointSpacingDeg = 2.0;  // angular width of one delivered control point
+
+    /// Sector width matching a control point spacing: the smallest multiple of
+    /// `cpSpacing` at or near 10 degrees. Keeps the number of ray-traced
+    /// optimization beams stable while the user only sets the control points.
+    static double deriveOptimizationSpacingDeg(double cpSpacing) {
+        if (!(cpSpacing > 0.0)) return 0.0;
+        return cpSpacing * static_cast<double>(std::max(1L, std::lround(10.0 / cpSpacing)));
+    }
 };
 
 /// A fluence-optimization beam covering one angular sector of an arc.

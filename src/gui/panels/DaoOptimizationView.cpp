@@ -26,6 +26,7 @@ void DaoOptimizationView::renderSettings() {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Control point spacing of the first resolution; halved until the plan's spacing\n"
                           "(progressive resolution, as in Eclipse).");
+    renderResolutionSchedule();
     ImGui::InputFloat("MU penalty", &m_muPenalty, 0.05f, 0.25f, "%.2f");
     m_muPenalty = std::max(m_muPenalty, 0.0f);
     if (ImGui::IsItemHovered())
@@ -38,6 +39,28 @@ void DaoOptimizationView::renderSettings() {
     ImGui::Checkbox("Integrate leaf motion", &m_integrateMotion);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Dose of a control point = average over the leaf motion in its slice.");
+}
+
+void DaoOptimizationView::renderResolutionSchedule() {
+    if (!m_state.plan || !m_state.plan->isVmat()) return;
+    VmatSettings settings = m_state.plan->getVmatSettings();
+    const auto spacings = ArcPipeline::resolutionSpacings(settings.controlPointSpacingDeg,
+                                                          static_cast<double>(m_coarsestSpacing));
+    if (spacings.empty()) return;
+    // One beam per control point is built at every resolution.
+    std::string schedule;
+    for (size_t i = 0; i < spacings.size(); ++i) {
+        settings.controlPointSpacingDeg = spacings[i];
+        char part[48];
+        snprintf(part, sizeof(part), "%s%g deg (%zu)", i ? " > " : "", spacings[i],
+                 ArcGeometry::controlPoints(settings).size());
+        schedule += part;
+    }
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("Resolutions: %s", schedule.c_str());
+    ImGui::PopTextWrapPos();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Control point spacing (number of control points = beams) of every resolution.");
 }
 
 void DaoOptimizationView::start(std::vector<ObjectiveSpec> specs, const OptimizationConfig& config) {
@@ -75,7 +98,10 @@ void DaoOptimizationView::start(std::vector<ObjectiveSpec> specs, const Optimiza
         std::lock_guard<std::mutex> lock(m_mutex);
         m_progress.clear();
         m_stage = "Preparing DAO";
+        m_stageInfo = {};
+        m_stageInfoNew = false;
     }
+    m_state.clearDaoStage();
     m_displayHistory.clear();
     m_progressStage = 0;
 
@@ -93,6 +119,11 @@ void DaoOptimizationView::start(std::vector<ObjectiveSpec> specs, const Optimiza
                 [this](const ArcProgressSnapshot& snapshot) {
                     std::lock_guard<std::mutex> lock(m_mutex);
                     m_progress.push_back(snapshot);
+                },
+                [this](const ArcStageInfo& info) {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    m_stageInfo = info;
+                    m_stageInfoNew = true;
                 }));
             const auto& seq = m_pending->sequence;
             char buf[256];
@@ -108,6 +139,40 @@ void DaoOptimizationView::start(std::vector<ObjectiveSpec> specs, const Optimiza
     });
 }
 
+void DaoOptimizationView::update() {
+    if (!m_running) return;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_stageInfoNew) {
+            m_state.daoStageStf = m_stageInfo.controlPointStf;
+            m_state.daoStage = m_stageInfo.stage;
+            m_state.daoStages = m_stageInfo.stages;
+            m_state.daoStageSpacingDeg = m_stageInfo.spacingDeg;
+            m_stageInfoNew = false;
+        }
+    }
+    if (!m_done) return;
+    m_thread.join();
+    m_running = false;
+    m_done = false;
+    m_state.taskRunning = false;
+    m_state.clearDaoStage();
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_stageInfo = {};
+    }
+    if (m_pending) {
+        const int number = m_state.nextLeafSeqNumber();
+        const int doseId = m_state.doseStore.addDose(
+            "VMAT DAO #" + std::to_string(number), m_pending->dose, m_state.computeGrid);
+        m_state.incrementLeafSeqCount();
+        m_state.arcCache[doseId] = {m_pending, -1};
+        m_state.syncSelectedDose();
+        m_state.optimizationJustFinished = true;
+        m_pending.reset();
+    }
+}
+
 void DaoOptimizationView::renderStatus() {
     if (m_running) {
         {
@@ -115,22 +180,6 @@ void DaoOptimizationView::renderStatus() {
             ImGui::TextColored(getThemeColors().progressText, "%s...", m_stage.c_str());
         }
         ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), ImVec2(-1, 0));
-        if (m_done) {
-            m_thread.join();
-            m_running = false;
-            m_done = false;
-            m_state.taskRunning = false;
-            if (m_pending) {
-                const int number = m_state.nextLeafSeqNumber();
-                const int doseId = m_state.doseStore.addDose(
-                    "VMAT DAO #" + std::to_string(number), m_pending->dose, m_state.computeGrid);
-                m_state.incrementLeafSeqCount();
-                m_state.arcCache[doseId] = {m_pending, -1};
-                m_state.syncSelectedDose();
-                m_state.optimizationJustFinished = true;
-                m_pending.reset();
-            }
-        }
         return;
     }
     if (!m_status.empty()) {
@@ -195,8 +244,13 @@ void DaoOptimizationView::renderProgress() {
     }
     if (!selected) return;
     const auto& sample = *selected;
-    ImGui::Text("Resolution %d/%d | %zu control points | iteration %d/%d",
-        sample.stage, sample.stages, sample.controlPoints, sample.progress.iteration, sample.maxIterations);
+    if (sample.spacingDeg > 0.0)
+        ImGui::Text("Resolution %d/%d | %g deg | %zu control points | iteration %d/%d",
+            sample.stage, sample.stages, sample.spacingDeg, sample.controlPoints,
+            sample.progress.iteration, sample.maxIterations);
+    else
+        ImGui::Text("Resolution %d/%d | %zu control points | iteration %d/%d",
+            sample.stage, sample.stages, sample.controlPoints, sample.progress.iteration, sample.maxIterations);
     const float fraction = sample.stageFinished ? 1.0f :
         static_cast<float>(sample.progress.iteration) / std::max(sample.maxIterations, 1);
     ImGui::ProgressBar(std::clamp(fraction, 0.0f, 1.0f), ImVec2(-1, 0),

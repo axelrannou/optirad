@@ -182,10 +182,11 @@ class IPanel {
 
 - Radiation mode selector (photons)
 - Machine selector (Generic, TrueBeamSTx_6X, TrueBeamSTx_6FFF, Varian_TrueBeam6MV; default TrueBeamSTx_6X). "Apply RTPLAN settings" selects TrueBeamSTx_6X or TrueBeamSTx_6FFF from the plan's beam mode
-- Delivery defaults to VMAT with a clockwise 0 to 360 degree arc, 10 degree sectors,
-  2 degree control point spacing, and 3 mm bixels (also the CLI planning defaults)
+- Delivery defaults to VMAT with a clockwise 0 to 360 degree arc and 2 degree
+  control point spacing (also the CLI planning defaults). The optimization beam
+  (arc sector) width is derived from the control point spacing (~10 deg).
 - SMLC uses the configured gantry range (start, step, stop-exclusive) or explicit
-  list, with one beam per gantry entry. Arc sector width applies only to VMAT.
+  list, with one beam per gantry entry.
 - Bixel width slider
 - Number of fractions input
 - **Create Plan** button → creates `Plan` with `StfProperties`
@@ -200,6 +201,10 @@ class IPanel {
 - Per-beam summary table (gantry angle, ray count)
 - Per-beam visibility toggles (for 3D view)
 - Generation progress indicator
+- VMAT: shows the beams of the running DAO resolution (one per control point, rebuilt at every
+  resolution), then the control point beams of the selected DAO result; before the DAO only the
+  arc seed geometry exists (`GuiAppState::displayStf`). The Planning panel reports control points only;
+  the Optimization panel's DAO settings list the spacing and control point count of every resolution.
 
 ### PhaseSpacePanel
 

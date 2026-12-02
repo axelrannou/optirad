@@ -37,6 +37,7 @@ const Aperture* neighbour(const ArcSequenceResult& sequence, size_t index, int s
 struct RefineOptions {
     int stage = 1;
     int stages = 1;
+    double spacingDeg = 0.0;        // control point spacing of this resolution
     ArcProgressCallback progressCallback;
     int iterations = 0;
     double maxMoveMm = 0.0;         // largest leaf tip move per iteration; 0 = 4 x leafStepMm
@@ -473,7 +474,7 @@ void refineLeaves(ArcPipelineResult& result, const Plan& plan, const PatientData
             info.objective = breakdown.total;
             info.elapsedSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime).count();
             ArcProgressSnapshot snapshot{refine.stage, refine.stages, refine.iterations, count,
-                                         finished, info, std::move(breakdown)};
+                                         finished, info, std::move(breakdown), refine.spacingDeg};
             result.progressHistory.push_back(snapshot);
             refine.progressCallback(snapshot);
         }
@@ -707,12 +708,12 @@ void runProgressive(ArcPipelineResult& result, const Stf& sectorStf,
                     const Plan& plan, const PatientData& patient, const Grid& grid,
                     BuiltObjectives& objectives, const ArcOptimizationConfig& config,
                     const std::function<void(const std::string&)>& say,
-                    const ArcProgressCallback& progressCallback) {
+                    const ArcProgressCallback& progressCallback,
+                    const ArcStageCallback& resolutionCallback) {
     const VmatSettings finalSettings = plan.getVmatSettings();
     const MachineConstraints limits = ArcPipeline::deliveryConstraints(plan);
-    std::vector<double> spacings{finalSettings.controlPointSpacingDeg};
-    while (spacings.back() * 2.0 <= config.coarsestSpacingDeg) spacings.push_back(spacings.back() * 2.0);
-    std::reverse(spacings.begin(), spacings.end());
+    const std::vector<double> spacings =
+        ArcPipeline::resolutionSpacings(finalSettings.controlPointSpacingDeg, config.coarsestSpacingDeg);
 
     ArcSequenceResult previous;
     double muLambda = 0.0;   // stage 1 runs without MU penalty; the penalty is derived at the first stage after it
@@ -739,6 +740,9 @@ void runProgressive(ArcPipelineResult& result, const Stf& sectorStf,
         for (const auto& cp : stage.sequence.controlPoints) geometry.push_back(cp.geometry);
         say("building stage control point beams and preparing dose model");
         stage.controlPointStf = ArcPipeline::buildControlPointStf(plan, patient, geometry);
+        if (resolutionCallback)
+            resolutionCallback({static_cast<int>(level + 1), static_cast<int>(spacings.size()), spacings[level],
+                                stage.controlPointStf});
 
         std::shared_ptr<FluenceDoseModel> preparedModel;
         if (first) {
@@ -754,6 +758,7 @@ void runProgressive(ArcPipelineResult& result, const Stf& sectorStf,
         RefineOptions refine;
         refine.stage = static_cast<int>(level + 1);
         refine.stages = static_cast<int>(spacings.size());
+        refine.spacingDeg = spacings[level];
         refine.progressCallback = progressCallback;
         refine.iterations = last ? 2 * config.iterationsPerResolution : config.iterationsPerResolution;
         refine.reportInitial = first;
@@ -785,6 +790,14 @@ void runProgressive(ArcPipelineResult& result, const Stf& sectorStf,
 }
 
 } // namespace
+
+std::vector<double> ArcPipeline::resolutionSpacings(double finalSpacingDeg, double coarsestSpacingDeg) {
+    if (!(finalSpacingDeg > 0.0)) return {};
+    std::vector<double> spacings{finalSpacingDeg};
+    while (spacings.back() * 2.0 <= coarsestSpacingDeg) spacings.push_back(spacings.back() * 2.0);
+    std::reverse(spacings.begin(), spacings.end());
+    return spacings;
+}
 
 std::shared_ptr<Stf> ArcPipeline::buildControlPointStf(const Plan& plan,
                                                        const PatientData& patientData,
@@ -854,7 +867,8 @@ ArcPipelineResult ArcPipeline::run(const Stf& sectorStf,
                                    BuiltObjectives objectives,
                                    const ArcOptimizationConfig& config,
                                    std::function<void(const std::string&)> stage,
-                                   ArcProgressCallback progressCallback) {
+                                   ArcProgressCallback progressCallback,
+                                   ArcStageCallback resolutionCallback) {
     auto say = [&](const std::string& s) { Logger::info("ArcPipeline: " + s); if (stage) stage(s); };
     if (!plan.isVmat()) throw std::invalid_argument("ArcPipeline: the plan is not a VMAT plan");
     if (config.base.targetDose <= 0.0 || !std::isfinite(config.base.targetDose))
@@ -868,7 +882,8 @@ ArcPipelineResult ArcPipeline::run(const Stf& sectorStf,
         throw std::runtime_error("CUDA arc dose requested but CUDA support was not built");
 #endif
 
-    runProgressive(result, sectorStf, plan, patientData, doseGrid, objectives, config, say, progressCallback);
+    runProgressive(result, sectorStf, plan, patientData, doseGrid, objectives, config, say, progressCallback,
+                   resolutionCallback);
     computeDeliveredDose(result, plan, patientData, doseGrid, config, config.base.targetDose, stage);
     return result;
 }

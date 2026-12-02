@@ -103,7 +103,6 @@ void PlanningPanel::applyImportedPlan() {
             ui.collimator = static_cast<float>(arc.collimatorAngle);
             m_arcs.push_back(ui);
         }
-        m_optSpacing = static_cast<float>(cfg.vmat.optimizationSpacingDeg);
         m_cpSpacing = static_cast<float>(cfg.vmat.controlPointSpacingDeg);
     } else {
         m_deliveryIdx = 0;
@@ -255,12 +254,11 @@ void PlanningPanel::render() {
             }
 
             ImGui::SetNextItemWidth(95.0f);
-            ImGui::InputFloat("Arc sector width (deg)", &m_optSpacing, 0.0f, 0.0f, "%.1f");
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("One beam (ray-traced field) per sector, used for the conformal DAO start.");
-            ImGui::SetNextItemWidth(95.0f);
             ImGui::InputFloat("Control point spacing (deg)", &m_cpSpacing, 0.0f, 0.0f, "%.1f");
-            if (m_cpSpacing > 0.0f && m_optSpacing > 0.0f) {
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Angular width of one delivered control point: the spacing of the\n"
+                                  "last DAO resolution (one beam per control point).");
+            if (m_cpSpacing > 0.0f) {
                 VmatSettings preview;
                 preview.arcs.clear();
                 for (const auto& arc : m_arcs) {
@@ -270,12 +268,8 @@ void PlanningPanel::render() {
                     spec.collimatorAngle = arc.collimator;
                     preview.arcs.push_back(spec);
                 }
-                preview.optimizationSpacingDeg = m_optSpacing;
                 preview.controlPointSpacingDeg = m_cpSpacing;
-                const size_t sectors = ArcGeometry::sectors(preview).size();
-                const size_t cps = ArcGeometry::controlPoints(preview).size();
-                ImGui::Text("%zu sectors, %zu control points (~%.0f per sector)",
-                            sectors, cps, sectors ? static_cast<double>(cps) / sectors : 0.0);
+                ImGui::Text("%zu control points", ArcGeometry::controlPoints(preview).size());
             }
         }
         ImGui::Unindent();
@@ -414,7 +408,7 @@ void PlanningPanel::render() {
     // ── Validation ──
     bool paramsValid = false;
     if (isVmat) {
-        paramsValid = !m_arcs.empty() && m_optSpacing > 0.0f && m_cpSpacing > 0.0f && m_cpSpacing <= m_optSpacing;
+        paramsValid = !m_arcs.empty() && m_cpSpacing > 0.0f;
     } else if (m_gantryMode == 0) {
         int numGantryV = 0;
         if (m_gantryStep > 0.0f && m_gantryStop > m_gantryStart)
@@ -457,8 +451,9 @@ void PlanningPanel::render() {
                 spec.collimatorAngle = arc.collimator;
                 config.vmat.arcs.push_back(spec);
             }
-            config.vmat.optimizationSpacingDeg = m_optSpacing;
             config.vmat.controlPointSpacingDeg = m_cpSpacing;
+            config.vmat.optimizationSpacingDeg =
+                VmatSettings::deriveOptimizationSpacingDeg(m_cpSpacing);
         } else if (m_gantryMode == 0) {
             config.gantryStart = m_gantryStart;
             config.gantryStep = m_gantryStep;
@@ -499,8 +494,14 @@ void PlanningPanel::render() {
                 m_state.planJustCreated = true;
 
                 const auto& stfP = m_state.plan->getStfProperties();
-                Logger::info("Plan created: " + std::to_string(stfP.numOfBeams) +
-                    " beams, bixelWidth=" + std::to_string(config.bixelWidth) + "mm");
+                if (m_state.plan->isVmat())
+                    Logger::info("Plan created (VMAT): " +
+                        std::to_string(ArcGeometry::controlPoints(config.vmat).size()) +
+                        " control points, " + std::to_string(stfP.numOfBeams) +
+                        " DAO seed beams, bixelWidth=" + std::to_string(config.bixelWidth) + "mm");
+                else
+                    Logger::info("Plan created: " + std::to_string(stfP.numOfBeams) +
+                        " beams, bixelWidth=" + std::to_string(config.bixelWidth) + "mm");
 
                 auto end = std::chrono::steady_clock::now();
                 double elapsed = std::chrono::duration<double>(end - start).count();
@@ -537,16 +538,24 @@ void PlanningPanel::render() {
             if (!m_stfStatusMessage.empty()) {
                 ImGui::TextColored(getThemeColors().passText, "%s", m_stfStatusMessage.c_str());
             }
-            ImGui::Text("Beams: %zu | Rays: %zu | Bixels: %zu",
-                        m_state.stf->getCount(),
-                        m_state.stf->getTotalNumOfRays(),
-                        m_state.stf->getTotalNumOfBixels());
+            // VMAT beams are built per DAO resolution (one per control point), not at plan creation.
+            if (!m_state.plan->isVmat())
+                ImGui::Text("Beams: %zu | Rays: %zu | Bixels: %zu",
+                            m_state.stf->getCount(),
+                            m_state.stf->getTotalNumOfRays(),
+                            m_state.stf->getTotalNumOfBixels());
         } //else {
         //     ImGui::TextColored(getThemeColors().passText, "Plan created.");
         // }
 
         const auto& stfProps = m_state.plan->getStfProperties();
-        ImGui::Text("  Beams: %zu", stfProps.gantryAngles.size());
+        if (m_state.plan->isVmat()) {
+            const auto& vmat = m_state.plan->getVmatSettings();
+            ImGui::Text("  Arcs: %zu | %zu control points (%g deg)", vmat.arcs.size(),
+                        ArcGeometry::controlPoints(vmat).size(), vmat.controlPointSpacingDeg);
+        } else {
+            ImGui::Text("  Beams: %zu", stfProps.gantryAngles.size());
+        }
         ImGui::Text("  Iso: (%.1f, %.1f, %.1f) mm",
                     stfProps.isoCenters[0][0],
                     stfProps.isoCenters[0][1],

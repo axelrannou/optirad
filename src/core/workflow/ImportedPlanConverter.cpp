@@ -78,7 +78,7 @@ VmatSettings ImportedPlanConverter::toVmatSettings(const ImportedPlan& imported)
     }
     if (s.arcs.empty() || !(cpSpacing > 1e-6)) return s;
     s.controlPointSpacingDeg = cpSpacing;
-    s.optimizationSpacingDeg = cpSpacing * static_cast<double>(std::max(1L, std::lround(10.0 / cpSpacing)));
+    s.optimizationSpacingDeg = VmatSettings::deriveOptimizationSpacingDeg(cpSpacing);
     return s;
 }
 

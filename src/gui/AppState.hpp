@@ -84,6 +84,10 @@ struct GuiAppState {
 
     // ── Arc (VMAT) state ──
     std::shared_ptr<ArcPipelineResult> arcResult;
+    // Beams of the DAO resolution being optimized (one per control point); null when no DAO is running.
+    std::shared_ptr<const Stf> daoStageStf;
+    int daoStage = 0, daoStages = 0;
+    double daoStageSpacingDeg = 0.0;
     std::vector<ObjectiveSpec> optimizationSpecs;   // objectives of the last fluence optimization (reused by the arc stage)
     OptimizationConfig optimizationConfig;          // settings of the last fluence optimization
 
@@ -154,6 +158,13 @@ struct GuiAppState {
     bool dicomLoaded() const { return patientData != nullptr; }
     bool planCreated() const { return plan != nullptr; }
     bool stfGenerated() const { return stf != nullptr && !stf->isEmpty(); }
+    /// Beams shown in the 3D view and the STF panel. VMAT: the running DAO resolution, else the control point
+    /// beams of the selected arc result; the plan's `stf` (for VMAT only the DAO seed geometry) otherwise.
+    const Stf* displayStf() const {
+        if (daoStageStf) return daoStageStf.get();
+        if (plan && plan->isVmat() && arcResult && arcResult->controlPointStf) return arcResult->controlPointStf.get();
+        return stf.get();
+    }
     bool phaseSpaceLoaded() const {
         return !phaseSpaceSources.empty() && phaseSpaceSources[0]->isBuilt();
     }
@@ -379,9 +390,11 @@ struct GuiAppState {
     // SliceViews / stats / DVH keep showing the currently selected dose.
     void resetPlan() {
         plan.reset(); stfProps.reset(); stf.reset(); phaseSpaceSources.clear(); optimizationSpecs.clear();
+        clearDaoStage();
         resetDij();
     }
-    void resetStf() { stfProps.reset(); stf.reset(); resetDij(); }
+    void resetStf() { stfProps.reset(); stf.reset(); clearDaoStage(); resetDij(); }
+    void clearDaoStage() { daoStageStf.reset(); daoStage = daoStages = 0; daoStageSpacingDeg = 0.0; }
     void resetPhaseSpace() { phaseSpaceSources.clear(); }
     void resetDij() {
         dij.reset();

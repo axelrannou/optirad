@@ -23,9 +23,14 @@ public:
 
     /// DAO-specific settings (iterations, resolutions, MU terms).
     void renderSettings();
+    /// Control point spacing and count of every DAO resolution of the current plan.
+    void renderResolutionSchedule();
     /// Sets up the dose grid from the plan's DAO dose settings and starts the optimization.
     void start(std::vector<ObjectiveSpec> specs, const OptimizationConfig& config);
-    /// Running stage, completion handling (adds the dose) and the status of the last run.
+    /// Main-thread bookkeeping, every frame even when the panel is hidden: publishes the beams of the
+    /// resolution being optimized and, on completion, adds the dose.
+    void update();
+    /// Running stage and the status of the last run.
     void renderStatus();
     /// Objective / MU curves and contribution bars of the running or selected DAO result.
     void renderProgress();
@@ -43,8 +48,10 @@ private:
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_done{false};
     std::thread m_thread;
-    std::mutex m_mutex;              // guards stage and live progress snapshots
+    std::mutex m_mutex;              // guards stage, stage beams and live progress snapshots
     std::vector<ArcProgressSnapshot> m_progress;
+    ArcStageInfo m_stageInfo;        // latest resolution beams, published to the app state by update()
+    bool m_stageInfoNew = false;
     std::vector<ArcProgressSnapshot> m_displayHistory;
     std::string m_stage;
     std::shared_ptr<ArcPipelineResult> m_pending;

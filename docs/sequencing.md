@@ -97,7 +97,7 @@ That workflow is orchestrated in the shared pipeline layer by `core/workflow/Lea
 
 ## VMAT: direct aperture optimization (DAO)
 
-Delivery mode is chosen at planning time (`SMLC` or `VMAT`, `Plan::setDeliveryMode`). For VMAT the arc is defined by start angle, stop angle, direction and couch angle (`ArcSpec`), plus an arc sector width (default 20 deg; one STF beam per sector, used for geometry only) and a control-point spacing (default 4 deg) (`VmatSettings`).
+Delivery mode is chosen at planning time (`SMLC` or `VMAT`, `Plan::setDeliveryMode`). For VMAT the arc is defined by start angle, stop angle, direction and couch angle (`ArcSpec`), plus a control-point spacing (`VmatSettings`). The GUI exposes only the control-point spacing; the arc sector width (`optimizationSpacingDeg`, one STF beam per sector, used for geometry only) is derived from it as the smallest multiple of the control-point spacing at or near 10 degrees (`VmatSettings::deriveOptimizationSpacingDeg`), and can still be set explicitly via the CLI `--opt-spacing`.
 
 VMAT plans are always optimized with progressive-resolution DAO, the approach of Eclipse's VMAT optimizer (progressive resolution sampling, Otto 2008). No Dij and no fluence optimization are needed: DAO runs straight after planning.
 
