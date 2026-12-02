@@ -52,11 +52,20 @@ std::unique_ptr<StructureSet> RTStructParser::parse(const std::string& filePath)
     
 #ifdef OPTIRAD_HAS_TBB
     Logger::info("Using TBB parallel parsing for RT-STRUCT structures");
-    // Parallel parsing with TBB
-    tbb::parallel_for(0UL, numStructures, [&](unsigned long i) {
+    // DCMTK's DcmItem/DcmSequenceOfItems accessors (getItem, findAndGet*) lazily
+    // mutate internal list state (offset/length caching) and are NOT safe to call
+    // concurrently on sibling items. Copy each ROI item sequentially, then parse
+    // the private deep copies in parallel: every DCMTK object is touched by
+    // exactly one thread.
+    std::vector<std::unique_ptr<DcmItem>> roiItems;
+    roiItems.reserve(numStructures);
+    for (unsigned long i = 0; i < numStructures; ++i) {
         DcmItem* roiContourItem = contourSequence->getItem(i);
-        if (roiContourItem) {
-            structures[i] = parseStructure(roiContourItem, roiNames, i);
+        roiItems.push_back(roiContourItem ? std::make_unique<DcmItem>(*roiContourItem) : nullptr);
+    }
+    tbb::parallel_for(0UL, numStructures, [&](unsigned long i) {
+        if (roiItems[i]) {
+            structures[i] = parseStructure(roiItems[i].get(), roiNames, i);
         }
     });
 #else
@@ -237,11 +246,17 @@ std::vector<Contour> RTStructParser::parseContours(void* contourSeqPtr) {
     std::vector<Contour> contours(numContours);
     
 #ifdef OPTIRAD_HAS_TBB
-    // Parallel contour parsing with TBB
-    tbb::parallel_for(0UL, numContours, [&](unsigned long c) {
+    // Same DCMTK thread-safety constraint as in parse(): copy each contour item
+    // sequentially, then parse the private deep copies in parallel.
+    std::vector<std::unique_ptr<DcmItem>> contourItems;
+    contourItems.reserve(numContours);
+    for (unsigned long c = 0; c < numContours; ++c) {
         DcmItem* contourItem = contourSeq->getItem(c);
-        if (contourItem) {
-            parseContour(contourItem, contours[c]);
+        contourItems.push_back(contourItem ? std::make_unique<DcmItem>(*contourItem) : nullptr);
+    }
+    tbb::parallel_for(0UL, numContours, [&](unsigned long c) {
+        if (contourItems[c]) {
+            parseContour(contourItems[c].get(), contours[c]);
         }
     });
 #else

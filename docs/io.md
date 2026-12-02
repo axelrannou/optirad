@@ -157,7 +157,7 @@ class RTStructParser {
 3. Extract structure colors (RGB)
 4. Determine structure type (TARGET/OAR/EXTERNAL) from DICOM RT ROI type or name heuristics
 
-**TBB parallelism:** When TBB is available (`OPTIRAD_HAS_TBB`), structure parsing is parallelized across ROIs using `tbb::parallel_for`.
+**TBB parallelism:** When TBB is available (`OPTIRAD_HAS_TBB`), structure parsing is parallelized across ROIs (and contours within an ROI) using `tbb::parallel_for`. DCMTK's item accessors (`getItem`, `findAndGet*`) lazily mutate internal list state and are **not** thread-safe, so the parser first walks each sequence sequentially and deep-copies every `DcmItem`; the parallel phase only touches these private copies. This keeps the speedup while guaranteeing that repeated parses of the same file are bit-identical (regression test: `tests/io/test_rtstruct_determinism.cpp`).
 
 ### MachineLoader
 
