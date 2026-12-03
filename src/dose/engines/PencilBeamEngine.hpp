@@ -137,10 +137,6 @@ private:
     std::unordered_map<size_t, std::array<GridInterpolant2D, 3>> m_kernelCache;
     std::shared_ptr<CudaRayTracer> m_cudaRayTracer;
     std::mutex m_rayTracerMutex;   // guards lazy creation/reset of m_cudaRayTracer (buildFluenceModel runs beams in parallel)
-    // Set once by a worker whose CUDA trace threw (non-fatal fallback path); read by every beam's
-    // initBeam. Atomic so the fallback decision is race-free; m_options.gpuRayTracing stays const
-    // during a build.
-    std::atomic<bool> m_gpuDisabled{false};
 };
 
 } // namespace optirad

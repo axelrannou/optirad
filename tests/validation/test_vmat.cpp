@@ -406,7 +406,7 @@ TEST(ArcPipelineTest, DaoDecreasesTheObjectiveAndRespectsTheMachineLimits) {
     ArcFixture fixture;
     const Grid grid = Grid::createDoseGrid(fixture.patient->getGrid(), {5.0, 5.0, 5.0});
     ArcOptimizationConfig config;
-    config.computeBackend = DoseComputeBackend::CPU;
+    config.computeBackend = DoseComputeBackend::Auto;
     config.base.nto.enabled = false;
     config.base.targetDose = 60.0;
     config.coarsestSpacingDeg = 10.0;
@@ -468,7 +468,7 @@ TEST(ArcPipelineTest, MuPenaltyLowersTheTotalMuWhileTheTargetStaysCovered) {
     ArcFixture f;
     const Grid doseGrid = Grid::createDoseGrid(f.patient->getGrid(), {5.0, 5.0, 5.0});
     ArcOptimizationConfig cfg;
-    cfg.computeBackend = DoseComputeBackend::CPU;
+    cfg.computeBackend = DoseComputeBackend::Auto;
     cfg.base.targetDose = 60.0;
     cfg.base.nto.enabled = false;
     cfg.muSmoothing = 0.0;
@@ -497,7 +497,7 @@ TEST(ArcPipelineTest, ProgressiveDaoRefinesThroughSeveralResolutionsAndRespectsT
     ArcFixture f;
     const Grid doseGrid = Grid::createDoseGrid(f.patient->getGrid(), {5.0, 5.0, 5.0});
     ArcOptimizationConfig cfg;
-    cfg.computeBackend = DoseComputeBackend::CPU;
+    cfg.computeBackend = DoseComputeBackend::Auto;
     cfg.base.targetDose = 60.0;
     cfg.base.nto.enabled = false;
     cfg.coarsestSpacingDeg = 40.0;   // 40, 20, 10 deg control points: 2, 5, 9
@@ -540,7 +540,7 @@ TEST(ArcPipelineTest, ProgressiveDaoReportsProgressAndCalibratesItsOwnMu) {
     ArcFixture f;
     const Grid doseGrid = Grid::createDoseGrid(f.patient->getGrid(), {5.0, 5.0, 5.0});
     ArcOptimizationConfig cfg;
-    cfg.computeBackend = DoseComputeBackend::CPU;
+    cfg.computeBackend = DoseComputeBackend::Auto;
     cfg.base.targetDose = 60.0;
     cfg.base.nto.enabled = false;
     cfg.coarsestSpacingDeg = 40.0;
@@ -595,7 +595,7 @@ TEST(ArcPipelineTest, ProgressiveDaoReportsProgressAndCalibratesItsOwnMu) {
             "starting progressive DAO", "weighted dose objectives (soft penalties)",
             "DAO stage 1/3: creating conformal seed", "DAO stage 2/3: interpolating",
             "DAO stage 3/3: interpolating", "DAO seed: calibrating uniform MU",
-            "DAO leaf refinement: dose/objective backend=CPU", "DAO settings: iterations=15",
+            "DAO leaf refinement: dose/objective backend=CUDA", "DAO settings: iterations=15",
             "Bounds: tips=", "MU total=", "DAO initial: weighted cost breakdown",
             "=== DAO Optimizer (Memory: 10, Max Iter: 15) ===", "Objective", "GradInf", "Time(s)",
             "MU smoothing: cost=",
@@ -673,7 +673,7 @@ TEST(ArcPipelineTest, DaoAddsTheNormalTissueObjectiveToTheCostBreakdown) {
     ArcFixture f;
     const Grid doseGrid = Grid::createDoseGrid(f.patient->getGrid(), {5.0, 5.0, 5.0});
     ArcOptimizationConfig cfg;
-    cfg.computeBackend = DoseComputeBackend::CPU;
+    cfg.computeBackend = DoseComputeBackend::Auto;
     cfg.base.targetDose = 60.0;
     cfg.coarsestSpacingDeg = 10.0;
     cfg.iterationsPerResolution = 5;
@@ -726,7 +726,7 @@ TEST(ArcPipelineTest, SequenceDoseDeliversAGivenSequenceWithoutOptimization) {
     const Grid grid = Grid::createDoseGrid(f.patient->getGrid(), {5.0, 5.0, 5.0});
     const auto seq = ArcSequencer::conformalSeed(*f.built.stf, plan.getVmatSettings(), plan.getMachine());
     ArcOptimizationConfig config;
-    config.computeBackend = DoseComputeBackend::CPU;
+    config.computeBackend = DoseComputeBackend::Auto;
     config.base.targetDose = 60.0;
     testing::internal::CaptureStdout();
     const auto r = ArcPipeline::computeSequenceDose(seq, plan, *f.patient, grid, config);
@@ -748,7 +748,8 @@ TEST(ArcPipelineTest, DeliveredDoseHonorsTheBackend) {
     ArcFixture f;
     const Grid grid = Grid::createDoseGrid(f.patient->getGrid(), {5.0, 5.0, 5.0});
     {
-        for (const auto backend : {DoseComputeBackend::CPU, DoseComputeBackend::Auto, DoseComputeBackend::CUDA}) {
+        // The CPU compute backend was removed: Auto and CUDA both require the device.
+        for (const auto backend : {DoseComputeBackend::Auto, DoseComputeBackend::CUDA}) {
             SCOPED_TRACE(static_cast<int>(backend));
             ArcOptimizationConfig config;
             config.computeBackend = backend;
@@ -756,16 +757,15 @@ TEST(ArcPipelineTest, DeliveredDoseHonorsTheBackend) {
             config.iterationsPerResolution = 1;
             config.base.nto.enabled = false;
             config.base.targetDose = 60.0;
-            // The selected backend must override stale engine flags in both directions.
-            config.engineOptions.gpuRayTracing = backend == DoseComputeBackend::CPU;
-            config.engineOptions.requireGpuRayTracing = backend == DoseComputeBackend::CPU;
+            // The selected backend must override stale engine flags: matrix-free dose always traces
+            // radiological depths on the GPU now.
+            config.engineOptions.gpuRayTracing = false;
+            config.engineOptions.requireGpuRayTracing = false;
             auto objectives = ptvObjective(*f.patient, grid, 60.0);
 #ifndef OPTIRAD_HAS_CUDA
-            if (backend == DoseComputeBackend::CUDA) {
-                EXPECT_THROW(ArcPipeline::run(*f.built.stf, *f.built.plan,
-                    *f.patient, grid, std::move(objectives), config), std::runtime_error);
-                continue;
-            }
+            EXPECT_THROW(ArcPipeline::run(*f.built.stf, *f.built.plan,
+                *f.patient, grid, std::move(objectives), config), std::runtime_error);
+            continue;
 #endif
             ArcPipelineResult result;
             testing::internal::CaptureStdout();
@@ -776,21 +776,18 @@ TEST(ArcPipelineTest, DeliveredDoseHonorsTheBackend) {
             const auto deliveredStart = log.find("ArcPipeline: computing delivered dose");
             ASSERT_NE(deliveredStart, std::string::npos) << log;
             const std::string deliveredLog = log.substr(deliveredStart);
-            bool expectCuda = false;
-#ifdef OPTIRAD_HAS_CUDA
-            expectCuda = backend != DoseComputeBackend::CPU;
-#endif
             // The delivered dose is the fluence gather, not a direct re-trace: the direct-deposition
-            // log must never appear; the per-beam depth tracing of the model still follows the backend.
+            // log must never appear in the delivered-dose stage.
             EXPECT_EQ(deliveredLog.find("CUDA direct-dose deposition enabled"), std::string::npos)
                 << deliveredLog;
-            EXPECT_EQ(deliveredLog.find("CUDA radiological-depth tracing enabled") != std::string::npos,
-                expectCuda) << deliveredLog;
+            // Depth tracing is CUDA-only now, so it must always appear in the delivered-dose log.
+            EXPECT_NE(deliveredLog.find("CUDA radiological-depth tracing enabled"), std::string::npos)
+                << deliveredLog;
 
-            PencilBeamEngine cpuEngine;
+            PencilBeamEngine referenceEngine;
             const auto finalWeights = ArcPipeline::bixelWeights(*result.controlPointStf, result.sequence,
                 config.integrateLeafMotion);
-            const auto reference = cpuEngine.calculateDoseDirect(*f.built.plan, *result.controlPointStf,
+            const auto reference = referenceEngine.calculateDoseDirect(*f.built.plan, *result.controlPointStf,
                 *f.patient, grid, finalWeights);
             const double peak = reference.getMax();
             ASSERT_GT(peak, 0.0);

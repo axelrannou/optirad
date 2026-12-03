@@ -13,12 +13,21 @@ namespace optirad {
 
 class CudaFluenceBackend;
 
-enum class DoseComputeBackend { CPU, Auto, CUDA };
+enum class DoseComputeBackend {
+    CPU,  ///< Test-only: builds the host-side model as the CPU-vs-CUDA reference. Production
+          ///< surfaces reject it (CLI, GUI, FluenceDoseOperator); the legacy stored-Dij path may
+          ///< still record it but FinalDose maps it to Auto. Removed with the Dij engine (M4).
+    Auto,
+    CUDA
+};
 
 struct FluenceModelOptions {
     /// Fluence pixel size in the isocenter plane (mm); snapped to an odd multiple of the 0.5 mm kernel grid.
     double pixelMm = 1.5;
     DoseComputeBackend backend = DoseComputeBackend::Auto;
+    /// Explicit opt-in required to build a host-only model with backend == CPU. Only the
+    /// CPU-vs-CUDA reference tests set it; anything else must fail loudly (CUDA is required).
+    bool allowCpuModelForTests = false;
     size_t gpuMemoryBudgetMiB = 0;
     /// Cover the dose domain of calculateDoseDirect: every voxel of the external body (not just the
     /// structures and the sampled lattice). The model then reports hasAllRows() even though the mask
@@ -59,7 +68,12 @@ public:
     size_t imagePixels() const { return m_n * m_n; }
     double pixelMm() const { return m_pixel; }
     size_t memoryBytes() const;
-    bool enableCuda(size_t memoryBudgetBytes = 0, bool required = false);
+    /// Attach the CUDA backend. CUDA is a hard requirement for dose calculation: any failure
+    /// (no device, budget too small) throws with the memory numbers; the model never silently
+    /// keeps a CPU-only state. The CPU FFT paths below remain compiled and callable so tests can
+    /// use them as the reference implementation; production entry points go through
+    /// FluenceDoseOperator, which refuses a model without this backend.
+    void enableCuda(size_t memoryBudgetBytes = 0);
     bool usesCuda() const { return m_cuda != nullptr; }
     size_t cudaMemoryBytes() const;
     bool cudaGeometryResident() const;

@@ -584,7 +584,9 @@ void PlanningPanel::render() {
             // Compute tuning is rarely touched: keep it behind a disclosure.
             if (ImGui::CollapsingHeader("Advanced (compute)##dao")) {
                 ImGui::Indent();
-                static const char* kBackends[] = { "CPU", "Auto", "CUDA" };
+                // CUDA is required for dose calculation; the CPU compute backend was removed.
+                // Index maps to DoseComputeBackend via +1 (enum starts at the retired CPU value).
+                static const char* kBackends[] = { "Auto", "CUDA" };
                 layout::combo("Compute backend", &m_computeBackendIdx, kBackends, IM_ARRAYSIZE(kBackends));
                 ImGui::SetNextItemWidth(120);
                 ImGui::InputInt("GPU budget (MiB, 0=auto)", &m_gpuMemoryBudgetMiB);
@@ -603,7 +605,7 @@ void PlanningPanel::render() {
         m_state.daoDose = {{static_cast<double>(m_doseResolution[0]), static_cast<double>(m_doseResolution[1]),
                             static_cast<double>(m_doseResolution[2])},
                            m_numThreads, m_excludeExternal, static_cast<double>(m_fluencePixelMm),
-                           static_cast<DoseComputeBackend>(m_computeBackendIdx),
+                           static_cast<DoseComputeBackend>(m_computeBackendIdx + 1),
                            static_cast<size_t>(m_gpuMemoryBudgetMiB)};
     } else if (layout::accentHeader("Dose Calculation", ImGuiTreeNodeFlags_DefaultOpen)) {
         bool canCalcDose = m_state.stfGenerated() && !m_state.isPhaseSpaceMachine();
@@ -641,7 +643,7 @@ void PlanningPanel::render() {
             if (ImGui::CollapsingHeader("Advanced (memory / speed)")) {
                 ImGui::Indent();
                 if (matrixFree) {
-                    static const char* kBackends[] = { "CPU", "Auto", "CUDA" };
+                    static const char* kBackends[] = { "Auto", "CUDA" };
                     layout::combo("Compute backend", &m_computeBackendIdx, kBackends, IM_ARRAYSIZE(kBackends));
                     ImGui::SetNextItemWidth(120);
                     ImGui::InputInt("GPU budget (MiB, 0=auto)", &m_gpuMemoryBudgetMiB);
@@ -736,7 +738,7 @@ void PlanningPanel::render() {
                         opts.numThreads = m_numThreads;
                         opts.matrixFree = (m_engineIdx == 1);
                         opts.fluencePixelMm = static_cast<double>(m_fluencePixelMm);
-                        opts.computeBackend = static_cast<DoseComputeBackend>(m_computeBackendIdx);
+                        opts.computeBackend = static_cast<DoseComputeBackend>(m_computeBackendIdx + 1);
                         opts.gpuMemoryBudgetMiB = static_cast<size_t>(m_gpuMemoryBudgetMiB);
 
                         auto result = DoseCalculationPipeline::run(
@@ -750,6 +752,8 @@ void PlanningPanel::render() {
                         m_state.computeGrid = result.doseGrid;
                         m_state.dij = result.dij;
                         m_state.doseOp = result.doseOp;
+                        // Legacy dij only: records CPU as the backend, which FinalDose maps to
+                        // Auto (final dose is always CUDA per M5 policy). Removed with M4.
                         m_state.computeBackend = opts.matrixFree ? opts.computeBackend : DoseComputeBackend::CPU;
                         m_state.gpuMemoryBudgetMiB = opts.gpuMemoryBudgetMiB;
                         m_state.fluencePixelMm = opts.fluencePixelMm;

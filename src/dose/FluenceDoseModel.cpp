@@ -172,23 +172,19 @@ size_t FluenceDoseModel::memoryBytes() const {
     return bytes;
 }
 
-bool FluenceDoseModel::enableCuda(size_t memoryBudgetBytes, bool required) {
+void FluenceDoseModel::enableCuda(size_t memoryBudgetBytes) {
     m_cuda.reset();
 #ifdef OPTIRAD_HAS_CUDA
-    try {
-        m_cuda = std::make_shared<CudaFluenceBackend>(*this, memoryBudgetBytes);
-        Logger::info("FluenceDoseModel: CUDA enabled, " + std::to_string(cudaMemoryBytes() / (1024 * 1024)) +
-            " MiB, geometry " + (cudaGeometryResident() ? "resident" : "streamed per beam"));
-        return true;
-    } catch (const std::exception& error) {
-        if (required) throw;
-        Logger::warn("FluenceDoseModel: CUDA unavailable, using CPU: " + std::string(error.what()));
-    }
+    // CUDA is required: any failure propagates as an exception with the memory numbers from the
+    // backend. There is no CPU compute fallback (the warn-and-continue path was removed).
+    m_cuda = std::make_shared<CudaFluenceBackend>(*this, memoryBudgetBytes);
+    Logger::info("FluenceDoseModel: CUDA enabled, " + std::to_string(cudaMemoryBytes() / (1024 * 1024)) +
+        " MiB, geometry " + (cudaGeometryResident() ? "resident" : "streamed per beam"));
 #else
     (void)memoryBudgetBytes;
-    if (required) throw std::runtime_error("CUDA support was not built; configure OPTIRAD_ENABLE_CUDA=ON");
+    throw std::runtime_error("FluenceDoseModel: OptiRad requires CUDA for dose calculation, but "
+        "CUDA support was not built (configure OPTIRAD_ENABLE_CUDA=ON)");
 #endif
-    return false;
 }
 
 size_t FluenceDoseModel::cudaMemoryBytes() const {

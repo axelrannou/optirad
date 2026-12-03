@@ -6,12 +6,22 @@ namespace optirad::tests {
 
 namespace {
 
+// Golden-anchor PDDs in % of dmax, captured from the validated CUDA direct-dose output
+// (WaterPhantom default config: 100 mm field, SSD 90 cm, 2.5 mm grid, uniform fluence,
+// b75a8d1+M5). Re-baseline ONLY with physics sign-off.
+#define PDD_GOLDEN_50  83.5772
+#define PDD_GOLDEN_100 63.8177
+#define PDD_GOLDEN_150 48.4354
+#define PDD_GOLDEN_200 36.6492
+#define PDD_GOLDEN_300 20.9101
+
 // Computed once for all tests (about 15 s). No Dij thresholding, as in matRad.
 class WaterPhantomBenchmark : public ::testing::Test {
 protected:
     static void SetUpTestSuite() {
         WaterPhantomConfig cfg;
         cfg.relativeThreshold = 0.0;
+        cfg.computeDirect = true;  // also exercise the CUDA direct path (golden anchor below)
         result = new WaterPhantomResult(WaterPhantom::compute(cfg));
     }
     static void TearDownTestSuite() { delete result; result = nullptr; }
@@ -42,6 +52,27 @@ TEST_F(WaterPhantomBenchmark, DepthDoseMatchesPublished6MVRange) {
     EXPECT_LE(dmaxDepth, 20.0);
     EXPECT_NEAR(100.0 * c.dose[100] / *it, 65.0, 3.0);
     EXPECT_NEAR(100.0 * c.dose[200] / *it, 37.0, 3.0);
+}
+
+// Golden anchor for the CUDA direct-dose path (M5 removed the CPU ray-deposition reference, so
+// CUDA-vs-CUDA self-comparison alone could drift silently). These central-axis PDDs were captured
+// from the validated CUDA output at b75a8d1+M5 (100 mm square field, SSD 90 cm, 5 mm grid,
+// uniform fluence, CudaDirectDose gather). Re-baseline ONLY with physics sign-off.
+TEST_F(WaterPhantomBenchmark, DirectDoseCentralAxisPddGoldenAnchor) {
+    ASSERT_EQ(result->directDoses.size(), 1u);
+    const auto c = sampleDepthDose(*result->directDoses[0], 0, 0, result->surfaceY,
+                                   result->surfaceY + 300.0, 1.0);
+    ASSERT_EQ(c.dose.size(), 301u);
+    const auto it = std::max_element(c.dose.begin(), c.dose.end());
+    const double dmax = *it;
+    ASSERT_GT(dmax, 0.0);
+    // PDD in % of dmax at 5/10/15/20/30 cm depth.
+    const double pdd[5] = {100.0 * c.dose[50] / dmax, 100.0 * c.dose[100] / dmax,
+                           100.0 * c.dose[150] / dmax, 100.0 * c.dose[200] / dmax,
+                           100.0 * c.dose[300] / dmax};
+    const double golden[5] = {PDD_GOLDEN_50, PDD_GOLDEN_100, PDD_GOLDEN_150, PDD_GOLDEN_200, PDD_GOLDEN_300};
+    for (int i = 0; i < 5; ++i)
+        EXPECT_NEAR(pdd[i], golden[i], 1e-4 * golden[i]) << "depth index " << (i == 4 ? 300 : (i + 1) * 50);
 }
 
 // The bixel grid extends the 10 cm target by the STF margin, so the 50 % edge sits slightly outside +-50 mm.

@@ -469,8 +469,14 @@ CudaFluenceBackend::CudaFluenceBackend(const FluenceDoseModel& model, size_t mem
         totalRecords += beam.records.size();
         maxRecords = std::max(maxRecords, beam.records.size());
     }
-    if (fixedBytes > budget || maxRecords > (budget - fixedBytes) / sizeof(FluenceDoseModel::VoxelRecord))
-        throw std::runtime_error("CUDA memory budget cannot hold workspace and one beam; increase budget or use CPU");
+    if (fixedBytes > budget || maxRecords > (budget - fixedBytes) / sizeof(FluenceDoseModel::VoxelRecord)) {
+        const size_t needBytes = fixedBytes + maxRecords * sizeof(FluenceDoseModel::VoxelRecord);
+        throw std::runtime_error("CUDA memory budget cannot hold model (need " +
+            std::to_string(needBytes / (1024 * 1024)) + " MiB, free " +
+            std::to_string(freeBytes / (1024 * 1024)) + " MiB, budget " +
+            std::to_string(budget / (1024 * 1024)) + " MiB) - OptiRad requires CUDA for dose "
+            "calculation; increase --gpu-memory-mb or close GPU apps");
+    }
     state.resident = totalRecords <= (budget - fixedBytes) / sizeof(FluenceDoseModel::VoxelRecord);
     state.bytes = fixedBytes + (state.resident ? totalRecords : maxRecords) * sizeof(FluenceDoseModel::VoxelRecord);
     state.fftWorkspace.allocate(workspaceBytes);
@@ -583,8 +589,15 @@ std::shared_ptr<CudaFluenceBackend::BixelLayout> CudaFluenceBackend::createBixel
     // The adjoint CSR charges bytes but is gated on free device memory, not the budget, so the
     // used total can exceed it; clamp instead of wrapping the comparison into a huge budget.
     const size_t remaining = state.bytes < state.budget ? state.budget - state.bytes : 0;
-    if (layoutBytes > remaining)
-        throw std::runtime_error("CUDA memory budget cannot hold bixel layout; increase budget or use CPU");
+    if (layoutBytes > remaining) {
+        size_t freeBytes = 0, totalBytes = 0;
+        checkCuda(cudaMemGetInfo(&freeBytes, &totalBytes));
+        throw std::runtime_error("CUDA memory budget cannot hold bixel layout (need " +
+            std::to_string(layoutBytes / (1024 * 1024)) + " MiB, remaining " +
+            std::to_string(remaining / (1024 * 1024)) + " MiB, free " +
+            std::to_string(freeBytes / (1024 * 1024)) + " MiB) - OptiRad requires CUDA for dose "
+            "calculation; increase --gpu-memory-mb or close GPU apps");
+    }
     layout->remainingBudget = remaining - layoutBytes;
     layout->boxes.allocate(layout->count);
     layout->values.allocate(layout->count);

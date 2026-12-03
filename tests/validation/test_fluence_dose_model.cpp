@@ -435,7 +435,7 @@ TEST(CudaFluenceTest, ForwardAndAdjointMatchCpuWithAsymmetricKernels) {
     cpu.addBeam(1, records);
     cpu.addBeam(0, {});
     auto gpu = cpu;
-    ASSERT_TRUE(gpu.enableCuda(0, true));
+    gpu.enableCuda(0);
     EXPECT_TRUE(gpu.cudaGeometryResident());
     std::vector<std::vector<float>> images(3, std::vector<float>(64));
     for (size_t beam = 0; beam < images.size(); ++beam)
@@ -470,11 +470,11 @@ TEST(CudaFluenceTest, ForwardAndAdjointMatchCpuWithAsymmetricKernels) {
     const size_t recordBytes = records.size() * sizeof(FluenceDoseModel::VoxelRecord);
     const size_t csrBytes = 2 * ((64 + 1) + 4 * records.size()) * sizeof(uint32_t);
     const size_t budget = gpu.cudaMemoryBytes() - 2 * recordBytes - csrBytes + recordBytes + 64;
-    ASSERT_TRUE(streamed.enableCuda(budget, true));
+    streamed.enableCuda(budget);
     EXPECT_FALSE(streamed.cudaGeometryResident());
     verify(gpu);
     verify(streamed);
-    EXPECT_THROW(streamed.enableCuda(1, true), std::runtime_error);
+    EXPECT_THROW(streamed.enableCuda(1), std::runtime_error);
     EXPECT_FALSE(streamed.usesCuda());
 #endif
 }
@@ -504,7 +504,7 @@ TEST(CudaFluenceTest, RepeatedEvaluationIsBitwiseIdentical) {
     cpu.addBeam(0, records);
     cpu.addBeam(1, records);
     auto gpu = cpu;
-    ASSERT_TRUE(gpu.enableCuda(0, true));
+    gpu.enableCuda(0);
     std::vector<std::vector<float>> images(2, std::vector<float>(64));
     for (size_t beam = 0; beam < images.size(); ++beam)
         for (size_t pixel = 0; pixel < 64; ++pixel)
@@ -552,7 +552,7 @@ TEST(CudaFluenceTest, WidePixelRowsBitwiseIdenticalAndMatchCpu) {
             {0.7f - 0.013f * index, 0.2f + 0.007f * index, 0.1f + 0.003f * index}});
     cpu.addBeam(0, records);
     auto gpu = cpu;
-    ASSERT_TRUE(gpu.enableCuda(0, true));
+    gpu.enableCuda(0);
     std::vector<std::vector<float>> images(1, std::vector<float>(64));
     for (size_t pixel = 0; pixel < 64; ++pixel)
         images[0][pixel] = static_cast<float>(std::sin(0.21 * pixel));
@@ -582,13 +582,17 @@ TEST(CudaFluenceTest, WaterCubeDoseAndBixelGradientMatchCpu) {
     ModelFixture fixture;
     FluenceModelOptions options;
     options.backend = DoseComputeBackend::CPU;
+    options.allowCpuModelForTests = true;  // explicit test-only opt-in (SF-3)
     auto cpu = std::make_shared<FluenceDoseModel>(fixture.engine.buildFluenceModel(
         *fixture.built.plan, *fixture.built.stf, *fixture.patient, *fixture.grid, options));
     options.backend = DoseComputeBackend::CUDA;
     auto gpu = std::make_shared<FluenceDoseModel>(fixture.engine.buildFluenceModel(
         *fixture.built.plan, *fixture.built.stf, *fixture.patient, *fixture.grid, options));
     ASSERT_TRUE(gpu->usesCuda());
-    FluenceDoseOperator reference(cpu, fixture.built.stf), accelerated(gpu, fixture.built.stf);
+    // The CPU model is the reference implementation: RequireCuda::No is the explicit test-only
+    // opt-in; production callers get the default, which refuses a model without the CUDA backend.
+    FluenceDoseOperator reference(cpu, fixture.built.stf, FluenceDoseOperator::RequireCuda::No),
+        accelerated(gpu, fixture.built.stf);
     const auto cpuDose = reference.computeDose(fixture.weights);
     const auto gpuDose = accelerated.computeDose(fixture.weights);
     const double peak = *std::max_element(cpuDose.begin(), cpuDose.end());
@@ -768,13 +772,15 @@ TEST(CudaRayTracerTest, ConcurrentDepthCallsAreBitwiseIdenticalToSequential) {
 #endif
 }
 
-TEST(CudaDirectDoseTest, MatchesCpuReferenceDeposition) {
+TEST(CudaDirectDoseTest, DirectDepositionIsDeterministicOnCuda) {
 #ifndef OPTIRAD_HAS_CUDA
     GTEST_SKIP() << "CUDA backend not compiled";
 #else
     ModelFixture fixture;
+    // calculateDoseDirect is CUDA-only now (it forces GPU depth tracing internally), so the old
+    // CPU Siddon reference is gone; the repeat run pins the bitwise-stable reduction instead.
     const auto begin = std::chrono::steady_clock::now();
-    const auto cpu = fixture.engine.calculateDoseDirect(*fixture.built.plan, *fixture.built.stf,
+    const auto first = fixture.engine.calculateDoseDirect(*fixture.built.plan, *fixture.built.stf,
         *fixture.patient, *fixture.grid, fixture.weights);
     const auto middle = std::chrono::steady_clock::now();
     auto options = fixture.engine.getOptions();
@@ -784,12 +790,12 @@ TEST(CudaDirectDoseTest, MatchesCpuReferenceDeposition) {
     const auto gpu = fixture.engine.calculateDoseDirect(*fixture.built.plan, *fixture.built.stf,
         *fixture.patient, *fixture.grid, fixture.weights);
     const auto end = std::chrono::steady_clock::now();
-    ASSERT_EQ(cpu.size(), gpu.size());
-    const double tolerance = 1e-7 * std::max(1.0, cpu.getMax());
-    for (size_t voxel = 0; voxel < cpu.size(); ++voxel)
-        EXPECT_NEAR(gpu.data()[voxel], cpu.data()[voxel], tolerance);
-    std::cout << "Direct dose CPU " << std::chrono::duration<double>(middle - begin).count()
-              << " s, CUDA " << std::chrono::duration<double>(end - middle).count() << " s\n";
+    ASSERT_EQ(first.size(), gpu.size());
+    const double tolerance = 1e-7 * std::max(1.0, first.getMax());
+    for (size_t voxel = 0; voxel < first.size(); ++voxel)
+        EXPECT_NEAR(gpu.data()[voxel], first.data()[voxel], tolerance);
+    std::cout << "Direct dose CUDA run1 " << std::chrono::duration<double>(middle - begin).count()
+              << " s, run2 " << std::chrono::duration<double>(end - middle).count() << " s\n";
 #endif
 }
 
@@ -797,9 +803,11 @@ TEST(ApertureDoseOperatorTest, MatchesExpandedDoseTransposeAndCudaObjectives) {
     ModelFixture fixture;
     FluenceModelOptions options;
     options.backend = DoseComputeBackend::CPU;
+    options.allowCpuModelForTests = true;  // explicit test-only opt-in (SF-3)
     auto model = std::make_shared<FluenceDoseModel>(fixture.engine.buildFluenceModel(
         *fixture.built.plan, *fixture.built.stf, *fixture.patient, *fixture.grid, options));
-    auto bixels = std::make_shared<FluenceDoseOperator>(model, fixture.built.stf);
+    auto bixels = std::make_shared<FluenceDoseOperator>(model, fixture.built.stf,
+        FluenceDoseOperator::RequireCuda::No);  // CPU reference model, test-only opt-in
     ApertureDoseOperator apertures(bixels, *fixture.built.stf, fixture.weights);
     const std::vector<double> weights{0.7, 0.0, 1.4};
     auto expanded = fixture.weights;
@@ -826,7 +834,7 @@ TEST(ApertureDoseOperatorTest, MatchesExpandedDoseTransposeAndCudaObjectives) {
 
 #ifdef OPTIRAD_HAS_CUDA
     auto gpuModel = std::make_shared<FluenceDoseModel>(*model);
-    ASSERT_TRUE(gpuModel->enableCuda(0, true));
+    gpuModel->enableCuda(0);
     auto gpuBixels = std::make_shared<FluenceDoseOperator>(gpuModel, fixture.built.stf);
     ApertureDoseOperator gpu(gpuBixels, *fixture.built.stf, fixture.weights);
     DoseObjectiveSpec objective;

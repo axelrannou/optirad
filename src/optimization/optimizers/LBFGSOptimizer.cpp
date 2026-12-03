@@ -330,6 +330,23 @@ double LBFGSOptimizer::computeObjectiveAndGradient(
         descriptions.push_back(std::move(description));
     }
     if (!supported || !dij.evaluateObjectives(weights, descriptions, objVal, grad)) {
+        // Fused CUDA objective evaluation was not possible. Dose itself is still computed on the
+        // device (the operator would have thrown otherwise); only the objective summation falls
+        // back to CPU. Warn once — per policy there are no silent slow paths. A stored-Dij
+        // operator never implements fused evaluation at all (removed with M4); a CUDA matrix-free
+        // operator that declines mid-run means the fused workspace did not fit the GPU budget.
+        bool expected = false;
+        if (m_fusedFallbackWarned.compare_exchange_strong(expected, true)) {
+            const bool dijOperator = !dij.engineOptions().gpuRayTracing;
+            Logger::warn("LBFGSOptimizer: fused CUDA objective evaluation " +
+                std::string(dijOperator
+                    ? "is not supported by the stored-Dij operator"
+                    : "unavailable (" +
+                          std::string(supported ? "objective workspace did not fit the GPU budget"
+                                                : "objective has no CUDA description") +
+                          ")") +
+                "; using the slower per-objective CPU evaluation for the whole optimization");
+        }
     std::vector<double> dose = dij.computeDose(weights);
     
     // Compute voxel-space gradient

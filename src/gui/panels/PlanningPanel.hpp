@@ -95,7 +95,7 @@ private:
                                  static_cast<float>(DoseCalcPipelineOptions{}.resolution[2])};
     int   m_engineIdx = 1;              // 0 = stored Dij, 1 = matrix-free
     float m_fluencePixelMm = static_cast<float>(DoseCalcPipelineOptions{}.fluencePixelMm);
-    int m_computeBackendIdx = 1;
+    int m_computeBackendIdx = 0;  // index into {"Auto","CUDA"}; maps to DoseComputeBackend via +1
     int m_gpuMemoryBudgetMiB = 0;
     float m_relativeThreshold = static_cast<float>(100.0 * DoseCalcPipelineOptions{}.relativeThreshold);   // %
     bool  m_excludeExternal = DoseCalcPipelineOptions{}.excludeExternal;

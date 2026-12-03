@@ -11,10 +11,12 @@
 
 #include <cmath>
 #include <algorithm>
+#include <memory>
 #include <numeric>
 #include <chrono>
 #include <exception>
 #include <mutex>
+#include <stdexcept>
 #include <unordered_set>
 #include <sstream>
 
@@ -181,7 +183,7 @@ PencilBeamEngine::BeamData PencilBeamEngine::initBeam(
     if (edData) {
         bool tracedOnGpu = false;
 #ifdef OPTIRAD_HAS_CUDA
-        if (m_options.gpuRayTracing && !m_gpuDisabled.load(std::memory_order_relaxed)) {
+        if (m_options.gpuRayTracing) {
             try {
                 std::shared_ptr<CudaRayTracer> tracer;
                 {
@@ -202,14 +204,19 @@ PencilBeamEngine::BeamData PencilBeamEngine::initBeam(
                 bd.radDepths = tracer->depths(sourcePoint, targets);
                 tracedOnGpu = true;
             } catch (const std::exception& error) {
-                if (m_options.requireGpuRayTracing) throw;
-                Logger::warn("CUDA tracing unavailable, using CPU: " + std::string(error.what()));
-                m_gpuDisabled.store(true, std::memory_order_relaxed);
-                std::lock_guard<std::mutex> guard(m_rayTracerMutex);
-                m_cudaRayTracer.reset();
+                // CUDA is a hard requirement: a failed GPU depth trace aborts the calculation,
+                // it never silently continues with the (far slower) CPU Siddon trace.
+                throw std::runtime_error("PencilBeamEngine: CUDA radiological-depth tracing failed; "
+                    "OptiRad requires CUDA for dose calculation: " + std::string(error.what()));
             }
         }
+#else
+        if (m_options.gpuRayTracing)
+            throw std::runtime_error("PencilBeamEngine: CUDA radiological-depth tracing requested but "
+                "OptiRad was built without CUDA; OptiRad requires CUDA for dose calculation");
 #endif
+        // The CPU Siddon trace below only serves the legacy stored-Dij path (gpuRayTracing == false),
+        // which is removed with the Dij engine; the matrix-free and direct paths always trace on GPU.
         if (!tracedOnGpu) {
         #pragma omp parallel for schedule(dynamic, 256)
         for (size_t i = 0; i < nFiltered; ++i) {
@@ -778,34 +785,45 @@ DoseMatrix PencilBeamEngine::calculateDoseDirect(
     const Grid& doseGrid,
     const std::vector<double>& weights)
 {
+#ifndef OPTIRAD_HAS_CUDA
+    (void)plan; (void)stf; (void)patientData; (void)doseGrid; (void)weights;
+    throw std::runtime_error("PencilBeamEngine: direct dose calculation requires CUDA, but OptiRad "
+        "was built without CUDA support (OPTIRAD_ENABLE_CUDA=ON)");
+#else
     const auto directStart = std::chrono::steady_clock::now();
     m_bixelWidth = plan.getStfProperties().bixelWidth;
+    // Direct dose is CUDA-only: radiological depths must be traced on the device too, regardless
+    // of the options the caller happened to configure (the CPU ray-deposition loop was removed).
+    // Restore the caller's flags afterwards so a reused engine keeps its configured Dij behaviour.
+    const bool savedGpuRayTracing = m_options.gpuRayTracing;
+    const bool savedRequireGpuRayTracing = m_options.requireGpuRayTracing;
+    m_options.gpuRayTracing = true;
+    m_options.requireGpuRayTracing = true;
+    const auto optionGuard = std::shared_ptr<void>(nullptr, [this, savedGpuRayTracing,
+        savedRequireGpuRayTracing](void*) {
+        m_options.gpuRayTracing = savedGpuRayTracing;
+        m_options.requireGpuRayTracing = savedRequireGpuRayTracing;
+    });
     initDoseCalc(plan, doseGrid);
 
-    int numThreads = 1;
 #ifdef _OPENMP
     if (m_options.numThreads > 0) omp_set_num_threads(m_options.numThreads);
-    numThreads = omp_get_max_threads();
 #endif
 
     const std::vector<size_t> voxels = collectDoseVoxels(patientData, doseGrid, false);
     const size_t numVoxels = doseGrid.getNumVoxels();
     const size_t numBeams = stf.getCount();
 
-    // Per-thread accumulators avoid atomics; allocated lazily by the owning thread.
-    std::vector<std::vector<double>> acc(static_cast<size_t>(numThreads));
-#ifdef OPTIRAD_HAS_CUDA
+    // The direct dose is CUDA-only: the CPU ray-deposition loop was removed with the silent
+    // fallback, so a missing GPU (or a CUDA failure) aborts instead of degrading.
     std::unique_ptr<CudaDirectDose> gpuDose;
-    if (m_options.gpuRayTracing) {
-        try {
-            gpuDose = std::make_unique<CudaDirectDose>(numVoxels);
-            Logger::info("PencilBeamEngine: CUDA direct-dose deposition enabled");
-        } catch (const std::exception& error) {
-            if (m_options.requireGpuRayTracing) throw;
-            Logger::warn("CUDA direct dose unavailable, using CPU: " + std::string(error.what()));
-        }
+    try {
+        gpuDose = std::make_unique<CudaDirectDose>(numVoxels);
+        Logger::info("PencilBeamEngine: CUDA direct-dose deposition enabled");
+    } catch (const std::exception& error) {
+        throw std::runtime_error("PencilBeamEngine: CUDA direct-dose deposition failed; OptiRad "
+            "requires CUDA for dose calculation: " + std::string(error.what()));
     }
-#endif
 
     size_t beamStart = 0;
     for (size_t bi = 0; bi < numBeams; ++bi) {
@@ -839,65 +857,25 @@ DoseMatrix PencilBeamEngine::calculateDoseDirect(
 
         BeamData beamData = initBeam(*beam, patientData, doseGrid, voxels);
 
-#ifdef OPTIRAD_HAS_CUDA
-        if (gpuDose) {
-            std::vector<double> beamWeights(numRays, 0.0);
-            for (size_t ray = 0; ray < numRays; ++ray) {
-                const size_t column = thisBeamStart + rayBixelOff[ray];
-                if (column < weights.size()) {
-                    const Vec3 pos = beam->getRay(ray)->getRayPosBev();
-                    beamWeights[ray] = weights[column] * m_beamModel.relativeFluence(std::hypot(pos[0], pos[2]));
-                }
-            }
-            gpuDose->accumulate(*beam, beamData.voxelIndices, beamData.bevCoords, beamData.radDepths,
-                beamData.geoDistances, beamData.kernelInterps, beamWeights, m_betas, m_mu, m_SAD,
-                m_lateralCutOff, m_options.divergentBixels, m_beamModel.extraAttenuation,
-                m_beamModel.extraAttenuationRefDepth);
-            continue;
-        }
-#endif
-
-        #pragma omp parallel
-        {
-            int tid = 0;
-#ifdef _OPENMP
-            tid = omp_get_thread_num();
-#endif
-            auto& local = acc[static_cast<size_t>(tid)];
-            if (local.empty()) local.assign(numVoxels, 0.0);
-
-            #pragma omp for schedule(dynamic, 4)
-            for (size_t ri = 0; ri < numRays; ++ri) {
-                const auto* ray = beam->getRay(ri);
-                if (!ray) continue;
-                const size_t col = thisBeamStart + rayBixelOff[ri];
-                const double w = col < weights.size() ? weights[col] : 0.0;
-                if (w <= 0.0) continue;
-
-                RayVoxelData rayData = initRay(*ray, *beam, beamData);
-                if (rayData.localIndices.empty()) continue;
-                const auto bixelDose = calcBixelDose(rayData, beamData, m_SAD);
-                for (size_t vi = 0; vi < bixelDose.size(); ++vi)
-                    local[beamData.voxelIndices[rayData.localIndices[vi]]] += w * bixelDose[vi];
+        std::vector<double> beamWeights(numRays, 0.0);
+        for (size_t ray = 0; ray < numRays; ++ray) {
+            const size_t column = thisBeamStart + rayBixelOff[ray];
+            if (column < weights.size()) {
+                const Vec3 pos = beam->getRay(ray)->getRayPosBev();
+                beamWeights[ray] = weights[column] * m_beamModel.relativeFluence(std::hypot(pos[0], pos[2]));
             }
         }
+        gpuDose->accumulate(*beam, beamData.voxelIndices, beamData.bevCoords, beamData.radDepths,
+            beamData.geoDistances, beamData.kernelInterps, beamWeights, m_betas, m_mu, m_SAD,
+            m_lateralCutOff, m_options.divergentBixels, m_beamModel.extraAttenuation,
+            m_beamModel.extraAttenuationRefDepth);
     }
 
     DoseMatrix dose;
     dose.setGrid(doseGrid);
     dose.allocate();
-    double* out = dose.data();
-#ifdef OPTIRAD_HAS_CUDA
-    if (gpuDose) {
-        const auto values = gpuDose->result();
-        std::copy(values.begin(), values.end(), out);
-    }
-#endif
-    for (const auto& local : acc) {
-        if (local.empty()) continue;
-        #pragma omp parallel for schedule(static)
-        for (size_t i = 0; i < numVoxels; ++i) out[i] += local[i];
-    }
+    const auto values = gpuDose->result();
+    std::copy(values.begin(), values.end(), dose.data());
 
     if (m_progressCallback) {
         m_progressCallback(static_cast<int>(numBeams), static_cast<int>(numBeams), "Done");
@@ -905,6 +883,7 @@ DoseMatrix PencilBeamEngine::calculateDoseDirect(
     Logger::info("PencilBeamEngine: direct dose completed in " + std::to_string(
         std::chrono::duration<double>(std::chrono::steady_clock::now() - directStart).count()) + "s");
     return dose;
+#endif
 }
 
 
@@ -1116,9 +1095,16 @@ FluenceDoseModel PencilBeamEngine::buildFluenceModel(
     const FluenceModelOptions& options)
 {
     const auto modelStart = std::chrono::steady_clock::now();
+    // CUDA is a hard requirement for dose calculation. The CPU backend builds the host-side model
+    // only as the reference implementation for the CPU-vs-CUDA comparison tests, which opt in
+    // explicitly; production surfaces reject it (CLI --backend cpu, GUI, FinalDose maps the legacy
+    // Dij path to Auto) and FluenceDoseOperator refuses to compute on a model without its CUDA
+    // backend, so it can never run a plan silently.
+    if (options.backend == DoseComputeBackend::CPU && !options.allowCpuModelForTests)
+        throw std::runtime_error("PencilBeamEngine: the CPU compute backend was removed; OptiRad "
+            "requires CUDA for dose calculation (use --backend auto or cuda)");
     m_options.gpuRayTracing = options.backend != DoseComputeBackend::CPU;
-    m_gpuDisabled.store(false, std::memory_order_relaxed);
-    m_options.requireGpuRayTracing = options.backend == DoseComputeBackend::CUDA;
+    m_options.requireGpuRayTracing = options.backend != DoseComputeBackend::CPU;
     m_bixelWidth = plan.getStfProperties().bixelWidth;
     initDoseCalc(plan, doseGrid);
     m_options.divergentBixels = true;
@@ -1252,8 +1238,13 @@ FluenceDoseModel PencilBeamEngine::buildFluenceModel(
     Logger::info("PencilBeamEngine: fluence model " + std::to_string(numBeams) + " beams, image " +
                  std::to_string(n) + "x" + std::to_string(n) + " @ " + std::to_string(h) + " mm, " +
                  std::to_string(model.memoryBytes() / (1024 * 1024)) + " MB");
+    // Always required for Auto/CUDA: a model without its CUDA backend cannot compute dose (the CPU
+    // compute path is closed off in production), so a budget or device failure throws here with the
+    // memory numbers instead of returning a CPU model that would fail later. The CPU backend builds
+    // a host-only model as the test reference; it is never accepted by FluenceDoseOperator's default
+    // (production) mode.
     if (options.backend != DoseComputeBackend::CPU)
-        model.enableCuda(options.gpuMemoryBudgetMiB * size_t(1024 * 1024), options.backend == DoseComputeBackend::CUDA);
+        model.enableCuda(options.gpuMemoryBudgetMiB * size_t(1024 * 1024));
     Logger::info("PencilBeamEngine: model preparation completed in " + std::to_string(
         std::chrono::duration<double>(std::chrono::steady_clock::now() - modelStart).count()) + "s");
     return model;

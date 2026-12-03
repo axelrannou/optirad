@@ -20,7 +20,10 @@ std::shared_ptr<DoseMatrix> computeDomainCoveredFinalDose(
     engine.setOptions(baseEngineOptions);
     FluenceModelOptions fmo;
     fmo.pixelMm = options.pixelMm;
-    fmo.backend = options.backend;
+    // The final-dose model is matrix-free and CUDA-required by policy regardless of which engine
+    // produced the Dij; the legacy stored-Dij path still records CPU as its compute backend.
+    // Map it to Auto here (single choke point); removed with the Dij engine (M4).
+    fmo.backend = options.backend == DoseComputeBackend::CPU ? DoseComputeBackend::Auto : options.backend;
     fmo.gpuMemoryBudgetMiB = options.gpuMemoryBudgetMiB;
     fmo.coverFullDomain = true;
     const FluenceDoseOperator finalOp(

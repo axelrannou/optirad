@@ -7,10 +7,18 @@
 namespace optirad {
 
 FluenceDoseOperator::FluenceDoseOperator(std::shared_ptr<const FluenceDoseModel> model,
-                                         std::shared_ptr<const Stf> stf)
+                                         std::shared_ptr<const Stf> stf, RequireCuda requireCuda)
     : m_model(std::move(model)), m_stf(std::move(stf)) {
     if (!m_model || !m_stf || m_model->numBeams() != m_stf->getCount())
         throw std::invalid_argument("FluenceDoseOperator: model and STF must have the same beams");
+    // CUDA is a hard requirement for dose calculation: production code (RequireCuda::Yes, the
+    // default) refuses a model whose CUDA backend is not live, so a plan can never silently run on
+    // the CPU rasterize/FFT paths below. RequireCuda::No is an explicit test-only opt-in used by
+    // the CPU-vs-CUDA reference comparisons.
+    if (requireCuda == RequireCuda::Yes && !m_model->usesCuda())
+        throw std::runtime_error("FluenceDoseOperator: CUDA backend not enabled; OptiRad requires "
+            "CUDA for dose calculation (build with OPTIRAD_ENABLE_CUDA=ON and check the GPU / "
+            "--gpu-memory-mb budget)");
     m_offsets.assign(m_stf->getCount() + 1, 0);
     for (size_t b = 0; b < m_stf->getCount(); ++b)
         m_offsets[b + 1] = m_offsets[b] + m_stf->getBeam(b)->getTotalNumOfBixels();

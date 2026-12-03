@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../IOptimizer.hpp"
+#include <atomic>
 #include <deque>
 #include <chrono>
 
@@ -45,6 +46,7 @@ private:
     int m_memorySize = 10;
     double m_maxFluence = 10.0;
     bool m_verbose = true;
+    std::atomic<bool> m_fusedFallbackWarned{false};  // one-shot warning for the CPU objective fallback
     int m_progressEvery = 10;
     
     // Line search parameters

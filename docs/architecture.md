@@ -121,6 +121,7 @@ Both CLI and GUI orchestrate the planning workflow as a sequential pipeline, wit
 |--------|---------|-------------|
 | `OPTIRAD_BUILD_TESTS` | `ON` | Build GoogleTest unit tests |
 | `OPTIRAD_BUILD_GUI` | `ON` | Build GUI application |
+| `OPTIRAD_ENABLE_CUDA` | `OFF` | CUDA dose backend. **CUDA is a hard runtime requirement for dose calculation**: a build without it compiles (CI, GPU-less dev boxes) but every dose entry point throws at runtime with a clear message. There is no CPU compute fallback. Non-CUDA builds are compile-only for CI; the test suite requires CUDA at runtime. |
 
 ### Conditional Compilation
 
@@ -128,6 +129,7 @@ Both CLI and GUI orchestrate the planning workflow as a sequential pipeline, wit
 |--------|--------|-------------|
 | `OPTIRAD_HAS_DCMTK` | `find_package(DCMTK QUIET)` | DICOM support available |
 | `OPTIRAD_HAS_TBB` | `find_package(TBB QUIET)` | Parallel RT-STRUCT parsing |
+| `OPTIRAD_HAS_CUDA` | `OPTIRAD_ENABLE_CUDA=ON` | CUDA dose backend compiled in; required to run dose calculation |
 | `OPTIRAD_DATA_DIR` | CMake cache variable | Path to `data/` directory |
 
 ### External Dependencies

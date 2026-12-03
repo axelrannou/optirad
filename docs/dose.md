@@ -143,6 +143,21 @@ proportional to the number of Dij entries is stored. On CUDA the records and the
 device-resident (`FluenceDoseModel: CUDA enabled, … geometry resident`); if the model exceeds the
 residency budget it falls back to per-beam streaming, which is far slower.
 
+**CUDA is a hard runtime requirement for dose calculation.** There is no CPU compute fallback:
+`FluenceDoseModel::enableCuda()` throws (with the needed/free/budget memory figures) when the
+device or the `--gpu-memory-mb` budget cannot hold the model, and `FluenceDoseOperator` refuses to
+construct over a model without its CUDA backend. `--backend cpu` is accepted by the CLI parser and
+errors politely; the GUI offers only Auto/CUDA. A build without `OPTIRAD_ENABLE_CUDA=ON` still
+compiles (CI, GPU-less dev boxes) but dose calculation throws at runtime. The CPU rasterize/gather/
+FFT paths stay compiled as the reference implementation for the CPU-vs-CUDA comparison tests, which
+opt in explicitly twice: `FluenceModelOptions::allowCpuModelForTests` to build the host-only model
+and `FluenceDoseOperator::RequireCuda::No` to wrap it in an operator; production callers never pass
+either. The legacy stored-Dij path still records `CPU` as its compute backend; `computeDomainCovered-
+FinalDose()` maps it to Auto (the final-dose model is matrix-free and CUDA-required regardless of
+which engine produced the Dij) — removed with the Dij engine (M4).
+`calculateDoseDirect()` is CUDA-only as well (it forces GPU radiological-depth tracing internally
+and restores the caller's options afterwards).
+
 The voxel records themselves are built on the host: per-beam preparation (BEV geometry,
 radiological-depth trace via `CudaRayTracer`, record math) is embarrassingly parallel and runs
 under `#pragma omp parallel for schedule(dynamic, 1)` (honoring `DoseCalcOptions::numThreads`);
@@ -202,7 +217,8 @@ is now fixed by construction:
   records into their four bilinear corner contributions and groups them by fluence pixel with a
   counting sort (`rowOffsets[pixels+1]` + `rowIndices[4 * count]`, ~16 B per record). It is built
   eagerly — not lazily at first gradient use — so an allocation failure lands inside
-  `enableCuda()`'s required/fallback semantics instead of aborting an optimization mid-run; the
+  `enableCuda()`, where it throws with the memory numbers instead of aborting an optimization
+  mid-run; the
   cost (a few hundred ms on a 36-beam arc stage) is logged and gated on actual free device memory.
   `scatterGradient` reduces one pixel per warp: lanes take the row's entries in a fixed
   strided order and a fixed 5-step shuffle butterfly folds the three component partials, writing

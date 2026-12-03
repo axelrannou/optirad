@@ -77,7 +77,8 @@ void printUsage(const char* progName) {
               << "                                   RTPLAN (later options override them)\n\n"
               << "Dose calc options:\n"
               << "  --engine <matrix-free|dij>       Dose representation (default: matrix-free)\n"
-              << "  --backend <auto|cpu|cuda>        Matrix-free compute backend (default: auto)\n"
+              << "  --backend <auto|cuda>            Matrix-free compute backend (default: auto; CUDA is required;\n"
+              << "                                   'cpu' is accepted only with --engine dij until the Dij engine is removed)\n"
               << "  --gpu-memory-mb <MiB>            GPU memory budget (0 = automatic)\n"
               << "  --fluence-pixel <mm>             Matrix-free fluence pixel size (default: " << DoseCalcPipelineOptions{}.fluencePixelMm << ")\n"
               << "  --dose-resolution <mm>           Dose grid resolution (default: " << DoseCalcPipelineOptions{}.resolution[0] << ")\n"
@@ -100,7 +101,7 @@ void printUsage(const char* progName) {
               << "  --num-levels <n>                 Intensity quantization levels (default: 15)\n"
               << "  --min-segment-mu <MU>            Min MU per segment (default: 0)\n\n"
               << "arcSeq (VMAT DAO) options:\n"
-              << "  --dose-resolution <mm> | --threads <n> | --full-body | --backend <auto|cpu|cuda> | --gpu-memory-mb <n>  dose grid and engine\n"
+              << "  --dose-resolution <mm> | --threads <n> | --full-body | --backend <auto|cuda> | --gpu-memory-mb <n>  dose grid and engine\n"
               << "  --dao-iter <n>                   Iterations per resolution, x2 at the last (default: " << arcDefaults.iterationsPerResolution << ")\n"
               << "  --dao-coarsest <deg>             Control point spacing of the first resolution (default: " << arcDefaults.coarsestSpacingDeg << ")\n"
               << "  --mu-penalty <f>                 Total-MU penalty as a fraction of the objective; 0 = off (default: " << arcDefaults.muPenalty << ")\n"
@@ -690,10 +691,10 @@ int arcSeq(const std::vector<std::string>& args, WorkflowState& state) {
         else if (args[i] == "--full-body") excludeExternal = false;
         else if (args[i] == "--backend" && i + 1 < args.size()) {
             const std::string backend = args[++i];
-            if (backend == "cpu") cfg.computeBackend = DoseComputeBackend::CPU;
+            if (backend == "cpu") { std::cerr << "Error: --backend cpu was removed; OptiRad requires CUDA for dose calculation (use auto or cuda)\n"; return 1; }
             else if (backend == "cuda") cfg.computeBackend = DoseComputeBackend::CUDA;
             else if (backend == "auto") cfg.computeBackend = DoseComputeBackend::Auto;
-            else { std::cerr << "Error: --backend must be auto, cpu or cuda\n"; return 1; }
+            else { std::cerr << "Error: --backend must be auto or cuda\n"; return 1; }
         }
         else if (args[i] == "--gpu-memory-mb" && i + 1 < args.size()) cfg.gpuMemoryBudgetMiB = std::stoull(args[++i]);
     }
@@ -807,6 +808,7 @@ int doseCalc(const std::vector<std::string>& args, WorkflowState& state) {
     double relativeThreshold = defaults.relativeThreshold;
     bool excludeExternal = defaults.excludeExternal;
     bool matrixFree = true;   // the front ends default to the matrix-free engine
+    bool backendCpu = false;  // --backend cpu seen; legal only with --engine dij until M4
     double fluencePixelMm = defaults.fluencePixelMm;
     DoseComputeBackend computeBackend = DoseComputeBackend::Auto;
     size_t gpuMemoryBudgetMiB = 0;
@@ -830,10 +832,12 @@ int doseCalc(const std::vector<std::string>& args, WorkflowState& state) {
             }
         } else if (args[i] == "--backend" && i + 1 < args.size()) {
             const std::string backend = args[++i];
-            if (backend == "cpu") computeBackend = DoseComputeBackend::CPU;
+            // The cpu value is validated after the loop: it stays legitimate with --engine dij
+            // until the stored-Dij path is removed (M4); matrix-free rejects it politely.
+            if (backend == "cpu") backendCpu = true;
             else if (backend == "cuda") computeBackend = DoseComputeBackend::CUDA;
             else if (backend == "auto") computeBackend = DoseComputeBackend::Auto;
-            else { std::cerr << "Error: --backend must be auto, cpu or cuda\n"; return 1; }
+            else { std::cerr << "Error: --backend must be auto or cuda\n"; return 1; }
         } else if (args[i] == "--gpu-memory-mb" && i + 1 < args.size()) {
             const long long budget = std::stoll(args[++i]);
             if (budget < 0 || budget > 1048576) {
@@ -852,6 +856,10 @@ int doseCalc(const std::vector<std::string>& args, WorkflowState& state) {
         } else if (args[i] == "--threads" && i + 1 < args.size()) {
             numThreads = std::stoi(args[++i]);
         }
+    }
+    if (backendCpu && matrixFree) {
+        std::cerr << "Error: --backend cpu was removed; OptiRad requires CUDA for dose calculation (use auto or cuda)\n";
+        return 1;
     }
 
     std::cout << "\n=== Dose Calculation ===\n";

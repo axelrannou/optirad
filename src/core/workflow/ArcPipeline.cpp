@@ -77,8 +77,7 @@ void refineLeaves(ArcPipelineResult& result, const Plan& plan, const PatientData
     if (!model) model = std::make_shared<FluenceDoseModel>(engine.buildFluenceModel(
         plan, *result.controlPointStf, patient, grid, options));
     FluenceDoseOperator doseOperator(model, result.controlPointStf);
-    Logger::info(std::string("DAO leaf refinement: dose/objective backend=") +
-                 (model->usesCuda() ? "CUDA" : "CPU") +
+    Logger::info(std::string("DAO leaf refinement: dose/objective backend=CUDA") +
                  ", control points=" + std::to_string(result.sequence.controlPoints.size()));
     const MachineConstraints limits = ArcPipeline::deliveryConstraints(plan);
     const auto& mlc = plan.getMachine().getGeometry();
@@ -203,12 +202,20 @@ void refineLeaves(ArcPipelineResult& result, const Plan& plan, const PatientData
         descriptions.push_back(std::move(description));
     }
     double muSmooth = 0.0;   // objective units per MU^2, set from config.muSmoothing once the MU scale is known
+    bool fusedFallbackWarned = false;
     auto evaluate = [&](const ArcSequenceResult& sequence, std::vector<double>* gradient) {
         const auto weights = ArcPipeline::bixelWeights(*result.controlPointStf, sequence, config.integrateLeafMotion);
         double value = 0.0;
         std::vector<double> unusedGradient;
         if (!supported || !doseOperator.evaluateObjectives(weights, descriptions, value,
             gradient ? *gradient : unusedGradient, gradient != nullptr)) {
+        if (!fusedFallbackWarned) {
+            fusedFallbackWarned = true;
+            Logger::warn("ArcPipeline: fused CUDA objective evaluation unavailable (" +
+                std::string(supported ? "objective workspace did not fit the GPU budget"
+                                      : "objective has no CUDA description") +
+                "); using the slower per-objective CPU evaluation for the whole refinement");
+        }
         const auto dose = doseOperator.computeDose(weights);
         std::vector<double> voxelGradient(gradient ? dose.size() : 0, 0.0);
         for (const auto* objective : objectives.ptrs) {
@@ -893,8 +900,9 @@ ArcPipelineResult ArcPipeline::run(const Stf& sectorStf,
     say("starting progressive DAO, dose voxels=" + std::to_string(doseGrid.getNumVoxels()) +
         ", leaf-motion integration=" + (config.integrateLeafMotion ? "enabled" : "disabled"));
 #ifndef OPTIRAD_HAS_CUDA
-    if (config.computeBackend == DoseComputeBackend::CUDA)
-        throw std::runtime_error("CUDA arc dose requested but CUDA support was not built");
+    // Progressive DAO is matrix-free and CUDA-only: any backend selection needs the device.
+    throw std::runtime_error("ArcPipeline: dose calculation requires CUDA, but OptiRad was built "
+        "without CUDA support (OPTIRAD_ENABLE_CUDA=ON)");
 #endif
 
     runProgressive(result, sectorStf, plan, patientData, doseGrid, objectives, config, say, progressCallback,
@@ -913,12 +921,10 @@ void ArcPipeline::computeDeliveredDose(ArcPipelineResult& result,
     auto say = [&](const std::string& s) { Logger::info("ArcPipeline: " + s); if (stage) stage(s); };
     if (!result.controlPointStf) throw std::invalid_argument("ArcPipeline: no control point beams");
     auto engineOptions = config.engineOptions;
-    engineOptions.gpuRayTracing = config.computeBackend != DoseComputeBackend::CPU;
-    engineOptions.requireGpuRayTracing = config.computeBackend == DoseComputeBackend::CUDA;
-#ifndef OPTIRAD_HAS_CUDA
-    if (engineOptions.requireGpuRayTracing)
-        throw std::runtime_error("CUDA arc dose requested but CUDA support was not built");
-#endif
+    // Matrix-free arc dose is CUDA-only: radiological depths are always traced on the device and a
+    // failure there throws rather than falling back to CPU Siddon traces.
+    engineOptions.gpuRayTracing = true;
+    engineOptions.requireGpuRayTracing = true;
 
     say("computing delivered dose");
     const std::vector<double> weights = bixelWeights(*result.controlPointStf, result.sequence,

@@ -12,9 +12,16 @@ namespace optirad {
 
 /// Matrix-free IDoseOperator over a FluenceDoseModel: bixel weights are rasterized into fluence images per
 /// beam, and the dose is evaluated by FFT convolution. Nothing proportional to the number of Dij entries is stored.
+///
+/// CUDA is a hard requirement: constructing the operator over a model without its CUDA backend throws.
+/// The CPU rasterize/gather/FFT paths stay compiled as the reference implementation; tests compare
+/// against them by constructing with RequireCuda::No (an explicit opt-in — production callers never pass it).
 class FluenceDoseOperator : public IDoseOperator {
 public:
-    FluenceDoseOperator(std::shared_ptr<const FluenceDoseModel> model, std::shared_ptr<const Stf> stf);
+    enum class RequireCuda { Yes, No };
+
+    FluenceDoseOperator(std::shared_ptr<const FluenceDoseModel> model, std::shared_ptr<const Stf> stf,
+        RequireCuda requireCuda = RequireCuda::Yes);
 
     size_t getNumVoxels() const override { return m_model->numVoxels(); }
     size_t getNumBixels() const override { return m_offsets.back(); }
