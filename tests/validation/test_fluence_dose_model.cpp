@@ -461,14 +461,117 @@ TEST(CudaFluenceTest, ForwardAndAdjointMatchCpuWithAsymmetricKernels) {
         const auto zero = model.computeDose(std::vector<std::vector<float>>(3));
         for (double value : zero) EXPECT_DOUBLE_EQ(value, 0.0);
     };
-    verify(gpu);
+    // cudaMemoryBytes() includes the record residency bytes and the eagerly built adjoint CSRs
+    // ((pixels+1) offsets + 4*count indices per beam). Subtract both, then add back a headroom
+    // that fits one beam (maxRecords) but not all records, forcing the streamed path.
+    // Coverage note: verify(gpu) exercises the resident gather/adjoint path, verify(streamed) the
+    // per-beam re-upload path; both share the same CSR built at enableCuda time.
     auto streamed = cpu;
-    const size_t budget = gpu.cudaMemoryBytes() - records.size() * sizeof(FluenceDoseModel::VoxelRecord);
+    const size_t recordBytes = records.size() * sizeof(FluenceDoseModel::VoxelRecord);
+    const size_t csrBytes = 2 * ((64 + 1) + 4 * records.size()) * sizeof(uint32_t);
+    const size_t budget = gpu.cudaMemoryBytes() - 2 * recordBytes - csrBytes + recordBytes + 64;
     ASSERT_TRUE(streamed.enableCuda(budget, true));
     EXPECT_FALSE(streamed.cudaGeometryResident());
+    verify(gpu);
     verify(streamed);
     EXPECT_THROW(streamed.enableCuda(1, true), std::runtime_error);
     EXPECT_FALSE(streamed.usesCuda());
+#endif
+}
+
+// The CUDA matrix-free path must be bitwise reproducible: the deterministic CSR gather/scatter
+// replaced the atomicAdd accumulation, so repeated evaluations of the same model with the same
+// inputs must return identical bits (the atomic version reordered the sums run to run).
+TEST(CudaFluenceTest, RepeatedEvaluationIsBitwiseIdentical) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled";
+#else
+    FluenceDoseModel cpu(6, 8, 1.0, 1.0);
+    std::array<std::vector<double>, 3> kernel;
+    for (size_t component = 0; component < 3; ++component) {
+        kernel[component].resize(9);
+        for (size_t index = 0; index < 9; ++index)
+            kernel[component][index] = (index + 1.0) * (component + 1.0) / 31.0;
+    }
+    cpu.addKernel(0, kernel, 3);
+    for (auto& table : kernel) std::reverse(table.begin(), table.end());
+    cpu.addKernel(1, kernel, 3);
+    // Several records share voxels and pixels so the summation order actually matters.
+    std::vector<FluenceDoseModel::VoxelRecord> records;
+    for (uint32_t index = 0; index < 24; ++index)
+        records.push_back({index % 6, 0.25f + index % 7, 1.75f + index % 5,
+            {0.7f - 0.02f * index, 0.2f + 0.01f * index, 0.1f}});
+    cpu.addBeam(0, records);
+    cpu.addBeam(1, records);
+    auto gpu = cpu;
+    ASSERT_TRUE(gpu.enableCuda(0, true));
+    std::vector<std::vector<float>> images(2, std::vector<float>(64));
+    for (size_t beam = 0; beam < images.size(); ++beam)
+        for (size_t pixel = 0; pixel < 64; ++pixel)
+            images[beam][pixel] = static_cast<float>(std::sin(0.17 * pixel + beam));
+    const std::vector<double> gradient{1.0, -0.2, 0.7, -0.5, 0.1, 0.4};
+    const auto firstDose = gpu.computeDose(images);
+    const auto firstAdjoint = gpu.computeGradient(gradient);
+    for (int repeat = 0; repeat < 5; ++repeat) {
+        const auto dose = gpu.computeDose(images);
+        const auto adjoint = gpu.computeGradient(gradient);
+        ASSERT_EQ(dose.size(), firstDose.size());
+        ASSERT_EQ(adjoint.size(), firstAdjoint.size());
+        EXPECT_EQ(0, std::memcmp(dose.data(), firstDose.data(), dose.size() * sizeof(double)))
+            << "repeat " << repeat;
+        for (size_t beam = 0; beam < adjoint.size(); ++beam) {
+            ASSERT_EQ(adjoint[beam].size(), firstAdjoint[beam].size());
+            EXPECT_EQ(0, std::memcmp(adjoint[beam].data(), firstAdjoint[beam].data(),
+                adjoint[beam].size() * sizeof(float))) << "repeat " << repeat << " beam " << beam;
+        }
+    }
+#endif
+}
+
+// Coverage for the scatter CSR's multi-iteration path: one fluence pixel whose row holds more
+// than a warp's worth (>32) of corner contributions exercises the strided lane walk and the
+// 5-step shuffle fold (the other CudaFluenceTest models keep every row at a handful of entries,
+// which only ever runs the single-iteration path). 40 records all straddle pixels (4,4), (4,5),
+// (5,4), (5,5), so each of those rows has exactly 40 entries; the remaining rows are empty and
+// take the zero fast path. Checked against the CPU adjoint and bitwise over repeats.
+TEST(CudaFluenceTest, WidePixelRowsBitwiseIdenticalAndMatchCpu) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled";
+#else
+    FluenceDoseModel cpu(6, 8, 1.0, 1.0);
+    std::array<std::vector<double>, 3> kernel;
+    for (size_t component = 0; component < 3; ++component) {
+        kernel[component].resize(9);
+        for (size_t index = 0; index < 9; ++index)
+            kernel[component][index] = (index + 1.0) * (component + 1.0) / 31.0;
+    }
+    cpu.addKernel(0, kernel, 3);
+    std::vector<FluenceDoseModel::VoxelRecord> records;
+    for (uint32_t index = 0; index < 40; ++index)
+        records.push_back({index % 6, 4.05f + 0.001f * index, 4.95f - 0.001f * index,
+            {0.7f - 0.013f * index, 0.2f + 0.007f * index, 0.1f + 0.003f * index}});
+    cpu.addBeam(0, records);
+    auto gpu = cpu;
+    ASSERT_TRUE(gpu.enableCuda(0, true));
+    std::vector<std::vector<float>> images(1, std::vector<float>(64));
+    for (size_t pixel = 0; pixel < 64; ++pixel)
+        images[0][pixel] = static_cast<float>(std::sin(0.21 * pixel));
+    const std::vector<double> gradient{1.0, -0.2, 0.7, -0.5, 0.1, 0.4};
+    const auto expected = cpu.computeGradient(gradient);
+    const auto first = gpu.computeGradient(gradient);
+    ASSERT_EQ(first.size(), expected.size());
+    for (size_t pixel = 0; pixel < 64; ++pixel)
+        EXPECT_NEAR(first[0][pixel], expected[0][pixel], 2e-6) << "pixel " << pixel;
+    // The >32-entry rows must actually carry the reduction, not just the empty fast path.
+    EXPECT_NE(first[0][4 * 8 + 4], 0.0f);
+    EXPECT_NE(first[0][5 * 8 + 5], 0.0f);
+    for (int repeat = 0; repeat < 5; ++repeat) {
+        const auto adjoint = gpu.computeGradient(gradient);
+        ASSERT_EQ(adjoint.size(), first.size());
+        ASSERT_EQ(adjoint[0].size(), first[0].size());
+        EXPECT_EQ(0, std::memcmp(adjoint[0].data(), first[0].data(),
+            adjoint[0].size() * sizeof(float))) << "repeat " << repeat;
+    }
 #endif
 }
 

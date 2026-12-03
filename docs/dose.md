@@ -182,6 +182,46 @@ the residual against a direct calculation is the fluence pixel discretisation, v
 the test asserts a 100 % pass rate at 3 %/2 mm global gamma on a 4-field patient plan, with the
 maximum deviation of the order of 2 % of peak dose (machine-dependent).
 
+### Deterministic CUDA accumulation (CSR)
+
+The CUDA forward and adjoint passes are bitwise reproducible run to run: the same model and the
+same fluence produce identical dose, gradient and objective bits on every evaluation. (The GPU path
+is thread-count independent by construction, so the objective is identical at every
+`OMP_NUM_THREADS` — verified, not enforced.) The former `atomicAdd` accumulation had no ordering
+guarantee, so the objective jittered in the last digits every run (and, over a long DAO run, enough
+to change the accepted-step history and the final objective in its 4th digit). The summation order
+is now fixed by construction:
+
+- **Gather (forward):** at upload each beam's records are stored in voxel order by a stable host
+  counting sort (ties keep the build order), so each voxel's records form one contiguous group.
+  `gatherDose` launches one thread per record; the first thread of each group sums the group in
+  stored order and writes the voxel once. No offsets array is stored — the group boundaries are
+  implicit in the sorted records — so the CSR costs no extra device memory, only a few ms of host
+  sort per model (logged at upload).
+- **Scatter (adjoint):** in the constructor, per beam, `buildScatterCsr` expands the (voxel-ordered)
+  records into their four bilinear corner contributions and groups them by fluence pixel with a
+  counting sort (`rowOffsets[pixels+1]` + `rowIndices[4 * count]`, ~16 B per record). It is built
+  eagerly — not lazily at first gradient use — so an allocation failure lands inside
+  `enableCuda()`'s required/fallback semantics instead of aborting an optimization mid-run; the
+  cost (a few hundred ms on a 36-beam arc stage) is logged and gated on actual free device memory.
+  `scatterGradient` reduces one pixel per warp: lanes take the row's entries in a fixed
+  strided order and a fixed 5-step shuffle butterfly folds the three component partials, writing
+  each pixel of all three planes in one launch (the atomic version launched one kernel per
+  component). Pixels with no records take a fast path that just writes zeros.
+- **Objectives:** the objective value is reduced with per-block partials into a scratch array and
+  summed by a single fixed-order block (`reduceValue`) instead of `atomicAdd`. The voxel-gradient
+  `atomicAdd`s are already deterministic — each objective's voxel indices are uniqueness-checked at
+  layout setup, so distinct threads touch distinct slots.
+
+This changes consumption only: the records, `recordHash()`, the kernel math and `--fmad=false` are
+untouched. Where the old order summed the same terms, results are bitwise identical (measured: the
+JOHN_DOE 4-field dose dump matched to the bit); where the transpose re-groups terms, the difference
+is last-bit only (~1e-13 relative on the fluence-image adjoint). Measured on the TITAN RTX: the
+4-field IMRT optimize loop is at parity; the deterministic transpose costs ~5 % on the IMRT adjoint
+phase and ~6 % on a 36-beam arc stage's adjoint phase (gather cost unchanged), which shows up as
+~+8-10 % on a full DAO run — the price of reproducibility on the primary GPU path.
+`test_fluence_dose_model` (`CudaFluenceTest.RepeatedEvaluationIsBitwiseIdentical`) asserts repeated
+`computeDose`/`computeGradient` calls return identical bits.
 
 ## Dose Influence Matrix
 

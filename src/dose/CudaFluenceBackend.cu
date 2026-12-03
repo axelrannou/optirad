@@ -7,7 +7,10 @@
 
 #include <cuda_runtime.h>
 #include <cufft.h>
+#include "utils/Logger.hpp"
+
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -29,6 +32,11 @@ template<class Value> struct DeviceBuffer {
     DeviceBuffer() = default;
     DeviceBuffer(const DeviceBuffer&) = delete;
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+    DeviceBuffer(DeviceBuffer&& other) noexcept : data(other.data) { other.data = nullptr; }
+    DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
+        if (this != &other) { if (data) cudaFree(data); data = other.data; other.data = nullptr; }
+        return *this;
+    }
     ~DeviceBuffer() { if (data) cudaFree(data); }
     void allocate(size_t count) {
         if (count) checkCuda(cudaMalloc(reinterpret_cast<void**>(&data), count * sizeof(Value)));
@@ -112,32 +120,115 @@ __device__ float sample(const float* image, size_t width, float lateral, float l
            vertical * ((1.0f - horizontal) * pixel[width] + horizontal * pixel[width + 1]);
 }
 
+// Deterministic CSR gather: records are stored in voxel order (stable: ties keep the original
+// order, see the constructor), so each voxel's records form one contiguous group. The first
+// thread of each group sums the group in stored order and writes the voxel once; the other threads
+// of the group exit immediately. No atomics, so the result is bitwise reproducible run to run, and
+// the work stays proportional to the record count rather than the voxel count. The former version
+// atomicAdd'd every record into a shared dose array, which has no ordering guarantee.
 __global__ void gatherDose(const FluenceDoseModel::VoxelRecord* records, size_t count,
                           const float* images, size_t width, double* dose) {
-    const size_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= count) return;
-    const auto record = records[index];
+    if (index > 0 && records[index - 1].voxel == records[index].voxel) return;
     const size_t pixels = width * width;
-    const double value = record.d[0] * sample(images, width, record.fx, record.fz) +
-        record.d[1] * sample(images + pixels, width, record.fx, record.fz) +
-        record.d[2] * sample(images + 2 * pixels, width, record.fx, record.fz);
-    atomicAdd(dose + record.voxel, value);
+    const size_t voxel = records[index].voxel;
+    double value = dose[voxel];
+    do {
+        const auto record = records[index];
+        value += record.d[0] * sample(images, width, record.fx, record.fz) +
+            record.d[1] * sample(images + pixels, width, record.fx, record.fz) +
+            record.d[2] * sample(images + 2 * pixels, width, record.fx, record.fz);
+        ++index;
+    } while (index < count && records[index].voxel == voxel);
+    dose[voxel] = value;
 }
 
-__global__ void scatterGradient(const FluenceDoseModel::VoxelRecord* records, size_t count,
-                               const double* gradient, size_t width, int component, cufftDoubleComplex* image) {
-    const size_t index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= count) return;
-    const auto record = records[index];
-    const double value = gradient[record.voxel] * record.d[component];
-    const size_t column = static_cast<size_t>(record.fx), row = static_cast<size_t>(record.fz);
-    const double horizontal = record.fx - static_cast<float>(column);
-    const double vertical = record.fz - static_cast<float>(row);
-    auto* pixel = image + row * width + column;
-    atomicAdd(&pixel[0].x, value * (1.0 - vertical) * (1.0 - horizontal));
-    atomicAdd(&pixel[1].x, value * (1.0 - vertical) * horizontal);
-    atomicAdd(&pixel[width].x, value * vertical * (1.0 - horizontal));
-    atomicAdd(&pixel[width + 1].x, value * vertical * horizontal);
+// Deterministic CSR scatter (adjoint of the bilinear sampling): each record is expanded into its
+// four bilinear corner contributions and grouped by fluence pixel at first adjoint use. One warp
+// reduces one pixel: lanes take the row's entries in a fixed strided order and a fixed 5-step
+// shuffle butterfly folds the partials, so each pixel is written once (in all three component
+// planes) with a bitwise reproducible value. The former version atomicAdd'd four contributions per
+// record into shared pixels, which is not reproducible run to run. An entry is 4 * record + corner.
+__global__ void scatterGradient(const uint32_t* rowOffsets, const uint32_t* rowIndices,
+                               const FluenceDoseModel::VoxelRecord* records,
+                               size_t pixels, const double* gradient, cufftDoubleComplex* images) {
+    const size_t pixel = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
+    if (pixel >= pixels) return;
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const uint32_t begin = rowOffsets[pixel], end = rowOffsets[pixel + 1];
+    if (begin == end) {   // most pixels are empty on wide arc models; skip the butterfly
+        if (lane == 0) {
+            images[pixel] = {0.0, 0.0};
+            images[pixels + pixel] = {0.0, 0.0};
+            images[2 * pixels + pixel] = {0.0, 0.0};
+        }
+        return;
+    }
+    double first = 0.0, second = 0.0, third = 0.0;
+    for (uint32_t index = begin + lane; index < end; index += 32) {
+        const uint32_t entry = rowIndices[index];
+        const auto record = records[entry / 4u];
+        const int corner = static_cast<int>(entry % 4u);
+        const size_t column = static_cast<size_t>(record.fx), rowBase = static_cast<size_t>(record.fz);
+        const double horizontal = record.fx - static_cast<float>(column);
+        const double vertical = record.fz - static_cast<float>(rowBase);
+        const double weightX = corner & 1 ? horizontal : 1.0 - horizontal;
+        const double weightZ = corner >= 2 ? vertical : 1.0 - vertical;
+        const double value = gradient[record.voxel];
+        first += ((value * record.d[0]) * weightZ) * weightX;
+        second += ((value * record.d[1]) * weightZ) * weightX;
+        third += ((value * record.d[2]) * weightZ) * weightX;
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        first += __shfl_down_sync(0xffffffffu, first, offset);
+        second += __shfl_down_sync(0xffffffffu, second, offset);
+        third += __shfl_down_sync(0xffffffffu, third, offset);
+    }
+    if (lane == 0) {
+        images[pixel] = {first, 0.0};
+        images[pixels + pixel] = {second, 0.0};
+        images[2 * pixels + pixel] = {third, 0.0};
+    }
+}
+
+// Group source indices by key with a counting sort: offsets[rowCount + 1] plus a permutation of
+// 0..keys.size()-1 ordered by (key, source index). Stable by construction, so the summation order
+// inside a row is the original record order and the summed result is reproducible.
+void buildCsr(const std::vector<uint32_t>& keys, size_t rowCount,
+              std::vector<uint32_t>& offsets, std::vector<uint32_t>& indices) {
+    if (keys.size() > std::numeric_limits<uint32_t>::max() - 1)
+        throw std::runtime_error("CUDA: too many records for a 32-bit CSR");
+    offsets.assign(rowCount + 1, 0u);
+    for (const uint32_t key : keys) {
+        if (key >= rowCount) throw std::invalid_argument("CUDA: CSR key outside the row count");
+        ++offsets[key + 1];
+    }
+    for (size_t row = 0; row < rowCount; ++row) offsets[row + 1] += offsets[row];
+    indices.resize(keys.size());
+    std::vector<uint32_t> cursor(offsets.begin(), offsets.begin() + rowCount);
+    for (uint32_t source = 0; source < static_cast<uint32_t>(keys.size()); ++source)
+        indices[cursor[keys[source]]++] = source;
+}
+
+// Stable counting sort of records by voxel id: ties keep the build order, so the gather kernel's
+// per-voxel summation order is fixed. Returns the permuted records (one host scratch copy).
+std::vector<FluenceDoseModel::VoxelRecord> permuteByVoxel(
+    const std::vector<FluenceDoseModel::VoxelRecord>& source) {
+    std::vector<FluenceDoseModel::VoxelRecord> result;
+    if (source.empty()) return result;
+    if (source.size() > std::numeric_limits<uint32_t>::max() - 1)
+        throw std::runtime_error("CUDA: too many records for a 32-bit gather CSR");
+    uint32_t maxVoxel = 0;
+    for (const auto& record : source) maxVoxel = std::max(maxVoxel, record.voxel);
+    std::vector<uint32_t> counts(maxVoxel + 2, 0u);
+    for (const auto& record : source) ++counts[record.voxel + 1];
+    for (size_t row = 0; row < counts.size() - 1; ++row) counts[row + 1] += counts[row];
+    std::vector<uint32_t> cursor(counts.begin(), counts.end() - 1);
+    result.resize(source.size());
+    for (uint32_t index = 0; index < static_cast<uint32_t>(source.size()); ++index)
+        result[cursor[source[index].voxel]++] = source[index];
+    return result;
 }
 
 unsigned blocks(size_t count) { return static_cast<unsigned>((count + 255) / 256); }
@@ -154,17 +245,51 @@ __global__ void rankDoses(const size_t* indices, size_t count, const double* dos
     if (index < count) ranked[index] = {dose[indices[index]], indices[index]};
 }
 
+// Objective cost and voxel-gradient derivative. The value is reduced with per-block partials into
+// a scratch array and summed by a single fixed-order block (reduceValue) instead of atomicAdd, so
+// the objective fed to the optimizer is bitwise reproducible. The gradient atomicAdds are already
+// deterministic: the objective's voxel indices are uniqueness-checked at layout setup, so distinct
+// threads touch distinct slots, and the launches run sequentially on one stream.
 __global__ void doseObjective(const size_t* indices, const DoseRank* ranked, size_t count, size_t begin,
                              size_t end, int type, double threshold, const double* thresholds, double scale,
-                             const double* dose, double* gradient, double* value) {
+                             const double* dose, double* gradient, double* blockPartials) {
     const size_t index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= count || index < begin || index >= end) return;
-    const size_t voxel = type >= 3 ? ranked[index].voxel : indices[index];
-    const double difference = dose[voxel] - (thresholds && type < 3 ? thresholds[index] : threshold);
-    if ((type == 1 || type == 4) && difference <= 0.0) return;
-    if ((type == 2 || type == 3) && difference >= 0.0) return;
-    atomicAdd(value, scale * difference * difference);
-    atomicAdd(gradient + voxel, 2.0 * scale * difference);
+    double partial = 0.0;
+    if (index < count && index >= begin && index < end) {
+        const size_t voxel = type >= 3 ? ranked[index].voxel : indices[index];
+        const double difference = dose[voxel] - (thresholds && type < 3 ? thresholds[index] : threshold);
+        bool active = true;
+        if (difference == 0.0) active = false;
+        else if (type == 1 || type == 4) active = difference > 0.0;
+        else if (type == 2 || type == 3) active = difference < 0.0;
+        if (active) {
+            partial = scale * difference * difference;
+            atomicAdd(gradient + voxel, 2.0 * scale * difference);
+        }
+    }
+    __shared__ double shared[256];
+    shared[threadIdx.x] = partial;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) shared[threadIdx.x] += shared[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) blockPartials[blockIdx.x] = shared[0];
+}
+
+// Fixed-order sum of the block partials into the objective value; runs in one block and
+// accumulates, since the launches are sequential on one stream.
+__global__ void reduceValue(const double* blockPartials, size_t count, double* value) {
+    __shared__ double shared[256];
+    double partial = 0.0;
+    for (size_t index = threadIdx.x; index < count; index += blockDim.x) partial += blockPartials[index];
+    shared[threadIdx.x] = partial;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) shared[threadIdx.x] += shared[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) *value += shared[0];
 }
 
 } // namespace
@@ -176,18 +301,78 @@ struct CudaFluenceBackend::Impl {
     size_t budget = 0;
     FftPlan plan;
     DeviceBuffer<unsigned char> fftWorkspace;
-    DeviceBuffer<cufftDoubleComplex> kernels, input, work;
+    DeviceBuffer<cufftDoubleComplex> kernels, input, work, scatter;
     DeviceBuffer<float> images;
     DeviceBuffer<double> dose;
     DeviceBuffer<FluenceDoseModel::VoxelRecord> geometry;
+    // Records are stored in voxel order (stable: ties keep the original order), which makes the
+    // gather deterministic; see the constructor. The adjoint CSR is built eagerly there too, so
+    // allocation failures surface at construction where the model can fall back to CPU.
     struct BeamInfo {
         size_t slot = 0, offset = 0, count = 0;
         std::vector<FluenceDoseModel::VoxelRecord> hostRecords;
+        DeviceBuffer<uint32_t> scatterOffsets, scatterIndices;
     };
     std::vector<BeamInfo> beams;
     std::mutex mutex;
+    // CSR build cost accounting for the one-time log line.
+    int scatterCsrs = 0;
+    long long scatterCsrMs = 0;
+    bool csrLogged = false;
 
     ~Impl() { cudaSetDevice(device); }
+
+    // Adjoint CSR: every record contributes to four fluence pixels (its bilinear corners), so the
+    // rows are the pixels and each entry is (record index << 2) | corner. The counting sort keeps
+    // the contributions of a row in record order, so the sum is reproducible. Built eagerly, from
+    // the already voxel-ordered records, so that an allocation failure surfaces at construction
+    // time (where FluenceDoseModel can fall back) instead of mid-optimization.
+    void buildScatterCsr(BeamInfo& beam, const std::vector<FluenceDoseModel::VoxelRecord>& source) {
+        if (!beam.count) return;
+        const auto csrStart = std::chrono::steady_clock::now();
+        const size_t rows = pixels;
+        if (beam.count > (std::numeric_limits<uint32_t>::max() - 1) / 4)
+            throw std::runtime_error("CUDA: too many records for a 32-bit adjoint CSR");
+        std::vector<uint32_t> keys;
+        keys.reserve(4 * beam.count);
+        for (const auto& record : source) {
+            const uint32_t column = static_cast<uint32_t>(record.fx), row = static_cast<uint32_t>(record.fz);
+            for (int corner = 0; corner < 4; ++corner) {
+                const uint32_t r = row + (corner >= 2), c = column + (corner & 1);
+                keys.push_back(static_cast<uint32_t>(r * width + c));
+            }
+        }
+        std::vector<uint32_t> offsets, indices;
+        buildCsr(keys, rows, offsets, indices);   // entries in record order within each row
+        const size_t csrBytes = (offsets.size() + indices.size()) * sizeof(uint32_t);
+        // The CSR is an additional structure on top of the residency budget, so it is gated by the
+        // actual free device memory (with a margin) rather than the model budget, which the
+        // streamed mode sizes to the records alone.
+        size_t freeBytes = 0, totalBytes = 0;
+        checkCuda(cudaMemGetInfo(&freeBytes, &totalBytes));
+        if (csrBytes > freeBytes * 9 / 10)
+            throw std::runtime_error("CUDA: insufficient free device memory for the deterministic "
+                "adjoint CSR; close other GPU users or reduce the model size");
+        // If the second allocation or copy throws, the destructor of BeamInfo releases the first one.
+        beam.scatterOffsets.allocate(offsets.size());
+        beam.scatterIndices.allocate(indices.size());
+        checkCuda(cudaMemcpy(beam.scatterOffsets.data, offsets.data(),
+            offsets.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        checkCuda(cudaMemcpy(beam.scatterIndices.data, indices.data(),
+            indices.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        bytes += csrBytes;
+        ++scatterCsrs;
+        scatterCsrMs += std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - csrStart).count();
+    }
+
+    // One-time report of the adjoint CSR cost.
+    void logCsrCost() {
+        if (csrLogged || !scatterCsrs) return;
+        csrLogged = true;
+        Logger::info("CudaFluenceBackend: adjoint CSR built for " + std::to_string(scatterCsrs) +
+            " beams in " + std::to_string(scatterCsrMs) + " ms total");
+    }
 
     const FluenceDoseModel::VoxelRecord* records(const BeamInfo& beam) {
         if (!resident && beam.count)
@@ -215,15 +400,14 @@ struct CudaFluenceBackend::Impl {
         checkCuda(cudaGetLastError());
     }
 
-    void adjoint(const BeamInfo& beam) {
+    void adjoint(BeamInfo& beam) {
         const auto* recordData = records(beam);
         checkCuda(cudaMemset(input.data, 0, pixels * sizeof(cufftDoubleComplex)));
+        scatterGradient<<<blocks(32 * pixels), 256>>>(beam.scatterOffsets.data, beam.scatterIndices.data,
+            recordData, pixels, dose.data, scatter.data);
         for (int component = 0; component < 3; ++component) {
-            checkCuda(cudaMemset(work.data, 0, pixels * sizeof(cufftDoubleComplex)));
-            scatterGradient<<<blocks(beam.count), 256>>>(recordData, beam.count, dose.data,
-                width, component, work.data);
-            fft(work.data, CUFFT_FORWARD);
-            multiplySpectrum<<<blocks(pixels), 256>>>(work.data,
+            fft(scatter.data + component * pixels, CUFFT_FORWARD);
+            multiplySpectrum<<<blocks(pixels), 256>>>(scatter.data + component * pixels,
                 kernels.data + (beam.slot * 3 + component) * pixels, input.data, pixels, true, true);
         }
         fft(input.data, CUFFT_INVERSE);
@@ -250,7 +434,7 @@ struct CudaFluenceBackend::BixelLayout {
         DeviceBuffer<size_t> deviceIndices;
         DeviceBuffer<double> deviceThresholds;
         DeviceBuffer<DoseRank> ranked;
-        DeviceBuffer<double> gradient, value;
+        DeviceBuffer<double> gradient, value, blockPartials;
     };
     std::unique_ptr<Objectives> objectives;
     ~BixelLayout() { cudaSetDevice(device); }
@@ -265,6 +449,8 @@ CudaFluenceBackend::CudaFluenceBackend(const FluenceDoseModel& model, size_t mem
     state.voxels = model.numVoxels();
     if (!state.voxels || state.width > static_cast<size_t>(std::numeric_limits<int>::max()))
         throw std::invalid_argument("CUDA: unsupported dose or image dimensions");
+    if (model.imagePixels() > std::numeric_limits<uint32_t>::max())
+        throw std::invalid_argument("CUDA: image too large for the 32-bit adjoint CSR pixel keys");
     checkFft(cufftCreate(&state.plan.handle));
     checkFft(cufftSetAutoAllocation(state.plan.handle, 0));
     size_t workspaceBytes = 0;
@@ -275,7 +461,8 @@ CudaFluenceBackend::CudaFluenceBackend(const FluenceDoseModel& model, size_t mem
     const size_t budget = memoryBudgetBytes ? std::min(memoryBudgetBytes, freeBytes * 8 / 10) : freeBytes * 7 / 10;
     state.budget = budget;
     const size_t kernelElements = model.m_spectra.size() * 3 * state.pixels;
-    const size_t fixedBytes = workspaceBytes + (kernelElements + 2 * state.pixels) * sizeof(cufftDoubleComplex) +
+    // input + work + the 3-plane scatter buffer.
+    const size_t fixedBytes = workspaceBytes + (kernelElements + 5 * state.pixels) * sizeof(cufftDoubleComplex) +
         3 * state.pixels * sizeof(float) + state.voxels * sizeof(double);
     size_t totalRecords = 0, maxRecords = 0;
     for (const auto& beam : model.m_beams) {
@@ -291,6 +478,7 @@ CudaFluenceBackend::CudaFluenceBackend(const FluenceDoseModel& model, size_t mem
     state.kernels.allocate(kernelElements);
     state.input.allocate(state.pixels);
     state.work.allocate(state.pixels);
+    state.scatter.allocate(3 * state.pixels);
     state.images.allocate(3 * state.pixels);
     state.dose.allocate(state.voxels);
     state.geometry.allocate(state.resident ? totalRecords : maxRecords);
@@ -303,19 +491,39 @@ CudaFluenceBackend::CudaFluenceBackend(const FluenceDoseModel& model, size_t mem
                 spectrum.data(), state.pixels * sizeof(cufftDoubleComplex), cudaMemcpyHostToDevice));
         }
     }
+    // Store each beam's records in voxel order (stable: ties keep the build order) so the gather
+    // kernel sums each voxel's records in a fixed order, and build the adjoint CSR eagerly so any
+    // allocation failure lands here, where FluenceDoseModel can fall back to CPU. The gather CSR
+    // costs a host counting sort per beam and no extra device memory.
+    const auto csrStart = std::chrono::steady_clock::now();
     size_t offset = 0;
     for (const auto& beam : model.m_beams) {
         Impl::BeamInfo info;
         info.slot = beam.kernelSlot;
         info.offset = offset;
         info.count = beam.records.size();
+        // Reject out-of-range voxels here: gatherDose writes dose[voxel] without bounds checks, and
+        // permuteByVoxel sizes its host histogram by the largest voxel id, so one corrupt record
+        // would otherwise mean an out-of-bounds write or a huge allocation.
+        for (const auto& record : beam.records)
+            if (static_cast<size_t>(record.voxel) >= state.voxels)
+                throw std::invalid_argument("CUDA: dose record references a voxel outside the model");
+        auto ordered = permuteByVoxel(beam.records);
+        state.buildScatterCsr(info, ordered);
         if (state.resident && info.count)
-            checkCuda(cudaMemcpy(state.geometry.data + offset, beam.records.data(),
+            checkCuda(cudaMemcpy(state.geometry.data + offset, ordered.data(),
                 info.count * sizeof(FluenceDoseModel::VoxelRecord), cudaMemcpyHostToDevice));
-        if (!state.resident) info.hostRecords = beam.records;
+        if (!state.resident) info.hostRecords = std::move(ordered);
         state.beams.push_back(std::move(info));
         offset += beam.records.size();
     }
+    // The loop also builds the adjoint CSRs; subtract their tracked time so the gather line stays honest.
+    const long long loopMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - csrStart).count();
+    Logger::info("CudaFluenceBackend: gather CSR (voxel-order records) built in " +
+        std::to_string(std::max(0LL, loopMs - state.scatterCsrMs)) + " ms for " +
+        std::to_string(totalRecords) + " records");
+    state.logCsrCost();
 }
 
 CudaFluenceBackend::~CudaFluenceBackend() = default;
@@ -372,9 +580,12 @@ std::shared_ptr<CudaFluenceBackend::BixelLayout> CudaFluenceBackend::createBixel
     }
     const size_t layoutBytes = layout->count * (sizeof(BixelBox) + sizeof(double)) +
         pixelOffsets.size() * sizeof(size_t) + pixelLinks.size() * sizeof(PixelLink);
-    if (layoutBytes > state.budget - state.bytes)
+    // The adjoint CSR charges bytes but is gated on free device memory, not the budget, so the
+    // used total can exceed it; clamp instead of wrapping the comparison into a huge budget.
+    const size_t remaining = state.bytes < state.budget ? state.budget - state.bytes : 0;
+    if (layoutBytes > remaining)
         throw std::runtime_error("CUDA memory budget cannot hold bixel layout; increase budget or use CPU");
-    layout->remainingBudget = state.budget - state.bytes - layoutBytes;
+    layout->remainingBudget = remaining - layoutBytes;
     layout->boxes.allocate(layout->count);
     layout->values.allocate(layout->count);
     layout->pixelOffsets.allocate(pixelOffsets.size());
@@ -462,7 +673,7 @@ bool CudaFluenceBackend::evaluateObjectives(BixelLayout& layout, const std::vect
     }
     if (!cached) {
         const size_t bytes = totalIndices * (sizeof(size_t) + sizeof(double)) + maxIndices * sizeof(DoseRank) * 3 +
-            (state.voxels + 1) * sizeof(double);
+            (state.voxels + 1) * sizeof(double) + ((maxIndices + 255) / 256 + 1) * sizeof(double);
         if (bytes > layout.remainingBudget) return false;
         layout.objectives.reset();
         auto workspace = std::make_unique<BixelLayout::Objectives>();
@@ -492,6 +703,7 @@ bool CudaFluenceBackend::evaluateObjectives(BixelLayout& layout, const std::vect
         workspace->ranked.allocate(maxIndices);
         workspace->gradient.allocate(state.voxels);
         workspace->value.allocate(1);
+        workspace->blockPartials.allocate((maxIndices + 255) / 256 + 1);
         if (!indices.empty()) checkCuda(cudaMemcpy(workspace->deviceIndices.data, indices.data(),
             indices.size() * sizeof(size_t), cudaMemcpyHostToDevice));
         layout.objectives = std::move(workspace);
@@ -516,8 +728,11 @@ bool CudaFluenceBackend::evaluateObjectives(BixelLayout& layout, const std::vect
             else end = count - std::min(count, static_cast<size_t>(std::ceil(objective.volumeFraction * count)));
         }
         const double* thresholds = workspace.hasThresholds[index] ? workspace.deviceThresholds.data + offset : nullptr;
-        doseObjective<<<blocks(count), 256>>>(indices, workspace.ranked.data, count, begin, end, objective.type,
-            objective.threshold, thresholds, scale, state.dose.data, workspace.gradient.data, workspace.value.data);
+        const unsigned objectiveBlocks = blocks(count);
+        doseObjective<<<objectiveBlocks, 256>>>(indices, workspace.ranked.data, count, begin, end, objective.type,
+            objective.threshold, thresholds, scale, state.dose.data, workspace.gradient.data,
+            workspace.blockPartials.data);
+        reduceValue<<<1, 256>>>(workspace.blockPartials.data, objectiveBlocks, workspace.value.data);
     }
     checkCuda(cudaGetLastError());
     checkCuda(cudaMemcpy(&value, workspace.value.data, sizeof(double), cudaMemcpyDeviceToHost));
@@ -563,16 +778,15 @@ std::vector<std::vector<float>> CudaFluenceBackend::computeGradient(const std::v
     checkCuda(cudaMemcpy(state.dose.data, voxelGradient.data(), state.voxels * sizeof(double), cudaMemcpyHostToDevice));
     std::vector<std::vector<float>> result(state.beams.size(), std::vector<float>(state.pixels, 0.0f));
     for (size_t beamIndex = 0; beamIndex < state.beams.size(); ++beamIndex) {
-        const auto& beam = state.beams[beamIndex];
+        auto& beam = state.beams[beamIndex];
         if (!beam.count) continue;
         const auto* records = state.records(beam);
         checkCuda(cudaMemset(state.input.data, 0, state.pixels * sizeof(cufftDoubleComplex)));
+        scatterGradient<<<blocks(32 * state.pixels), 256>>>(beam.scatterOffsets.data,
+            beam.scatterIndices.data, records, state.pixels, state.dose.data, state.scatter.data);
         for (int component = 0; component < 3; ++component) {
-            checkCuda(cudaMemset(state.work.data, 0, state.pixels * sizeof(cufftDoubleComplex)));
-            scatterGradient<<<blocks(beam.count), 256>>>(records, beam.count, state.dose.data,
-                state.width, component, state.work.data);
-            state.fft(state.work.data, CUFFT_FORWARD);
-            multiplySpectrum<<<blocks(state.pixels), 256>>>(state.work.data,
+            state.fft(state.scatter.data + component * state.pixels, CUFFT_FORWARD);
+            multiplySpectrum<<<blocks(state.pixels), 256>>>(state.scatter.data + component * state.pixels,
                 state.kernels.data + (beam.slot * 3 + component) * state.pixels, state.input.data, state.pixels, true, true);
         }
         state.fft(state.input.data, CUFFT_INVERSE);
