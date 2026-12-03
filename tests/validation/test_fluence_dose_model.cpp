@@ -16,6 +16,7 @@
 #include "dose/SiddonRayTracer.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -66,6 +67,98 @@ struct ModelFixture {
         for (size_t b = 0; b < out.size(); ++b)
             model.rasterizeBixels(*built.stf->getBeam(b), weights.data() + offsets[b], out[b]);
         return out;
+    }
+};
+
+// Air-shell phantom: a 40 mm half-size water cube inside a 80 mm half-size air grid, so rays
+// traverse ~40 mm of air before the surface and the SSD calculator returns a real (small) SSD
+// instead of the all-invalid fallback of 1000 mm.
+inline std::shared_ptr<PatientData> buildAirGapPatient() {
+    const double res = 5.0, half = 80.0, waterHalf = 40.0, targetHalf = 20.0;
+    const size_t n = size_t(std::round(2.0 * half / res));
+    Grid grid;
+    grid.setDimensions(n, n, n);
+    grid.setSpacing(res, res, res);
+    grid.setOrigin(Vec3{-half, -half, -half});
+
+    auto ct = std::make_unique<Volume<int16_t>>();
+    ct->setGrid(grid);
+    ct->allocate();
+    std::vector<size_t> target, body;
+    for (size_t k = 0; k < n; ++k)
+        for (size_t j = 0; j < n; ++j)
+            for (size_t i = 0; i < n; ++i) {
+                const double x = -half + j * res, y = -half + i * res, z = -half + k * res;
+                const bool water = std::abs(x) <= waterHalf && std::abs(y) <= waterHalf &&
+                                   std::abs(z) <= waterHalf;
+                ct->data()[i + j * n + k * n * n] = water ? 0 : -1000;   // HU: water / air
+                const size_t idx = i + j * n + k * n * n;
+                if (water) body.push_back(idx);
+                if (water && std::abs(x) <= targetHalf && std::abs(y) <= targetHalf &&
+                    std::abs(z) <= targetHalf) target.push_back(idx);
+            }
+
+    auto ptv = std::make_unique<Structure>();
+    ptv->setName("PTV");
+    ptv->setType("PTV");
+    ptv->setVoxelIndices(target);
+    ptv->setPreRasterized(true);
+    auto outline = std::make_unique<Structure>();
+    outline->setName("BODY");
+    outline->setType("EXTERNAL");
+    outline->setVoxelIndices(body);
+    outline->setPreRasterized(true);
+    auto structures = std::make_unique<StructureSet>();
+    structures->addStructure(std::move(ptv));
+    structures->addStructure(std::move(outline));
+
+    auto patient = std::make_shared<PatientData>();
+    patient->setCTVolume(std::move(ct));
+    patient->setStructureSet(std::move(structures));
+    patient->convertHUtoED();
+    return patient;
+}
+
+// Three beams on the air-gap cube; beams 0 and 1 are centred (mean SSD ~40 mm -> kernel entry 0)
+// and beam 2 is shifted 150 mm laterally so its rays miss the volume and the SSD fallback of
+// 1000 mm selects a far kernel entry. The model then spans >= 2 kernel entries, so the
+// first-seen-order slot assignment of the parallel record build is genuinely exercised: a
+// thread-dependent assembly order would permute the slots and change recordHash().
+struct HeterogeneousSsdFixture {
+    std::shared_ptr<PatientData> patient = buildAirGapPatient();
+    PlanBuilder::Result built;
+    std::unique_ptr<Grid> grid;
+    PencilBeamEngine engine;
+
+    HeterogeneousSsdFixture() {
+        PlanConfig pc;
+        pc.machineName = "Generic";
+        pc.deliveryMode = DeliveryMode::SMLC;
+        pc.bixelWidth = 5.0;
+        pc.gantryStart = 0.0;
+        pc.gantryStep = 120.0;
+        pc.gantryStop = 360.0;
+        built = PlanBuilder::build(pc, patient);
+        grid = std::make_unique<Grid>(Grid::createDoseGrid(patient->getGrid(), {5.0, 5.0, 5.0}));
+
+        Beam* beam = built.stf->getBeam(2);
+        std::vector<Vec3> positions;
+        positions.reserve(beam->getNumOfRays());
+        for (size_t r = 0; r < beam->getNumOfRays(); ++r)
+            positions.push_back(beam->getRay(r)->getRayPosBev());
+        const Mat3 rot = beam->getBeamRotationMatrix();
+        const Vec3 lateral = normalize(vecMulMatTranspose(Vec3{1.0, 0.0, 0.0}, rot));
+        beam->setIsocenter(vecAdd(beam->getIsocenter(), vecScale(lateral, 150.0)));
+        beam->computeSourcePoints();
+        beam->initRaysFromPositions(positions);
+        beam->computePhotonRayCorners();
+
+        DoseCalcOptions o;
+        o.relativeThreshold = 0.0;
+        o.absoluteThreshold = 0.0;
+        o.excludeExternal = false;
+        o.divergentBixels = true;
+        engine.setOptions(o);
     }
 };
 
@@ -215,6 +308,107 @@ TEST(FluenceDoseOperatorTest, FffBeamModelIsConsistentAcrossDosePaths) {
     for (size_t v = 0; v < g.size(); ++v) lhs += dose[v] * g[v];
     for (size_t i = 0; i < grad.size(); ++i) rhs += f.weights[i] * (grad[i] - 0.5);
     EXPECT_NEAR(lhs, rhs, 1e-4 * std::max(1.0, std::abs(lhs)));
+}
+
+// M2: the per-beam record build runs in parallel (prepare phase) and is
+// assembled beam-major (serial phase) so the record arrays are bitwise
+// identical to the old serial loop regardless of thread count. recordHash()
+// fingerprints kernel slots + record bytes in beam order; any reordering or
+// per-thread drift changes it. The ModelFixture beams all select the same
+// kernel entry, so the kernel-slot ordering is exercised by
+// RecordBuildDeterminism.HeterogeneousKernelSlotsOrderStably below.
+TEST(RecordBuildDeterminism, HashIsStableAcrossCallsAndThreadCounts) {
+    ModelFixture fixture;
+
+    auto buildWithThreads = [&](int threads) {
+        DoseCalcOptions o;
+        o.relativeThreshold = 0.0;
+        o.absoluteThreshold = 0.0;
+        o.excludeExternal = false;
+        o.divergentBixels = true;
+        o.numThreads = threads;
+        fixture.engine.setOptions(o);
+        FluenceModelOptions fo;
+        fo.pixelMm = 2.0;
+        return fixture.engine.buildFluenceModel(
+            *fixture.built.plan, *fixture.built.stf, *fixture.patient, *fixture.grid, fo)
+            .recordHash();
+    };
+
+    const auto h_serial = buildWithThreads(1);
+    const auto h_parallel = buildWithThreads(4);
+    const auto h_again = buildWithThreads(4);
+
+    EXPECT_NE(h_serial, 0ULL);
+    EXPECT_EQ(h_serial, h_parallel);
+    EXPECT_EQ(h_parallel, h_again);
+
+#ifdef OPTIRAD_HAS_CUDA
+    // The CUDA backend builds the same host records before uploading them.
+    {
+        DoseCalcOptions o;
+        o.relativeThreshold = 0.0;
+        o.absoluteThreshold = 0.0;
+        o.excludeExternal = false;
+        o.divergentBixels = true;
+        o.numThreads = 4;
+        fixture.engine.setOptions(o);
+        FluenceModelOptions cuda;
+        cuda.pixelMm = 2.0;
+        cuda.backend = DoseComputeBackend::CUDA;
+        const auto h_cuda = fixture.engine.buildFluenceModel(
+            *fixture.built.plan, *fixture.built.stf, *fixture.patient, *fixture.grid, cuda)
+            .recordHash();
+        EXPECT_EQ(h_serial, h_cuda);
+    }
+#endif
+}
+
+// With beams on distinct kernel entries, the assembly phase must add the kernel tables in
+// first-seen beam order and the recordHash (which mixes each beam's kernel slot) must be
+// identical across thread counts; a thread-dependent assembly order would change it.
+TEST(RecordBuildDeterminism, HeterogeneousKernelSlotsOrderStably) {
+    HeterogeneousSsdFixture fixture;
+
+    auto build = [&](int threads) {
+        DoseCalcOptions o;
+        o.relativeThreshold = 0.0;
+        o.absoluteThreshold = 0.0;
+        o.excludeExternal = false;
+        o.divergentBixels = true;
+        o.numThreads = threads;
+        fixture.engine.setOptions(o);
+        FluenceModelOptions fo;
+        fo.pixelMm = 2.0;
+        return fixture.engine.buildFluenceModel(
+            *fixture.built.plan, *fixture.built.stf, *fixture.patient, *fixture.grid, fo);
+    };
+
+    auto serial = build(1);
+    EXPECT_GE(serial.kernelCount(), 2u);   // the fixture must actually span kernel entries
+    const auto h_serial = serial.recordHash();
+    const auto h_parallel = build(4).recordHash();
+    EXPECT_EQ(h_serial, h_parallel);
+}
+
+// A cancel flag that is already set must yield an empty model: every beam is skipped in the
+// parallel phase and the assembly loop stops at the first unbuilt beam.
+TEST(RecordBuildCancellation, PreSetCancelFlagYieldsEmptyModel) {
+    ModelFixture fixture;
+    std::atomic<bool> cancelled{true};
+    fixture.engine.setCancelFlag(&cancelled);
+
+    FluenceModelOptions fo;
+    fo.pixelMm = 2.0;
+    const auto model = fixture.engine.buildFluenceModel(
+        *fixture.built.plan, *fixture.built.stf, *fixture.patient, *fixture.grid, fo);
+
+    EXPECT_EQ(model.numBeams(), 0u);
+    EXPECT_EQ(model.kernelCount(), 0u);
+    FluenceDoseModel empty(1, 4, 1.0, 1.0);   // no beams added: the empty-model fingerprint
+    EXPECT_EQ(model.recordHash(), empty.recordHash());
+
+    fixture.engine.setCancelFlag(nullptr);
 }
 
 TEST(CudaFluenceTest, ForwardAndAdjointMatchCpuWithAsymmetricKernels) {

@@ -49,6 +49,8 @@ public:
     /// Lateral kernel tables on the pixel lattice, (tableSize x tableSize), tableSize odd, centred.
     void addKernel(size_t kernelIdx, const std::array<std::vector<double>, 3>& table, size_t tableSize);
     bool hasKernel(size_t kernelIdx) const { return m_kernelSlot.count(kernelIdx) != 0; }
+    /// Number of distinct kernel entries the assembled beams reference.
+    size_t kernelCount() const { return m_kernelSlot.size(); }
     void addBeam(size_t kernelIdx, std::vector<VoxelRecord> records);
 
     size_t numBeams() const { return m_beams.size(); }
@@ -98,6 +100,11 @@ public:
 
     /// dose[v] += sum of the beam's dose at voxel v. `fluence` has imagePixels() entries.
     void addBeamDose(size_t beam, const std::vector<float>& fluence, double* dose) const;
+
+    /// FNV-1a hash over the beams' kernel slots and record bytes, in beam order. Lets a caller verify
+    /// that a parallel record build produced records bitwise identical to a serial one. Does not
+    /// fingerprint the kernel table contents, only the per-beam slot assignment.
+    uint64_t recordHash() const;
 
     /// Adjoint of addBeamDose: fluenceGrad = A^T voxelGrad (imagePixels() entries).
     void beamGradient(size_t beam, const double* voxelGrad, std::vector<float>& fluenceGrad) const;

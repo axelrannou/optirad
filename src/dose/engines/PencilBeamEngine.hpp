@@ -5,8 +5,10 @@
 #include "../FFT2D.hpp"
 #include "../FluenceDoseModel.hpp"
 #include "core/Machine.hpp"
+#include <atomic>
 #include <vector>
 #include <array>
+#include <mutex>
 #include <unordered_map>
 
 namespace optirad {
@@ -134,6 +136,11 @@ private:
     // beam, so they are built once per kernel entry (about 1 s each) and reused by every beam.
     std::unordered_map<size_t, std::array<GridInterpolant2D, 3>> m_kernelCache;
     std::shared_ptr<CudaRayTracer> m_cudaRayTracer;
+    std::mutex m_rayTracerMutex;   // guards lazy creation/reset of m_cudaRayTracer (buildFluenceModel runs beams in parallel)
+    // Set once by a worker whose CUDA trace threw (non-fatal fallback path); read by every beam's
+    // initBeam. Atomic so the fallback decision is race-free; m_options.gpuRayTracing stays const
+    // during a build.
+    std::atomic<bool> m_gpuDisabled{false};
 };
 
 } // namespace optirad

@@ -151,6 +151,21 @@ void FluenceDoseModel::addBeam(size_t kernelIdx, std::vector<VoxelRecord> record
     m_beams.push_back({it->second, std::move(records)});
 }
 
+uint64_t FluenceDoseModel::recordHash() const {
+    // FNV-1a over the record bytes in beam order: two builds with bitwise identical records hash equal.
+    uint64_t hash = 14695981039346656037ULL;
+    auto mix = [&hash](const unsigned char* p, size_t bytes) {
+        for (size_t i = 0; i < bytes; ++i) { hash ^= p[i]; hash *= 1099511628211ULL; }
+    };
+    for (const auto& beam : m_beams) {
+        mix(reinterpret_cast<const unsigned char*>(&beam.kernelSlot), sizeof(size_t));
+        if (!beam.records.empty())   // data() may be null for empty records
+            mix(reinterpret_cast<const unsigned char*>(beam.records.data()),
+                beam.records.size() * sizeof(VoxelRecord));
+    }
+    return hash;
+}
+
 size_t FluenceDoseModel::memoryBytes() const {
     size_t bytes = m_spectra.size() * 6 * m_n * m_n * sizeof(double);
     for (const auto& b : m_beams) bytes += b.records.capacity() * sizeof(VoxelRecord);

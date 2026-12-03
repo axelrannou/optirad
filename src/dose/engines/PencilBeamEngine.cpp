@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <numeric>
 #include <chrono>
+#include <exception>
+#include <mutex>
 #include <unordered_set>
 #include <sstream>
 
@@ -179,11 +181,16 @@ PencilBeamEngine::BeamData PencilBeamEngine::initBeam(
     if (edData) {
         bool tracedOnGpu = false;
 #ifdef OPTIRAD_HAS_CUDA
-        if (m_options.gpuRayTracing) {
+        if (m_options.gpuRayTracing && !m_gpuDisabled.load(std::memory_order_relaxed)) {
             try {
-                if (!m_cudaRayTracer) {
-                    m_cudaRayTracer = std::make_shared<CudaRayTracer>(ctGrid, edData);
-                    Logger::info("PencilBeamEngine: CUDA radiological-depth tracing enabled");
+                std::shared_ptr<CudaRayTracer> tracer;
+                {
+                    std::lock_guard<std::mutex> guard(m_rayTracerMutex);
+                    if (!m_cudaRayTracer) {
+                        m_cudaRayTracer = std::make_shared<CudaRayTracer>(ctGrid, edData);
+                        Logger::info("PencilBeamEngine: CUDA radiological-depth tracing enabled");
+                    }
+                    tracer = m_cudaRayTracer;
                 }
                 std::vector<Vec3> targets;
                 targets.reserve(nFiltered);
@@ -192,12 +199,13 @@ PencilBeamEngine::BeamData PencilBeamEngine::initBeam(
                     targets.push_back(doseGrid.voxelToPatient({static_cast<double>(remainder % nx),
                         static_cast<double>(remainder / nx), static_cast<double>(slice)}));
                 }
-                bd.radDepths = m_cudaRayTracer->depths(sourcePoint, targets);
+                bd.radDepths = tracer->depths(sourcePoint, targets);
                 tracedOnGpu = true;
             } catch (const std::exception& error) {
                 if (m_options.requireGpuRayTracing) throw;
                 Logger::warn("CUDA tracing unavailable, using CPU: " + std::string(error.what()));
-                m_options.gpuRayTracing = false;
+                m_gpuDisabled.store(true, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> guard(m_rayTracerMutex);
                 m_cudaRayTracer.reset();
             }
         }
@@ -1109,6 +1117,7 @@ FluenceDoseModel PencilBeamEngine::buildFluenceModel(
 {
     const auto modelStart = std::chrono::steady_clock::now();
     m_options.gpuRayTracing = options.backend != DoseComputeBackend::CPU;
+    m_gpuDisabled.store(false, std::memory_order_relaxed);
     m_options.requireGpuRayTracing = options.backend == DoseComputeBackend::CUDA;
     m_bixelWidth = plan.getStfProperties().bixelWidth;
     initDoseCalc(plan, doseGrid);
@@ -1150,58 +1159,91 @@ FluenceDoseModel PencilBeamEngine::buildFluenceModel(
     const size_t numBeams = stf.getCount();
     const double half = static_cast<double>(n / 2);
 
-    for (size_t bi = 0; bi < numBeams; ++bi) {
-        if (m_cancelFlag && m_cancelFlag->load()) break;
-        if (m_progressCallback)
-            m_progressCallback(static_cast<int>(bi), static_cast<int>(numBeams),
-                               "Beam " + std::to_string(bi + 1) + "/" + std::to_string(numBeams));
-
-        const auto* beam = stf.getBeam(bi);
+    // Per-beam preparation (BEV geometry, radiological-depth trace, voxel records) is independent per
+    // beam and dominates model preparation, so it runs in parallel; the model is then assembled
+    // beam-major with the kernel tables in first-seen order, exactly as a serial build would, making
+    // the records bitwise identical.
+#ifdef _OPENMP
+    if (m_options.numThreads > 0) omp_set_num_threads(m_options.numThreads);
+#endif
+    struct PreparedBeam {
         std::vector<FluenceDoseModel::VoxelRecord> records;
         size_t kernelIdx = 0;
-        if (beam) {
-            BeamData bd = initBeam(*beam, patientData, doseGrid, voxels, false);
-            kernelIdx = bd.kernelIdx;
-            if (!model.hasKernel(kernelIdx)) {
-                size_t tableSize = 0;
-                auto tables = buildPointKernels(kernelIdx, h, tableSize);
-                model.addKernel(kernelIdx, tables, tableSize);
-            }
+        bool built = false;   // false when cancellation stopped the beam before it was prepared
+    };
+    std::vector<PreparedBeam> prepared(numBeams);
+    std::exception_ptr failure;
+    std::mutex failureMutex;
+    // Progress: the heavy work is the parallel phase, so report from there. The callback writes
+    // plain GUI ints and must not run concurrently, so whichever thread crosses a multiple of 5
+    // done beams fires it under a small mutex (cancelled/skipped beams count too, so the count
+    // reaches the total).
+    std::atomic<int> doneCount{0};
+    std::mutex progressMutex;
 
-            records.reserve(bd.voxelIndices.size());
-            for (size_t i = 0; i < bd.voxelIndices.size(); ++i) {
-                const Vec3& bev = bd.bevCoords[i];
-                const double depth = m_SAD + bev[1];
-                const double radDepth = bd.radDepths[i];
-                const double geoDist = bd.geoDistances[i];
-                if (depth < 1.0 || radDepth <= 0.0 || geoDist < 1.0) continue;
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (size_t bi = 0; bi < numBeams; ++bi) {
+        const auto* beam = stf.getBeam(bi);
+        if (!(m_cancelFlag && m_cancelFlag->load())) {
+            try {
+                if (beam) {
+                    BeamData bd = initBeam(*beam, patientData, doseGrid, voxels, false);
+                    prepared[bi].kernelIdx = bd.kernelIdx;
+                    auto& records = prepared[bi].records;
+                    records.reserve(bd.voxelIndices.size());
+                    for (size_t i = 0; i < bd.voxelIndices.size(); ++i) {
+                        const Vec3& bev = bd.bevCoords[i];
+                        const double depth = m_SAD + bev[1];
+                        const double radDepth = bd.radDepths[i];
+                        const double geoDist = bd.geoDistances[i];
+                        if (depth < 1.0 || radDepth <= 0.0 || geoDist < 1.0) continue;
 
-                const double fx = (bev[0] * m_SAD / depth - bixelShiftMm) / h + half;
-                const double fz = (bev[2] * m_SAD / depth - bixelShiftMm) / h + half;
-                if (fx < 0.0 || fz < 0.0 || fx >= static_cast<double>(n - 1) || fz >= static_cast<double>(n - 1)) continue;
+                        const double fx = (bev[0] * m_SAD / depth - bixelShiftMm) / h + half;
+                        const double fz = (bev[2] * m_SAD / depth - bixelShiftMm) / h + half;
+                        if (fx < 0.0 || fz < 0.0 || fx >= static_cast<double>(n - 1) || fz >= static_cast<double>(n - 1)) continue;
 
-                FluenceDoseModel::VoxelRecord rec;
-                rec.voxel = static_cast<uint32_t>(bd.voxelIndices[i]);
-                rec.fx = static_cast<float>(fx);
-                rec.fz = static_cast<float>(fz);
-                const double invSq = (m_SAD * m_SAD) / (geoDist * geoDist);
-                const double depthCorr = m_beamModel.depthDoseCorrection(radDepth);
-                for (int k = 0; k < 3; ++k) {
-                    const double beta = m_betas[static_cast<size_t>(k)];
-                    const double denom = beta - m_mu;
-                    const double depthDose = std::abs(denom) > 1e-12
-                        ? (beta / denom) * (std::exp(-m_mu * radDepth) - std::exp(-beta * radDepth))
-                        : m_mu * radDepth * std::exp(-m_mu * radDepth);
-                    rec.d[k] = static_cast<float>(depthDose * invSq * depthCorr);
+                        FluenceDoseModel::VoxelRecord rec;
+                        rec.voxel = static_cast<uint32_t>(bd.voxelIndices[i]);
+                        rec.fx = static_cast<float>(fx);
+                        rec.fz = static_cast<float>(fz);
+                        const double invSq = (m_SAD * m_SAD) / (geoDist * geoDist);
+                        const double depthCorr = m_beamModel.depthDoseCorrection(radDepth);
+                        for (int k = 0; k < 3; ++k) {
+                            const double beta = m_betas[static_cast<size_t>(k)];
+                            const double denom = beta - m_mu;
+                            const double depthDose = std::abs(denom) > 1e-12
+                                ? (beta / denom) * (std::exp(-m_mu * radDepth) - std::exp(-beta * radDepth))
+                                : m_mu * radDepth * std::exp(-m_mu * radDepth);
+                            rec.d[k] = static_cast<float>(depthDose * invSq * depthCorr);
+                        }
+                        records.push_back(rec);
+                    }
                 }
-                records.push_back(rec);
+                prepared[bi].built = true;
+            } catch (...) {
+                std::lock_guard<std::mutex> guard(failureMutex);
+                if (!failure) failure = std::current_exception();
             }
-        } else if (!model.hasKernel(0)) {
-            size_t tableSize = 0;
-            auto tables = buildPointKernels(0, h, tableSize);
-            model.addKernel(0, tables, tableSize);
         }
-        model.addBeam(kernelIdx, std::move(records));
+        if (m_progressCallback) {
+            const int done = doneCount.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (done % 5 == 0 || done == static_cast<int>(numBeams)) {
+                std::lock_guard<std::mutex> guard(progressMutex);
+                m_progressCallback(done, static_cast<int>(numBeams),
+                                   "Beams " + std::to_string(done) + "/" + std::to_string(numBeams));
+            }
+        }
+    }
+    if (failure) std::rethrow_exception(failure);
+
+    for (size_t bi = 0; bi < numBeams; ++bi) {
+        if (!prepared[bi].built) break;   // cancelled: a serial build stopped at this beam
+        if (!model.hasKernel(prepared[bi].kernelIdx)) {
+            size_t tableSize = 0;
+            auto tables = buildPointKernels(prepared[bi].kernelIdx, h, tableSize);
+            model.addKernel(prepared[bi].kernelIdx, tables, tableSize);
+        }
+        model.addBeam(prepared[bi].kernelIdx, std::move(prepared[bi].records));
     }
 
     model.setPrimaryFluence(m_beamModel.useCustomPrimaryFluence, m_beamModel.primaryFluence);

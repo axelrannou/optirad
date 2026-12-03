@@ -142,6 +142,16 @@ proportional to the number of Dij entries is stored. On CUDA the records and the
 device-resident (`FluenceDoseModel: CUDA enabled, … geometry resident`); if the model exceeds the
 residency budget it falls back to per-beam streaming, which is far slower.
 
+The voxel records themselves are built on the host: per-beam preparation (BEV geometry,
+radiological-depth trace via `CudaRayTracer`, record math) is embarrassingly parallel and runs
+under `#pragma omp parallel for schedule(dynamic, 1)` (honoring `DoseCalcOptions::numThreads`);
+a serial assembly phase then adds the kernel tables in first-seen beam order and calls `addBeam`
+beam-major, so the record arrays are bitwise identical to a serial build regardless of thread
+count. `FluenceDoseModel::recordHash()` (FNV-1a over kernel slots and record bytes, in beam order)
+fingerprints this and is asserted stable across calls and thread counts in
+`test_fluence_dose_model` (`RecordBuildDeterminism`). Records are uploaded to the device once, at
+`enableCuda()`; the build phase stays on the host.
+
 `FluenceModelOptions::coverFullDomain` selects the voxel set:
 
 - **false (default, optimize loop):** the structures plus a coarse lattice of body voxels
