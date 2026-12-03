@@ -46,7 +46,18 @@ struct RefineOptions {
     double muPenalty = 0.0;         // fraction of the starting objective that the total MU costs
     bool reportInitial = true;
     bool finalStage = true;         // snap to the MLC resolution and report timing at the end
+    std::function<void(const std::string&)> say;   // stage text for the GUI/log (model build progress)
 };
+
+// The fluence model's per-beam preparation reports its progress from the parallel build phase;
+// forward it to the pipeline's stage text so the GUI shows the beam count instead of an
+// indeterminate spinner (same wiring as DoseCalculationPipeline's matrix-free path).
+void wireModelProgress(PencilBeamEngine& engine, const std::function<void(const std::string&)>& say) {
+    if (!say) return;
+    engine.setProgressCallback([say](int, int, const std::string& message) {
+        if (!message.empty()) say("dose model: " + message);
+    });
+}
 
 void refineLeaves(ArcPipelineResult& result, const Plan& plan, const PatientData& patient,
                   const Grid& grid, const BuiltObjectives& objectives, const ArcOptimizationConfig& config,
@@ -57,6 +68,7 @@ void refineLeaves(ArcPipelineResult& result, const Plan& plan, const PatientData
         throw std::invalid_argument("Leaf optimization requires positive iterations/step and divergent bixels");
     PencilBeamEngine engine;
     engine.setOptions(config.engineOptions);
+    wireModelProgress(engine, refine.say);
     FluenceModelOptions options;
     options.pixelMm = config.fluencePixelMm;
     options.backend = config.computeBackend;
@@ -661,9 +673,11 @@ void refineLeaves(ArcPipelineResult& result, const Plan& plan, const PatientData
 
 std::shared_ptr<FluenceDoseModel> buildStageModel(const ArcPipelineResult& stage, const Plan& plan,
                                                   const PatientData& patient, const Grid& grid,
-                                                  const ArcOptimizationConfig& config) {
+                                                  const ArcOptimizationConfig& config,
+                                                  const std::function<void(const std::string&)>& say) {
     PencilBeamEngine engine;
     engine.setOptions(config.engineOptions);
+    wireModelProgress(engine, say);
     FluenceModelOptions options;
     options.pixelMm = config.fluencePixelMm;
     options.backend = config.computeBackend;
@@ -746,7 +760,7 @@ void runProgressive(ArcPipelineResult& result, const Stf& sectorStf,
 
         std::shared_ptr<FluenceDoseModel> preparedModel;
         if (first) {
-            preparedModel = buildStageModel(stage, plan, patient, grid, config);
+            preparedModel = buildStageModel(stage, plan, patient, grid, config, say);
             FluenceDoseOperator doseOperator(preparedModel, stage.controlPointStf);
             ObjectiveBuilder::addNormalTissueObjective(objectives, config.base.nto, config.base.targetDose,
                                                        patient, grid, &doseOperator);
@@ -764,6 +778,7 @@ void runProgressive(ArcPipelineResult& result, const Stf& sectorStf,
         refine.reportInitial = first;
         refine.finalStage = last;
         refine.muPenalty = config.muPenalty;
+        refine.say = say;
         const double width = stage.sequence.controlPoints.front().geometry.width;
         const double gantryMax = limits.gantryRotationSpeed[1] > 0.0 ? limits.gantryRotationSpeed[1] : 6.0;
         refine.maxMoveMm = std::max(4.0 * config.leafStepMm, 0.25 * limits.leafSpeed[1] * width / gantryMax);

@@ -21,6 +21,7 @@ The dose module provides the dose calculation engine, sparse dose influence matr
 | `DoseManager.hpp` | Multi-dose selection, comparison, and stats cache |
 | `DijSerializer.hpp/cpp` | Binary serialization + caching |
 | `SiddonRayTracer.hpp/cpp` | Siddon 1985 ray-voxel tracing |
+| `CudaRayTracer.hpp/cu` | GPU Siddon radiological-depth trace (persistent per-thread buffers) |
 | `SSDCalculator.hpp/cpp` | Source-to-surface distance |
 | `RadDepthCalculator.hpp/cpp` | Radiological depth calculation |
 | `PlanAnalysis.hpp/cpp` | DVH, statistics, quality indices |
@@ -151,6 +152,16 @@ count. `FluenceDoseModel::recordHash()` (FNV-1a over kernel slots and record byt
 fingerprints this and is asserted stable across calls and thread counts in
 `test_fluence_dose_model` (`RecordBuildDeterminism`). Records are uploaded to the device once, at
 `enableCuda()`; the build phase stays on the host.
+
+`CudaRayTracer::depths()` is thread-safe and allocation-free in steady state: each calling thread
+gets a private slot (created lazily under a mutex that is never held across a kernel launch) with
+grow-only device buffers for the targets and depths, pinned host staging for the async copies, and
+its own non-blocking stream. The former per-call `cudaMalloc`/`cudaFree` serialised the concurrent
+per-beam traces because `cudaFree` synchronises the whole device, and the legacy default stream
+would still have serialised them; the slot design removes both. Capacities double from 1024 entries
+and never shrink, so the footprint is bounded by (number of build threads) x (largest beam);
+`capacityBytes()` reports the total. The trace kernel and its output are unchanged — concurrent and
+sequential calls are bitwise identical (`CudaRayTracerTest.ConcurrentDepthCallsAreBitwiseIdenticalToSequential`).
 
 `FluenceModelOptions::coverFullDomain` selects the voxel set:
 

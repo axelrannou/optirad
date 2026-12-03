@@ -19,10 +19,13 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <memory>
 #include <numeric>
+#include <thread>
+#include <vector>
 
 namespace optirad::tests {
 
@@ -598,6 +601,67 @@ TEST(CudaRayTracerTest, MatchesCpuOnNonuniformDensityAndNoncubicGrid) {
             EXPECT_NEAR(actual[ray], cpu.empty() ? 0.0 : cpu.back().second, 1e-7) << "ray " << ray;
         }
     }
+#endif
+}
+
+TEST(CudaRayTracerTest, ConcurrentDepthCallsAreBitwiseIdenticalToSequential) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled";
+#else
+    // The persistent per-thread buffers and streams of CudaRayTracer must give exactly the same
+    // bits as the sequential path, including while several threads trace at once and grow their
+    // slot capacities (buildFluenceModel's parallel prepare does precisely this).
+    Grid grid;
+    grid.setDimensions(32, 32, 24);
+    grid.setSpacing(3.0, 3.0, 3.0);
+    grid.setOrigin({-48.0, -48.0, -36.0});
+    std::vector<double> density(grid.getNumVoxels());
+    for (size_t voxel = 0; voxel < density.size(); ++voxel) density[voxel] = 0.1 + (voxel % 17) * 0.05;
+    CudaRayTracer tracer(grid, density.data());
+    auto makeTargets = [](int seed, size_t count) {
+        std::vector<Vec3> targets(count);
+        for (size_t index = 0; index < count; ++index) {
+            const double value = static_cast<double>((index * 2654435761u + seed * 40503u) % 997u);
+            targets[index] = {-45.0 + value * 0.09, -45.0 + std::fmod(value, 61.0) * 1.5,
+                -33.0 + std::fmod(value, 37.0) * 1.9};
+        }
+        return targets;
+    };
+    // Sizes chosen to cross the 1024-entry initial capacity and a doubling boundary.
+    const std::vector<size_t> sizes{64, 2000, 512, 4096};
+    std::vector<std::vector<double>> reference;
+    for (size_t round = 0; round < sizes.size(); ++round)
+        reference.push_back(tracer.depths({0.0, -500.0, 100.0}, makeTargets(static_cast<int>(round), sizes[round])));
+    const size_t expectedCapacity = tracer.capacityBytes();
+    EXPECT_GT(expectedCapacity, 0u);
+
+    constexpr int threads = 8;
+    std::vector<std::thread> workers;
+    std::vector<std::vector<std::vector<double>>> outputs(threads);
+    for (int worker = 0; worker < threads; ++worker)
+        workers.emplace_back([&, worker] {
+            for (int pass = 0; pass < 3; ++pass)
+                for (size_t round = 0; round < sizes.size(); ++round)
+                    outputs[worker].push_back(
+                        tracer.depths({0.0, -500.0, 100.0}, makeTargets(static_cast<int>(round), sizes[round])));
+        });
+    for (auto& worker : workers) worker.join();
+    for (int worker = 0; worker < threads; ++worker) {
+        ASSERT_EQ(outputs[worker].size(), reference.size() * 3);
+        for (size_t index = 0; index < outputs[worker].size(); ++index) {
+            const auto& expected = reference[index % reference.size()];
+            ASSERT_EQ(outputs[worker][index].size(), expected.size());
+            // Bitwise: the threads share nothing but the read-only grid and density.
+            EXPECT_EQ(0, std::memcmp(outputs[worker][index].data(), expected.data(),
+                expected.size() * sizeof(double)))
+                << "worker " << worker << " entry " << index;
+        }
+    }
+    // Grow-only: after the workers settle, repeating the largest call must not allocate again.
+    const size_t capacityAfterWorkers = tracer.capacityBytes();
+    EXPECT_GT(capacityAfterWorkers, expectedCapacity);
+    tracer.depths({0.0, -500.0, 100.0}, makeTargets(3, sizes[3]));
+    EXPECT_EQ(tracer.capacityBytes(), capacityAfterWorkers);
 #endif
 }
 

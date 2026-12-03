@@ -1,20 +1,67 @@
 #include "CudaRayTracer.hpp"
 #include <cuda_runtime.h>
 #include <math_constants.h>
+#include <algorithm>
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <unordered_map>
 
 namespace optirad {
 namespace {
 
-void check(cudaError_t status) {
-    if (status != cudaSuccess) throw std::runtime_error(std::string("CUDA ray tracing: ") + cudaGetErrorString(status));
+void checkError(cudaError_t status, const char* site) {
+    if (status != cudaSuccess) {
+        // Clear the sticky error so the failed call cannot be misattributed to the next
+        // unrelated cudaGetLastError() elsewhere (e.g. CudaDirectDose) before throwing.
+        cudaGetLastError();
+        throw std::runtime_error(std::string("CUDA ray tracing: ") + site + ": " + cudaGetErrorString(status));
+    }
 }
+#define check(expr) checkError((expr), #expr)
 
+// Grow-only device buffer: allocated on first need and doubled when a larger call arrives, never
+// shrunk or freed between calls. A cudaFree is a full-device synchronisation, so the former
+// per-call malloc/free serialised the concurrent per-beam traces of
+// PencilBeamEngine::buildFluenceModel on the whole GPU.
 template<class Value> struct Buffer {
     Value* data = nullptr;
+    size_t capacity = 0;
     ~Buffer() { if (data) cudaFree(data); }
-    void allocate(size_t count) { if (count) check(cudaMalloc(reinterpret_cast<void**>(&data), count * sizeof(Value))); }
+    void reserve(size_t count) {
+        if (count <= capacity) return;
+        size_t grown = capacity ? capacity : 1024;
+        while (grown < count) grown *= 2;
+        if (data) cudaFree(data);
+        // Clear before allocating so a throwing check() cannot leave a stale pointer/capacity.
+        data = nullptr;
+        capacity = 0;
+        check(cudaMalloc(reinterpret_cast<void**>(&data), grown * sizeof(Value)));
+        capacity = grown;
+    }
+};
+
+// Pinned host staging for the async H2D/D2H copies of one slot. cudaFreeHost synchronises the
+// device, so growing one is a rare (logarithmic in the largest beam) serialisation point; the
+// alternative - leaking the pages until process exit - is not worth it at these sizes.
+template<class Value> struct PinnedBuffer {
+    Value* data = nullptr;
+    size_t capacity = 0;
+    ~PinnedBuffer() { if (data) cudaFreeHost(data); }
+    void reserve(size_t count) {
+        if (count <= capacity) return;
+        size_t grown = capacity ? capacity : 1024;
+        while (grown < count) grown *= 2;
+        if (data) cudaFreeHost(data);
+        // Clear before allocating so a throwing check() cannot leave a stale pointer/capacity.
+        data = nullptr;
+        capacity = 0;
+        check(cudaHostAlloc(reinterpret_cast<void**>(&data), grown * sizeof(Value), cudaHostAllocDefault));
+        capacity = grown;
+    }
 };
 
 struct TraceGrid {
@@ -107,13 +154,49 @@ __global__ void traceDepths(TraceGrid grid, Point source, const Point* targets, 
     output[ray] = midpointDepth;
 }
 
+// One thread's private scratch: grow-only device buffers, pinned host staging and a non-blocking
+// stream. depths() is called concurrently by the parallel record build, so nothing is shared
+// between threads after construction; the mutex-guarded slot map only hands out these objects.
+struct Slot {
+    Buffer<Point> deviceTargets;
+    Buffer<double> deviceDepths;
+    PinnedBuffer<Point> hostPoints;
+    PinnedBuffer<double> hostDepths;
+    cudaStream_t stream = nullptr;
+    size_t accounted = 0;   // bytes already reported in Impl::bufferBytes
+    Slot() { check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking)); }
+    ~Slot() { if (stream) cudaStreamDestroy(stream); }
+    size_t bytes() const {
+        return (deviceTargets.capacity + hostPoints.capacity) * sizeof(Point) +
+            (deviceDepths.capacity + hostDepths.capacity) * sizeof(double);
+    }
+};
+
 } // namespace
 
 struct CudaRayTracer::Impl {
     TraceGrid grid;
     int device = 0;
     Buffer<double> density;
+    // Per-thread scratch slots, keyed by thread id and created lazily under slotsMutex. The map
+    // is only touched for the lookup, never while a kernel runs, so concurrent traces do not
+    // queue behind each other. The number of slots is bounded by the threads of one engine
+    // build: the tracer is owned by a function-local PencilBeamEngine and dies with it at the
+    // end of each pipeline stage, so worker threads persisting across parallel regions is not
+    // the binding constraint.
+    std::mutex slotsMutex;
+    std::unordered_map<std::thread::id, std::unique_ptr<Slot>> slots;
+    std::atomic<size_t> bufferBytes{0};   // summed grow-only capacity, never shrinks
+
     ~Impl() { cudaSetDevice(device); }
+
+    Slot& slot() {
+        std::lock_guard<std::mutex> guard(slotsMutex);
+        auto found = slots.find(std::this_thread::get_id());
+        if (found != slots.end()) return *found->second;
+        auto inserted = slots.emplace(std::this_thread::get_id(), std::make_unique<Slot>());
+        return *inserted.first->second;
+    }
 };
 
 CudaRayTracer::CudaRayTracer(const Grid& grid, const double* density) : m_impl(std::make_unique<Impl>()) {
@@ -135,30 +218,52 @@ CudaRayTracer::CudaRayTracer(const Grid& grid, const double* density) : m_impl(s
         const auto transformed = inverseDirection * unit;
         for (int axis = 0; axis < 3; ++axis) m_impl->grid.inverse[axis * 3 + component] = transformed[axis];
     }
-    m_impl->density.allocate(grid.getNumVoxels());
+    m_impl->density.reserve(grid.getNumVoxels());
     check(cudaMemcpy(m_impl->density.data, density, grid.getNumVoxels() * sizeof(double), cudaMemcpyHostToDevice));
 }
 
 CudaRayTracer::~CudaRayTracer() = default;
 
+size_t CudaRayTracer::capacityBytes() const {
+    return m_impl->bufferBytes.load(std::memory_order_relaxed);
+}
+
 std::vector<double> CudaRayTracer::depths(const Vec3& source, const std::vector<Vec3>& targets) {
     check(cudaSetDevice(m_impl->device));
     std::vector<double> result(targets.size());
     if (targets.empty()) return result;
-    Point origin{{source[0], source[1], source[2]}};
-    std::vector<Point> points;
-    points.reserve(targets.size());
-    for (const auto& target : targets) points.push_back({{target[0], target[1], target[2]}});
-    Buffer<Point> deviceTargets;
-    Buffer<double> deviceDepths;
-    deviceTargets.allocate(points.size());
-    deviceDepths.allocate(points.size());
-    check(cudaMemcpy(deviceTargets.data, points.data(), points.size() * sizeof(Point), cudaMemcpyHostToDevice));
-    traceDepths<<<static_cast<unsigned>((points.size() + 127) / 128), 128>>>(m_impl->grid, origin,
-        deviceTargets.data, points.size(), m_impl->density.data, deviceDepths.data);
+    // The per-thread stream keeps this trace off the legacy default stream, which every thread
+    // implicitly shares: work on the legacy stream cannot overlap with work on it, so concurrent
+    // callers would serialise again even with private buffers. Non-blocking means it never syncs
+    // with the legacy stream either. The copies below are async on this stream and the
+    // cudaStreamSynchronize at the end returns exactly this kernel's results, so the output is
+    // bitwise identical to the former synchronous default-stream version.
+    Slot& scratch = m_impl->slot();
+    const size_t count = targets.size();
+    scratch.deviceTargets.reserve(count);
+    scratch.deviceDepths.reserve(count);
+    scratch.hostPoints.reserve(count);
+    scratch.hostDepths.reserve(count);
+    const size_t bytes = scratch.bytes();
+    if (bytes > scratch.accounted) {
+        m_impl->bufferBytes.fetch_add(bytes - scratch.accounted, std::memory_order_relaxed);
+        scratch.accounted = bytes;
+    }
+    for (size_t index = 0; index < count; ++index)
+        scratch.hostPoints.data[index] = Point{{targets[index][0], targets[index][1], targets[index][2]}};
+    check(cudaMemcpyAsync(scratch.deviceTargets.data, scratch.hostPoints.data, count * sizeof(Point),
+        cudaMemcpyHostToDevice, scratch.stream));
+    const Point origin{{source[0], source[1], source[2]}};
+    traceDepths<<<static_cast<unsigned>((count + 127) / 128), 128, 0, scratch.stream>>>(m_impl->grid, origin,
+        scratch.deviceTargets.data, count, m_impl->density.data, scratch.deviceDepths.data);
     check(cudaGetLastError());
-    check(cudaMemcpy(result.data(), deviceDepths.data, result.size() * sizeof(double), cudaMemcpyDeviceToHost));
+    check(cudaMemcpyAsync(scratch.hostDepths.data, scratch.deviceDepths.data, count * sizeof(double),
+        cudaMemcpyDeviceToHost, scratch.stream));
+    check(cudaStreamSynchronize(scratch.stream));
+    std::copy_n(scratch.hostDepths.data, count, result.data());
     return result;
 }
 
 } // namespace optirad
+
+#undef check

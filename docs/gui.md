@@ -253,7 +253,8 @@ class IPanel {
   start dose (% Rx), end dose (% Rx), fall-off (/mm), and a preview of the limit curve (0–50 mm)
 - VMAT plans: Direct Aperture Optimization settings (iterations per resolution, first control
   point spacing, MU penalty, relative MU smoothing (default 0.2), integrate leaf motion), **Run DAO** button, status and
-  the live DAO Progress charts/bars (`DaoOptimizationView`)
+  the live DAO Progress charts/bars (`DaoOptimizationView`). During a stage's dose-model build, the
+  stage text also shows the per-beam preparation progress (`dose model: Beams N/M`)
 - IMRT plans: **Optimize** button → runs `LBFGSOptimizer::optimize()` (async), progress bar
 
 ### DoseStatsPanel
