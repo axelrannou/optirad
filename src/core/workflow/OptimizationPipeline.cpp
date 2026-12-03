@@ -2,7 +2,6 @@
 #include "optimization/OptimizerFactory.hpp"
 #include "optimization/optimizers/LBFGSOptimizer.hpp"
 #include "optimization/Constraint.hpp"
-#include "dose/DoseEngineFactory.hpp"
 #include "utils/Logger.hpp"
 #include <algorithm>
 #include <chrono>
@@ -159,12 +158,12 @@ static OptimizationPipelineResult runImpl(
                  std::to_string(result.finalObjective));
 
     // Forward dose computation
-    auto engine = DoseEngineFactory::create("PencilBeam");
-    engine->setOptions(dij.engineOptions());
     if (!dij.hasAllRows() && plan && stf) {
-        // The Dij skips external voxels; recompute the full cube directly.
-        result.doseResult = std::make_shared<DoseMatrix>(
-            engine->calculateDoseDirect(*plan, *stf, patientData, doseGrid, result.weights));
+        // The model skips external-only voxels; the final dose comes from a domain-covered model
+        // over the external body, gathered on the device instead of a direct ray re-trace.
+        result.doseResult = computeDomainCoveredFinalDose(
+            *plan, *stf, patientData, doseGrid, result.weights,
+            dij.engineOptions(), config.finalDose);
     } else {
         if (!dij.hasAllRows())
             Logger::warn("OptimizationPipeline: Dij skips external voxels and no plan/STF was given; "

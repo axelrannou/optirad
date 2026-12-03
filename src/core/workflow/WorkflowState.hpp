@@ -11,6 +11,7 @@
 #include "dose/DoseMatrix.hpp"
 #include "dose/DoseStore.hpp"
 #include "core/workflow/OptimizationPipeline.hpp"
+#include "core/workflow/DoseCalculationPipeline.hpp"
 #include "core/workflow/PlanAnalysis.hpp"
 #include "geometry/Grid.hpp"
 #include "core/Aperture.hpp"
@@ -40,6 +41,7 @@ struct WorkflowState {
     std::shared_ptr<IDoseOperator> doseOp;
     DoseComputeBackend computeBackend = DoseComputeBackend::Auto;
     size_t gpuMemoryBudgetMiB = 0;
+    double fluencePixelMm = DoseCalcPipelineOptions{}.fluencePixelMm;  // for the final dose gather
     std::shared_ptr<Grid> displayGrid;  // Grid synced with doseResult for display/analysis
     std::shared_ptr<Grid> computeGrid;
 

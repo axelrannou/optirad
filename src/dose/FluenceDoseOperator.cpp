@@ -130,6 +130,7 @@ DoseCalcOptions FluenceDoseOperator::engineOptions() const {
     DoseCalcOptions o;
     o.divergentBixels = true;
     o.gpuRayTracing = m_model->usesCuda();
+    o.excludeExternal = m_model->excludesExternal();
     return o;
 }
 

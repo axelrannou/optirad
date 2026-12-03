@@ -6,6 +6,7 @@ add_library(optirad_workflow
     OptimizationPipeline.cpp
     LeafSequencingPipeline.cpp
     ArcPipeline.cpp
+    FinalDose.cpp
     PlanAnalysis.cpp
 )
 

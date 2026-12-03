@@ -1,6 +1,6 @@
 #include "ArcPipeline.hpp"
 
-#include "dose/DoseEngineFactory.hpp"
+#include "FinalDose.hpp"
 #include "dose/FluenceDoseOperator.hpp"
 #include "dose/engines/PencilBeamEngine.hpp"
 #include "optimization/OptimizationLogging.hpp"
@@ -905,13 +905,14 @@ void ArcPipeline::computeDeliveredDose(ArcPipelineResult& result,
         throw std::runtime_error("CUDA arc dose requested but CUDA support was not built");
 #endif
 
-    auto engine = DoseEngineFactory::create("PencilBeam");
-    engine->setOptions(engineOptions);
     say("computing delivered dose");
     const std::vector<double> weights = bixelWeights(*result.controlPointStf, result.sequence,
                                                      config.integrateLeafMotion);
-    result.dose = std::make_shared<DoseMatrix>(
-        engine->calculateDoseDirect(plan, *result.controlPointStf, patientData, doseGrid, weights));
+    // Domain-covered fluence model over the external body: the delivered dose is the device-side
+    // gather of the same per-beam depth tracing, not a direct ray re-trace of the full cube.
+    result.dose = computeDomainCoveredFinalDose(
+        plan, *result.controlPointStf, patientData, doseGrid, weights, engineOptions,
+        FinalDoseOptions{config.fluencePixelMm, config.computeBackend, config.gpuMemoryBudgetMiB});
     result.stats = PlanAnalysis::computeStats(*result.dose, patientData, doseGrid, prescribedDose);
     say("complete: control points=" + std::to_string(result.sequence.controlPoints.size()) +
         ", MU=" + std::to_string(result.sequence.totalMU) + " (~" +

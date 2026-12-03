@@ -34,6 +34,11 @@ item (from `optirad-research` or `optirad-improve`) that the user already said y
 
 ## Before writing code
 
+**Standing project policy (user decision, Dec 2026):** GPU-first, matrix-free only. The user
+always runs CUDA (TITAN RTX 24 GB). The stored-Dij path is deprecated — never extend it. Do not
+add CPU compute fallbacks; new GPU-path code may assume CUDA and fail loudly without it.
+Validate performance on the default `auto`→CUDA path, not `--backend cpu` or `--engine dij`.
+
 1. Read `docs/architecture.md` and the module doc for the area you are touching.
 2. Find the extension point. OptiRad is built on Strategy interfaces + factories:
    `IDoseEngine`/`DoseEngineFactory`, `IOptimizer`/`OptimizerFactory`, `IStfGenerator`,

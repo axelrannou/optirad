@@ -8,6 +8,7 @@
 #include "dose/DoseInfluenceMatrix.hpp"
 #include "dose/DoseMatrix.hpp"
 #include "core/workflow/PlanAnalysis.hpp"
+#include "core/workflow/FinalDose.hpp"
 #include "geometry/Grid.hpp"
 #include <memory>
 #include <vector>
@@ -55,6 +56,8 @@ public:
     /// @param doseGrid      Dose calculation grid
     /// @param opts          Leaf sequencer options
     /// @param progressCb    Optional progress callback (beamIndex, totalBeams)
+    /// @param finalDose     Fluence pixel size and backend for the final dose gather; set from
+    ///                      the workflow options, not from the operator.
     static LeafSequencingPipelineResult run(
         const std::vector<double>& weights,
         const Stf& stf,
@@ -63,7 +66,8 @@ public:
         const PatientData& patientData,
         const Grid& doseGrid,
         const LeafSequencerOptions& opts,
-        ProgressCallback progressCb = nullptr);
+        ProgressCallback progressCb = nullptr,
+        const FinalDoseOptions& finalDose = {});
 };
 
 } // namespace optirad

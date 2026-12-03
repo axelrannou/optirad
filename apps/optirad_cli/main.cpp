@@ -593,10 +593,14 @@ int leafSeq(const std::vector<std::string>& args, WorkflowState& state) {
     };
 
     try {
+        FinalDoseOptions finalDose;
+        finalDose.pixelMm = state.fluencePixelMm;
+        finalDose.backend = state.computeBackend;
+        finalDose.gpuMemoryBudgetMiB = state.gpuMemoryBudgetMiB;
         auto result = LeafSequencingPipeline::run(
             state.optimizedWeights, *state.stf, *state.doseOp,
             *state.plan, *state.patientData, *state.displayGrid,
-            opts, progressCb);
+            opts, progressCb, finalDose);
 
         state.leafSequences = std::move(result.beamSequences);
         state.deliverableWeights = std::move(result.deliverableWeights);
@@ -656,6 +660,7 @@ int arcSeq(const std::vector<std::string>& args, WorkflowState& state) {
     cfg.base = state.optimizationConfig;
     cfg.computeBackend = state.computeBackend;
     cfg.gpuMemoryBudgetMiB = state.gpuMemoryBudgetMiB;
+    cfg.fluencePixelMm = state.fluencePixelMm;
     if (state.doseOp) cfg.engineOptions = state.doseOp->engineOptions();
     cfg.base.targetDose = state.plan->getPrescribedDose();
     std::string rxSource = "plan prescription";
@@ -878,6 +883,7 @@ int doseCalc(const std::vector<std::string>& args, WorkflowState& state) {
         state.doseOp = result.doseOp;
         state.computeBackend = matrixFree ? computeBackend : DoseComputeBackend::CPU;
         state.gpuMemoryBudgetMiB = gpuMemoryBudgetMiB;
+        state.fluencePixelMm = fluencePixelMm;
         state.displayGrid = result.doseGrid;
         state.computeGrid = result.doseGrid;
 
@@ -948,6 +954,9 @@ int optimize(const std::vector<std::string>& args, WorkflowState& state) {
     config.spatialSmoothingWeight = smooth;
     config.l2RegWeight = l2Reg;
     config.l1RegWeight = l1Reg;
+    config.finalDose.pixelMm = state.fluencePixelMm;
+    config.finalDose.backend = state.computeBackend;
+    config.finalDose.gpuMemoryBudgetMiB = state.gpuMemoryBudgetMiB;
 
     // Store prescribed dose in plan (single source of truth)
     if (state.plan) {

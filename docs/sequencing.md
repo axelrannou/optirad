@@ -91,6 +91,10 @@ That workflow is orchestrated in the shared pipeline layer by `core/workflow/Lea
 ## Notes
 
 - The module currently targets step-and-shoot IMRT delivery.
+- The deliverable dose of `LeafSequencingPipeline` follows the operator's backend; when the fluence
+  model does not cover every voxel, the final dose is a device-side gather over a domain-covered
+  model (the external body) rather than a direct ray re-trace — see
+  [Dose Module](dose.md#matrix-free-fluence-dose).
 - Mixed-width MLCs are supported through the machine geometry leaf-width description.
 - Sequencing quality is reported using fluence fidelity metrics to help compare the deliverable result against the optimized fluence.
 - Several sequencing conventions were chosen to align comparisons with matRad-style workflows. See `docs/acknowledgments.md`.

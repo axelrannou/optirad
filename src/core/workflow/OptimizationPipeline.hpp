@@ -3,6 +3,7 @@
 #include "optimization/ObjectiveBuilder.hpp"
 #include "optimization/ObjectiveProtocol.hpp"
 #include "optimization/IOptimizer.hpp"
+#include "core/workflow/FinalDose.hpp"
 #include "dose/DoseInfluenceMatrix.hpp"
 #include "dose/DoseMatrix.hpp"
 #include "core/workflow/PlanAnalysis.hpp"
@@ -33,6 +34,10 @@ struct OptimizationConfig {
     // Regularization
     double l2RegWeight = 0.0;   // alpha (Tikhonov: sum w_i^2)
     double l1RegWeight = 0.0;   // beta  (Total MU: sum w_i)
+
+    /// Fluence pixel size, backend and GPU budget for the final dose gather; set from the
+    /// workflow options (the same the plan was computed with), not from the operator.
+    FinalDoseOptions finalDose;
 };
 
 /// Result of the optimization pipeline.

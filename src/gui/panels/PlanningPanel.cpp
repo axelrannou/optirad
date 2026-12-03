@@ -752,6 +752,7 @@ void PlanningPanel::render() {
                         m_state.doseOp = result.doseOp;
                         m_state.computeBackend = opts.matrixFree ? opts.computeBackend : DoseComputeBackend::CPU;
                         m_state.gpuMemoryBudgetMiB = opts.gpuMemoryBudgetMiB;
+                        m_state.fluencePixelMm = opts.fluencePixelMm;
                         m_dijStatusMessage = !result.dij ? "Matrix-free model ready" :
                             result.cacheHit ? "Loaded from cache" :
                             "Computed (nnz=" + std::to_string(result.dij->getNumNonZeros()) + ")";

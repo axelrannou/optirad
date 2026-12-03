@@ -1136,12 +1136,17 @@ FluenceDoseModel PencilBeamEngine::buildFluenceModel(
     const size_t n = FFT2D::nextPow2(static_cast<size_t>(std::ceil(2.0 * (extent + m_lateralCutOff) / h)) + 4);
 
     FluenceDoseModel model(doseGrid.getNumVoxels(), n, h, boxMm);
-    const std::vector<size_t> voxels = collectDoseVoxels(patientData, doseGrid, m_options.excludeExternal);
+    // With coverFullDomain the records cover the external body, exactly the voxels
+    // calculateDoseDirect deposits into; the mask still excludes voxels outside the body.
+    const std::vector<size_t> voxels =
+        collectDoseVoxels(patientData, doseGrid, options.coverFullDomain ? false : m_options.excludeExternal);
     if (voxels.size() < doseGrid.getNumVoxels()) {
         std::vector<uint8_t> mask(doseGrid.getNumVoxels(), 0);
         for (size_t idx : voxels) mask[idx] = 1;
         model.setComputedRows(std::move(mask));
     }
+    model.setCoversDoseDomain(options.coverFullDomain);
+    model.setExcludesExternal(options.coverFullDomain ? false : m_options.excludeExternal);
     const size_t numBeams = stf.getCount();
     const double half = static_cast<double>(n / 2);
 

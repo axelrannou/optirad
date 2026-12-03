@@ -260,7 +260,9 @@ Launch the GUI from a terminal to see them. No additional flag is needed.
   bounds, line-search failure, or insufficient recent improvement), counts of history restarts
   and line-search retries, repair/snapping fallbacks, and final delivery MU, time, leaf speed and
   slowed control points.
-  Final dose computation and pipeline completion are also logged.
+  Final dose computation and pipeline completion are also logged. The delivered dose is a
+  device-side gather over a domain-covered fluence model (the external body), not a direct ray
+  re-trace; see [Dose Module](dose.md#matrix-free-fluence-dose).
 
 DAO progress columns:
 

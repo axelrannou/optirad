@@ -13,6 +13,7 @@
 #include "sequencing/ArcSequencer.hpp"
 #include "validation/WaterPhantom.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <numeric>
@@ -779,8 +780,10 @@ TEST(ArcPipelineTest, DeliveredDoseHonorsTheBackend) {
 #ifdef OPTIRAD_HAS_CUDA
             expectCuda = backend != DoseComputeBackend::CPU;
 #endif
-            EXPECT_EQ(deliveredLog.find("CUDA direct-dose deposition enabled") != std::string::npos,
-                expectCuda) << deliveredLog;
+            // The delivered dose is the fluence gather, not a direct re-trace: the direct-deposition
+            // log must never appear; the per-beam depth tracing of the model still follows the backend.
+            EXPECT_EQ(deliveredLog.find("CUDA direct-dose deposition enabled"), std::string::npos)
+                << deliveredLog;
             EXPECT_EQ(deliveredLog.find("CUDA radiological-depth tracing enabled") != std::string::npos,
                 expectCuda) << deliveredLog;
 
@@ -791,8 +794,25 @@ TEST(ArcPipelineTest, DeliveredDoseHonorsTheBackend) {
                 *f.patient, grid, finalWeights);
             const double peak = reference.getMax();
             ASSERT_GT(peak, 0.0);
-            for (size_t voxel = 0; voxel < grid.getNumVoxels(); ++voxel)
-                EXPECT_NEAR(result.dose->data()[voxel], reference.data()[voxel], 2e-6 * peak);
+            // Same engine math; the residual is the fluence pixel discretisation (1.5 mm pixels).
+            double maxErr = 0.0;
+            size_t argmaxVoxel = 0;
+            std::vector<double> deviations;
+            deviations.reserve(grid.getNumVoxels());
+            for (size_t voxel = 0; voxel < grid.getNumVoxels(); ++voxel) {
+                const double err = std::abs(result.dose->data()[voxel] - reference.data()[voxel]);
+                deviations.push_back(err);
+                if (err > maxErr) { maxErr = err; argmaxVoxel = voxel; }
+            }
+            const auto dims = grid.getDimensions();
+            EXPECT_LT(maxErr, 0.03 * peak)
+                << "max deviation " << 100.0 * maxErr / peak << " % of peak at voxel " << argmaxVoxel
+                << " (i=" << (argmaxVoxel % dims[0])
+                << ", j=" << ((argmaxVoxel / dims[0]) % dims[1])
+                << ", k=" << (argmaxVoxel / (dims[0] * dims[1])) << ")";
+            std::sort(deviations.begin(), deviations.end());
+            const double p99 = deviations[deviations.size() * 99 / 100];
+            EXPECT_LT(p99, 0.01 * peak) << "p99 deviation " << 100.0 * p99 / peak << " % of peak";
         }
     }
 }

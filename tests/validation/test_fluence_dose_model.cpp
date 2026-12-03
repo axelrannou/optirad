@@ -1,8 +1,13 @@
 #include <gtest/gtest.h>
 
 #include "core/workflow/PlanBuilder.hpp"
+#include "core/workflow/DoseCalculationPipeline.hpp"
+#include "core/workflow/OptimizationPipeline.hpp"
 #include "dose/FluenceDoseOperator.hpp"
 #include "dose/engines/PencilBeamEngine.hpp"
+#include "io/DicomImporter.hpp"
+#include "optimization/ObjectiveProtocol.hpp"
+#include "validation/GammaAnalysis.hpp"
 #include "validation/WaterPhantom.hpp"
 #include "optimization/optimizers/LBFGSOptimizer.hpp"
 #include "optimization/objectives/NormalTissueObjective.hpp"
@@ -13,7 +18,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <iostream>
+#include <memory>
 #include <numeric>
 
 namespace optirad::tests {
@@ -481,6 +488,114 @@ TEST(ApertureDoseOperatorTest, MatchesExpandedDoseTransposeAndCudaObjectives) {
         EXPECT_NEAR(gpuGradient[aperture], expectedGradient[aperture], 1e-5 * std::max(1.0, std::abs(expectedGradient[aperture])));
     ASSERT_TRUE(gpu.evaluateObjectives(weights, {objective}, gpuValue, gpuGradient, false));
     EXPECT_TRUE(gpuGradient.empty());
+#endif
+}
+
+// A domain-covered model reports hasAllRows() and its gather reproduces the direct dose of the
+// same weights; the residual is the fluence pixel discretisation.
+TEST(FluenceDoseModelTest, DomainCoveredModelReplacesTheDirectDose) {
+    ModelFixture f;
+    // Masked (optimize-loop style) selection: structures plus a coarse body lattice, external-only voxels skipped.
+    DoseCalcOptions o;
+    o.relativeThreshold = 0.0;
+    o.absoluteThreshold = 0.0;
+    o.divergentBixels = true;
+    PencilBeamEngine engine;
+    engine.setOptions(o);
+
+    const auto masked = engine.buildFluenceModel(*f.built.plan, *f.built.stf, *f.patient, *f.grid);
+    EXPECT_FALSE(masked.hasAllRows());
+    EXPECT_FALSE(masked.coversDoseDomain());
+    FluenceDoseOperator maskedOp(std::make_shared<FluenceDoseModel>(masked),
+                                 std::make_shared<Stf>(*f.built.stf));
+    EXPECT_FALSE(maskedOp.hasAllRows());
+
+    FluenceModelOptions fo;
+    fo.coverFullDomain = true;
+    auto model = std::make_shared<FluenceDoseModel>(
+        engine.buildFluenceModel(*f.built.plan, *f.built.stf, *f.patient, *f.grid, fo));
+    EXPECT_TRUE(model->coversDoseDomain());
+    EXPECT_TRUE(model->hasAllRows());
+    FluenceDoseOperator op(model, std::make_shared<Stf>(*f.built.stf));
+    EXPECT_TRUE(op.hasAllRows());
+
+    const auto direct = f.engine.calculateDoseDirect(*f.built.plan, *f.built.stf, *f.patient, *f.grid, f.weights);
+    const auto dose = op.computeDose(f.weights);
+    ASSERT_EQ(dose.size(), direct.size());
+    const double peak = direct.getMax();
+    ASSERT_GT(peak, 0.0);
+    double maxErr = 0.0;
+    for (size_t v = 0; v < dose.size(); ++v)
+        maxErr = std::max(maxErr, std::abs(dose[v] - direct.data()[v]));
+    std::cout << "  domain-covered gather vs direct: max deviation " << 100.0 * maxErr / peak
+              << " % of peak\n";
+    EXPECT_LT(maxErr / peak, 0.05);
+}
+
+// Patient-case validation of the final-dose gather: the domain-covered model's dose after
+// OptimizationPipeline must agree with the direct ray re-trace of the same weights on the
+// 4-field JOHN_DOE IMRT case. Measured on CUDA: 100 % pass at 3 %/2 mm and 99.98 % at 1 %/1 mm
+// (max gamma ~1.4, max deviation 2.22 % of peak); the gate here is the 3 %/2 mm criterion.
+TEST(FluenceDosePatientValidation, GatherFinalDoseMatchesDirectOnJohnDoe) {
+#ifdef OPTIRAD_HAS_DCMTK
+    const std::filesystem::path dir = std::filesystem::path(OPTIRAD_DATA_DIR) / "dicom" / "JOHN_DOE";
+    if (!std::filesystem::exists(dir)) GTEST_SKIP() << "JOHN_DOE test data not available";
+
+    DicomImporter importer;
+    std::shared_ptr<PatientData> patient(importer.importAll(dir.string()));
+    ASSERT_NE(patient, nullptr);
+
+    PlanConfig pc;
+    pc.machineName = "Generic";
+    pc.deliveryMode = DeliveryMode::SMLC;
+    pc.bixelWidth = 7.0;
+    pc.gantryStart = 0.0;
+    pc.gantryStep = 90.0;
+    pc.gantryStop = 360.0;
+    auto built = PlanBuilder::build(pc, patient);
+
+    DoseCalcPipelineOptions dco;
+    dco.resolution = {2.5, 2.5, 2.5};
+    dco.matrixFree = true;
+    auto doseRes = DoseCalculationPipeline::run(*built.plan, *built.stf, *patient, dco);
+    const Grid& grid = *doseRes.doseGrid;
+
+    // A few iterations are enough: the comparison is gather vs direct on the same weights,
+    // not an optimization quality check.
+    OptimizationConfig config;
+    config.maxIterations = 50;
+    config.targetDose = 60.0;
+    config.finalDose.pixelMm = dco.fluencePixelMm;
+    config.finalDose.backend = dco.computeBackend;
+    const auto opt = OptimizationPipeline::run(*doseRes.doseOp, config,
+        ObjectiveProtocol::lungIMRT(60.0), *patient, grid, built.stf.get(), built.plan.get());
+    ASSERT_NE(opt.doseResult, nullptr);
+
+    // Reference: the direct re-trace of the same weights (the pre-gather final dose).
+    PencilBeamEngine engine;
+    engine.setOptions(doseRes.doseOp->engineOptions());
+    const DoseMatrix direct =
+        engine.calculateDoseDirect(*built.plan, *built.stf, *patient, grid, opt.weights);
+
+    GammaOptions go;
+    go.doseDifferencePercent = 3.0;
+    go.distanceToAgreementMm = 2.0;
+    go.globalNormalization = true;
+    go.lowDoseCutoffPercent = 10.0;
+    const auto gamma = GammaAnalysis::compute(direct, *opt.doseResult, go);
+
+    double maxAbs = 0.0;
+    const double peak = direct.getMax();
+    ASSERT_GT(peak, 0.0);
+    for (size_t v = 0; v < grid.getNumVoxels(); ++v)
+        maxAbs = std::max(maxAbs, std::abs(opt.doseResult->data()[v] - direct.data()[v]));
+    std::cout << "  JOHN_DOE gather vs direct: pass rate " << gamma.passRate
+              << " % at 3 %/2 mm, max gamma " << gamma.maxGamma << ", max deviation "
+              << 100.0 * maxAbs / peak << " % of peak\n";
+    EXPECT_GE(gamma.passRate, 99.9);
+    EXPECT_LT(maxAbs, 0.05 * peak);
+#else
+    GTEST_SKIP() << "DICOM import requires DCMTK";
 #endif
 }
 

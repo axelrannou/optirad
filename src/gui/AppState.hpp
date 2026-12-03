@@ -59,6 +59,7 @@ struct GuiAppState {
     std::shared_ptr<IDoseOperator> doseOp;          // dij or matrix-free operator
     DoseComputeBackend computeBackend = DoseComputeBackend::Auto;
     size_t gpuMemoryBudgetMiB = 0;
+    double fluencePixelMm = DoseCalcPipelineOptions{}.fluencePixelMm;  // for the final dose gather
     std::shared_ptr<Grid> displayGrid;      // Grid synced with doseResult for rendering
     std::shared_ptr<Grid> computeGrid;      // Computation grid for Dij / optimization
 

@@ -1,7 +1,6 @@
 #include "LeafSequencingPipeline.hpp"
 #include "sequencing/LeafSequencer.hpp"
 #include "sequencing/DeliverableDoseCalculator.hpp"
-#include "dose/DoseEngineFactory.hpp"
 #include "utils/Logger.hpp"
 #include <chrono>
 #include <numeric>
@@ -16,7 +15,8 @@ LeafSequencingPipelineResult LeafSequencingPipeline::run(
     const PatientData& patientData,
     const Grid& doseGrid,
     const LeafSequencerOptions& opts,
-    ProgressCallback progressCb) {
+    ProgressCallback progressCb,
+    const FinalDoseOptions& finalDose) {
 
     LeafSequencingPipelineResult result;
     auto startTime = std::chrono::steady_clock::now();
@@ -77,11 +77,12 @@ LeafSequencingPipelineResult LeafSequencingPipeline::run(
     result.deliverableDose = std::move(delResult.dose);
 
     if (!dij.hasAllRows()) {
-        // The Dij skips external voxels; recompute the full deliverable dose directly.
-        auto engine = DoseEngineFactory::create("PencilBeam");
-        engine->setOptions(dij.engineOptions());
-        result.deliverableDose = std::make_shared<DoseMatrix>(
-            engine->calculateDoseDirect(plan, stf, patientData, doseGrid, result.deliverableWeights));
+        // The model skips external-only voxels; the final deliverable dose comes from a
+        // domain-covered model over the external body, gathered on the device instead of a
+        // direct ray re-trace.
+        result.deliverableDose = computeDomainCoveredFinalDose(
+            plan, stf, patientData, doseGrid, result.deliverableWeights,
+            dij.engineOptions(), finalDose);
     }
 
     // Compute plan statistics for the deliverable dose

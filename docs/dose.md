@@ -14,6 +14,9 @@ The dose module provides the dose calculation engine, sparse dose influence matr
 | `DoseEngineFactory.hpp/cpp` | Factory for creating engines |
 | `engines/PencilBeamEngine.hpp/cpp` | Bortfeld SVD pencil beam engine |
 | `DoseInfluenceMatrix.hpp/cpp` | Sparse Dij matrix (COO → CSR) |
+| `FluenceDoseModel.hpp/cpp` | Matrix-free pencil beam model (per-beam voxel geometry, FFT dose) |
+| `FluenceDoseOperator.hpp/cpp` | `IDoseOperator` adapter over a `FluenceDoseModel` |
+| `IDoseOperator.hpp` | Linear weight→dose map interface (Dij or matrix-free) |
 | `DoseMatrix.hpp/cpp` | 3D dose result grid |
 | `DoseManager.hpp` | Multi-dose selection, comparison, and stats cache |
 | `DijSerializer.hpp/cpp` | Binary serialization + caching |
@@ -128,6 +131,36 @@ class DoseEngineFactory {
 ```
 
 Currently supports: `"PencilBeam"`.
+
+## Matrix-free fluence dose
+
+`PencilBeamEngine::buildFluenceModel()` returns a `FluenceDoseModel`: per-beam voxel geometry
+(radiological depth and lateral isocenter-plane offsets) with no stored Dij. `FluenceDoseOperator`
+adapts it to `IDoseOperator`, so the optimizers, sequencers and DAO use it exactly like a matrix.
+Bixel weights are rasterized into fluence images and the dose is the FFT convolution — nothing
+proportional to the number of Dij entries is stored. On CUDA the records and the convolution are
+device-resident (`FluenceDoseModel: CUDA enabled, … geometry resident`); if the model exceeds the
+residency budget it falls back to per-beam streaming, which is far slower.
+
+`FluenceModelOptions::coverFullDomain` selects the voxel set:
+
+- **false (default, optimize loop):** the structures plus a coarse lattice of body voxels
+  (`externalSampleStep`), matching `calculateDij()`. The model reports `hasAllRows() == false`;
+  the normal tissue objective still reads `isRowComputed()` and sees the same voxels.
+- **true (final dose):** every voxel of the external body — the exact domain `calculateDoseDirect()`
+  deposits into — so `hasAllRows() == true`. The pipelines use such a model to produce the plan's
+  final dose as a single device-side gather instead of a full ray re-trace of the dose cube. The
+  optimize-loop model is never domain-covered, so optimization results are unchanged.
+
+The final-dose gather replaces the former `calculateDoseDirect()` re-trace at the three workflow
+call sites (`OptimizationPipeline`, `LeafSequencingPipeline`, `ArcPipeline::computeDeliveredDose`),
+all routed through `computeDomainCoveredFinalDose()` in `core/workflow/FinalDose.cpp` with the
+fluence pixel size, backend and GPU budget of the workflow options. It is the same engine math;
+the residual against a direct calculation is the fluence pixel discretisation, validated in
+`test_fluence_dose_model` (`GatherFinalDoseMatchesDirectOnJohnDoe`, guarded on the JOHN_DOE data):
+the test asserts a 100 % pass rate at 3 %/2 mm global gamma on a 4-field patient plan, with the
+maximum deviation of the order of 2 % of peak dose (machine-dependent).
+
 
 ## Dose Influence Matrix
 

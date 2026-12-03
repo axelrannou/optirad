@@ -436,6 +436,9 @@ void OptimizationPanel::render() {
                     config.spatialSmoothingWeight = smoothingEnabled ? static_cast<double>(spatialSmoothingWeight) : 0.0;
                     config.l2RegWeight = l2RegEnabled ? static_cast<double>(l2RegWeight) : 0.0;
                     config.l1RegWeight = l1RegEnabled ? static_cast<double>(l1RegWeight) : 0.0;
+                    config.finalDose.pixelMm = m_state.fluencePixelMm;
+                    config.finalDose.backend = m_state.computeBackend;
+                    config.finalDose.gpuMemoryBudgetMiB = m_state.gpuMemoryBudgetMiB;
 
                     // Store prescribed dose in plan (single source of truth)
                     if (m_state.plan) {

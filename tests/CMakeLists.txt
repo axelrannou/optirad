@@ -352,6 +352,9 @@ add_executable(test_fluence_dose_model
 )
 target_include_directories(test_fluence_dose_model PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_fluence_dose_model PRIVATE optirad_validation GTest::gtest GTest::gtest_main)
+target_compile_definitions(test_fluence_dose_model PRIVATE
+    OPTIRAD_DATA_DIR="${CMAKE_SOURCE_DIR}/data"
+    $<$<BOOL:${DCMTK_FOUND}>:OPTIRAD_HAS_DCMTK>)
 if(OpenMP_CXX_FOUND)
     target_link_libraries(test_fluence_dose_model PRIVATE OpenMP::OpenMP_CXX)
 endif()

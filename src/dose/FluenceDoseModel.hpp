@@ -20,6 +20,11 @@ struct FluenceModelOptions {
     double pixelMm = 1.5;
     DoseComputeBackend backend = DoseComputeBackend::Auto;
     size_t gpuMemoryBudgetMiB = 0;
+    /// Cover the dose domain of calculateDoseDirect: every voxel of the external body (not just the
+    /// structures and the sampled lattice). The model then reports hasAllRows() even though the mask
+    /// still excludes voxels outside the body (where the direct dose is zero too), so the final dose
+    /// of a plan is the device-side gather instead of a full ray re-trace.
+    bool coverFullDomain = false;
 };
 
 /// Matrix-free pencil beam dose: no Dij is stored.
@@ -79,6 +84,17 @@ public:
     /// Voxels (rows) the model covers; empty = all.
     void setComputedRows(std::vector<uint8_t> mask) { m_rowMask = std::move(mask); }
     const std::vector<uint8_t>& computedRows() const { return m_rowMask; }
+    /// True when the model covers the whole dose domain (the external body), i.e. its computeDose
+    /// equals a direct calculation over the same weights; see FluenceModelOptions::coverFullDomain.
+    bool coversDoseDomain() const { return m_coversDoseDomain; }
+    void setCoversDoseDomain(bool v) { m_coversDoseDomain = v; }
+    /// The model's dose is complete over the dose domain (no rows outside it carry dose).
+    bool hasAllRows() const { return m_rowMask.empty() || m_coversDoseDomain; }
+
+    /// Whether the voxel collection skipped external-body-only voxels (DoseCalcOptions::excludeExternal
+    /// at build time); reported back through FluenceDoseOperator::engineOptions().
+    bool excludesExternal() const { return m_excludeExternal; }
+    void setExcludesExternal(bool v) { m_excludeExternal = v; }
 
     /// dose[v] += sum of the beam's dose at voxel v. `fluence` has imagePixels() entries.
     void addBeamDose(size_t beam, const std::vector<float>& fluence, double* dose) const;
@@ -107,6 +123,8 @@ private:
     struct BeamRecords { size_t kernelSlot; std::vector<VoxelRecord> records; };
     std::vector<BeamRecords> m_beams;
     std::vector<uint8_t> m_rowMask;
+    bool m_coversDoseDomain = false;
+    bool m_excludeExternal = true;   // DoseCalcOptions::excludeExternal at build time
     MachineData m_profile;
 };
 

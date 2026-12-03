@@ -243,7 +243,9 @@ void LeafSequencingPanel::render() {
                         [this](int cur, int tot) {
                             m_currentBeam.store(cur);
                             m_totalBeams.store(tot);
-                        });
+                        },
+                        FinalDoseOptions{m_state.fluencePixelMm, m_state.computeBackend,
+                                         m_state.gpuMemoryBudgetMiB});
 
                     m_statusMessage = std::to_string(m_pipelineResult.totalSegments) +
                         " segments | " + std::to_string(static_cast<int>(m_pipelineResult.totalMU)) +

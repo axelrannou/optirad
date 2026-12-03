@@ -21,7 +21,7 @@ public:
     std::vector<double> computeDose(const std::vector<double>& weights) const override;
     void accumulateTransposeProduct(const std::vector<double>& voxelGrad, std::vector<double>& grad) const override;
     double getMaxValue() const override;
-    bool hasAllRows() const override { return m_model->computedRows().empty(); }
+    bool hasAllRows() const override { return m_model->hasAllRows(); }
     bool isRowComputed(size_t voxel) const override {
         return m_model->computedRows().empty() || m_model->computedRows()[voxel] != 0;
     }
