@@ -100,11 +100,14 @@ void DVHPanel::renderDVH() {
 
     // Structure visibility toggles: collapsible and scrollable so a large
     // structure set doesn't push the plot out of view.
-    char structLabel[48];
+    // The "###DvhStructures" suffix pins the header's ImGui ID: without it the
+    // dynamic count in the label text would change the ID on every toggle and
+    // the section would silently collapse itself, losing the user's open state.
+    char structLabel[64];
     int visibleCount = 0;
     for (size_t i = 0; i < m_curveVisible.size(); ++i)
         if (m_curveVisible[i]) ++visibleCount;
-    snprintf(structLabel, sizeof(structLabel), "Structures (%d/%d visible)",
+    snprintf(structLabel, sizeof(structLabel), "Structures (%d/%d visible)###DvhStructures",
              visibleCount, static_cast<int>(m_dvhCurves.size()));
     if (layout::accentHeader(structLabel)) {
         if (ImGui::SmallButton("All")) {
