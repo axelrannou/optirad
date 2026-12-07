@@ -5,6 +5,7 @@
 #include "gui/panels/PatientPanel.hpp"
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <cstring>
 
 namespace optirad::tests {
 
@@ -68,9 +69,30 @@ TEST_F(PanelLayoutTest, LastDvhStructureWrapsAndCanBeClickedWithoutResizing) {
     DVHPanel panel(state);
     frame(panel);
     frame(panel);
-    const auto* window = ImGui::FindWindowByName("DVH");
+    auto* window = ImGui::FindWindowByName("DVH");
     ASSERT_NE(window, nullptr);
-    const ImGuiID lastToggle = ImHashStr("Structure_11", 0, window->ID);
+    // Since the 0185db7 redesign the toggles live in a "Structures (N/N
+    // visible)" section that is collapsed by default. Open it exactly the way
+    // a header click does: CollapsingHeader stores its open flag in the panel
+    // window's state storage under the header's ImGui ID. The label pins that
+    // ID with "###DvhStructures" so it no longer depends on the visible count.
+    const ImGuiID headerId = ImHashStr("DvhStructures", 0, window->ID);
+    window->DC.StateStorage->SetInt(headerId, 1);
+    frame(panel);
+    // The checkboxes are inside BeginChild("DVHStructList"); their IDs are
+    // hashed against the child window's ID. BeginChild registers the window
+    // under the generated name "DVH/DVHStructList_<childid>" and the window's
+    // own ID is ImHashStr of that full name, which is NOT
+    // window->GetID("DVHStructList") (BeginChild pushes the child id on the
+    // ID stack only for the items, not for the window registration), so
+    // FindWindowByID(GetID(...)) cannot work and we scan by name prefix.
+    ImGuiWindow* child = nullptr;
+    for (int i = 0; i < GImGui->Windows.Size; ++i) {
+        ImGuiWindow* w = GImGui->Windows[i];
+        if (strncmp(w->Name, "DVH/DVHStructList", sizeof("DVH/DVHStructList") - 1) == 0) { child = w; break; }
+    }
+    ASSERT_NE(child, nullptr) << "Structures section must contain the list child window";
+    const ImGuiID lastToggle = ImHashStr("Structure_11", 0, child->ID);
     auto& io = ImGui::GetIO();
     ImVec2 hit(-1, -1);
     for (int y = 100; y < 500 && hit.x < 0; y += 8) {
@@ -87,7 +109,12 @@ TEST_F(PanelLayoutTest, LastDvhStructureWrapsAndCanBeClickedWithoutResizing) {
     EXPECT_LE(window->ScrollMax.x, 1.0f);
     io.AddMousePosEvent(-100, -100);
     frame(panel);
-    const int withCurve = ImGui::GetDrawData()->TotalVtxCount;
+    // Count only the DVH window's own draw list: the plot curves are drawn
+    // there, while the checkbox list lives in the child window's draw list.
+    // TotalVtxCount would let the (unrelated) collapse of the whole section
+    // dominate the delta and mask a checkbox that never flips visibility.
+    const int withCurve = window->DrawList->VtxBuffer.Size;
+    EXPECT_GT(withCurve, 0);
     io.AddMousePosEvent(hit.x, hit.y);
     frame(panel);
     io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
@@ -96,7 +123,11 @@ TEST_F(PanelLayoutTest, LastDvhStructureWrapsAndCanBeClickedWithoutResizing) {
     frame(panel);
     io.AddMousePosEvent(-100, -100);
     frame(panel);
-    EXPECT_LT(ImGui::GetDrawData()->TotalVtxCount, withCurve);
+    EXPECT_LT(window->DrawList->VtxBuffer.Size, withCurve);
+    // The header's ID is pinned (###DvhStructures), so hiding one curve must
+    // NOT collapse the section: the child list stays open and interactive.
+    EXPECT_EQ(window->DC.StateStorage->GetInt(headerId, -1), 1);
+    EXPECT_TRUE(child->WasActive) << "Structures section must stay open across toggles";
 }
 
 TEST_F(PanelLayoutTest, StatisticsFitLongNamesCountsAndHeadersAndScrollBothWays) {
@@ -109,6 +140,13 @@ TEST_F(PanelLayoutTest, StatisticsFitLongNamesCountsAndHeadersAndScrollBothWays)
     for (int i = 0; i < 5; ++i) frame(panel, ImVec2(420, 200));
     auto* data = table("Dose Statistics", "DoseStatsTable");
     ASSERT_NE(data, nullptr);
+    // Since 0185db7 the "Voxels" and "Coverage (%)" columns are
+    // ImGuiTableColumnFlags_DefaultHide: hidden until enabled from the table
+    // header menu. Flip the same flag that menu uses and lay out again so the
+    // fit invariant below covers all three columns.
+    data->Columns[1].IsUserEnabledNextFrame = true;
+    data->Columns[2].IsUserEnabledNextFrame = true;
+    for (int i = 0; i < 3; ++i) frame(panel, ImVec2(420, 200));
     EXPECT_GE(data->Columns[0].WidthGiven, ImGui::CalcTextSize(stats.front().name.c_str()).x);
     EXPECT_LE(data->Columns[0].WidthGiven, ImGui::CalcTextSize(stats.front().name.c_str()).x + 2.0f);
     EXPECT_GE(data->Columns[1].WidthGiven, ImGui::CalcTextSize("1000000 / 10000000").x);

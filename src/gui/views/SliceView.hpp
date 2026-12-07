@@ -33,6 +33,10 @@ public:
     /// Set dose overlay data (nullptr to disable)
     void setDoseData(const DoseMatrix* dose, const Grid* doseGrid);
     void setDelivery(DeliveryPlayback* delivery) { m_delivery = delivery; }
+    /// Programmatic equivalent of the view's yellow "Delivery" checkbox. The
+    /// overlay needs both this per-view opt-in and the global
+    /// DeliveryPlayback::showOverlays switch.
+    void setDeliveryOverlayVisible(bool visible) { m_showDelivery = visible; }
     
 private:
     void updateTexture();

@@ -237,12 +237,14 @@ TEST_F(BevRendererTest, SmlcAndCachedVmatSelectionsRenderWithoutOptimizationWeig
         const int vmat = state.doseStore.addDose("VMAT", nullptr, nullptr);
         state.arcCache[vmat].result = arc;
         state.arcResult.reset(); // the selected cache, not the last optimization, is authoritative
+        // Telemetry is a two-column grid, so ImGui's log buffer renders each
+        // reading as "| <label> | <value> |" rather than "label: value".
         const auto fullSpeed = frame();
-        EXPECT_NE(fullSpeed.find("Gantry speed: 6.00 deg/s (delivery)"), std::string::npos);
+        EXPECT_NE(fullSpeed.find("Gantry speed | 6.00 deg/s (delivery)"), std::string::npos);
         EXPECT_NE(fullSpeed.find("Playback"), std::string::npos);
         arc->sequence.controlPoints[0].mu = 40.0;
         ArcSequencer::computeTiming(arc->sequence, MachineConstraints{});
-        EXPECT_NE(frame().find("Gantry speed: 0.50 deg/s (delivery)"), std::string::npos);
+        EXPECT_NE(frame().find("Gantry speed | 0.50 deg/s (delivery)"), std::string::npos);
         state.doseStore.setSelected(0);
         frame();
     }
@@ -345,14 +347,28 @@ TEST_F(BevRendererTest, DeliveryProjectionIsVisibleInEverySliceAndHiddenByOneChe
             return yellowVertices;
         };
         state.delivery.showOverlays = true;
+        // Since 0185db7 the overlay needs BOTH switches: the global
+        // DeliveryPlayback::showOverlays and this view's per-view "Delivery"
+        // checkbox (SliceView::m_showDelivery). The checkbox label itself
+        // draws yellow text glyphs, so compare against the overlay-off
+        // baseline instead of requiring zero yellow pixels in the frame.
+        frame();
+        const auto chrome = frame();  // label glyphs only, both switches off
+        view.setDeliveryOverlayVisible(true);
         frame();
         const auto initial = frame();
-        EXPECT_GT(initial.size(), 400u);
+        EXPECT_GT(initial.size(), chrome.size() + 400u);
         state.delivery.seek(0.25);
         EXPECT_NE(frame(), initial);
         state.delivery.seek(0.125);
+        // Global switch off (per-view still on) must restore the frame...
         state.delivery.showOverlays = false;
-        EXPECT_TRUE(frame().empty());
+        EXPECT_EQ(frame(), chrome);
+        // ...and so must the per-view checkbox alone with the global switch
+        // back on: either one hiding it is the "one checkbox state" contract.
+        state.delivery.showOverlays = true;
+        view.setDeliveryOverlayVisible(false);
+        EXPECT_EQ(frame(), chrome);
         EXPECT_DOUBLE_EQ(state.delivery.time(), 0.125);
     }
 }
@@ -384,9 +400,13 @@ TEST_F(BevRendererTest, DeliveryPanelAndBevReadOneClockWithoutAdvancingIt) {
         const std::string text = GImGui->LogBuffer.c_str();
         ImGui::LogFinish();
         ImGui::Render();
-        const auto first = text.find("Gantry 90.0");
+        // "| Gantry | 90.0 deg |" must appear twice: once in the Delivery
+        // panel's telemetry grid and once in the BEV's, both read from the
+        // same clock (which must not advance between the two reads).
+        const std::string gantry = "Gantry | 90.0 deg";
+        const auto first = text.find(gantry);
         ASSERT_NE(first, std::string::npos);
-        EXPECT_NE(text.find("Gantry 90.0", first + 1), std::string::npos);
+        EXPECT_NE(text.find(gantry, first + 1), std::string::npos);
         EXPECT_DOUBLE_EQ(state.delivery.time(), 0.25);
         EXPECT_TRUE(state.delivery.playing);
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
