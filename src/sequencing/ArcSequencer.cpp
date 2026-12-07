@@ -96,7 +96,8 @@ void conformalSequence(ArcSequenceResult& result,
                        const Stf& fmoStf,
                        const std::vector<double>& weights,
                        const std::vector<size_t>& offset,
-                       const ArcSequencerOptions& options) {
+                       const ArcSequencerOptions& options,
+                       double leafTransmission) {
     const size_t pairs = leafBounds.size() - 1;
     struct Extent { double left = 0.0, right = 0.0; };
     std::vector<std::vector<Extent>> extent(sectors.size(), std::vector<Extent>(pairs));
@@ -164,6 +165,10 @@ void conformalSequence(ArcSequenceResult& result,
     }
 
     // Per-sector MU: least-squares scale of the delivered unit fluence onto the optimized fluence.
+    // NOTE: in the DAO pipeline ArcPipeline::calibrateSeedMu resets every cp.mu to 1.0 and refits a single
+    // global scale against the objectives, so this value is overwritten there. It is not dead code: direct
+    // callers of the public ArcSequencer::conformalSeed get their MU from here. Keep the two in sync if the
+    // calibrateSeedMu reset is ever removed.
     for (size_t s = 0; s < sectors.size(); ++s) {
         const auto& slots = cpsOfSector[s];
         const Beam& beam = *fmoStf.getBeam(s);
@@ -174,7 +179,8 @@ void conformalSequence(ArcSequenceResult& result,
             const Aperture* after = (j + 1 < result.controlPoints.size() && result.controlPoints[j + 1].geometry.arcIndex == result.controlPoints[j].geometry.arcIndex) ?
                 &result.controlPoints[j + 1].aperture : nullptr;
             const auto open = ApertureFluence::integratedOpenFractions(beam, before, result.controlPoints[j].aperture, after,
-                                                                       result.controlPoints[j].leafPairBoundariesZ);
+                                                                       result.controlPoints[j].leafPairBoundariesZ,
+                                                                       leafTransmission);
             for (size_t r = 0; r < open.size(); ++r) unit[r] += open[r];
         }
         double cross = 0.0, norm = 0.0;
@@ -221,7 +227,8 @@ ArcSequenceResult ArcSequencer::conformalSeed(const Stf& sectorStf,
     for (size_t s = 0; s < sectors.size(); ++s)
         rows.push_back(resampleToLeafPairs(FluenceMap::fromBeamWeights(*sectorStf.getBeam(s), weights, offset[s]),
                                            leafBounds));
-    conformalSequence(result, sectors, cpsOfSector, rows, leafBounds, sectorStf, weights, offset, options);
+    conformalSequence(result, sectors, cpsOfSector, rows, leafBounds, sectorStf, weights, offset, options,
+                      machine.getGeometry().leafTransmission);
     computeTiming(result, machine.getConstraints());
     return result;
 }

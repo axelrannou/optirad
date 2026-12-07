@@ -70,9 +70,12 @@ LeafSequencingPipelineResult LeafSequencingPipeline::run(
                  " segments, " + std::to_string(result.totalMU) + " MU, fidelity=" +
                  std::to_string(result.meanFidelity));
 
-    // Compute deliverable dose
+    // Compute deliverable dose. The machine's leaf transmission adds the leakage floor of the fluence
+    // blocked by the leaves (validated in the calculator); the incident fluence comes from the sequenced
+    // segment MU, so no extra input is needed here.
+    const double leafTransmission = mlc.leafTransmission;
     auto delResult = DeliverableDoseCalculator::compute(
-        result.beamSequences, stf, dij, mlc, doseGrid);
+        result.beamSequences, stf, dij, mlc, doseGrid, leafTransmission);
     result.deliverableWeights = std::move(delResult.deliverableWeights);
     result.deliverableDose = std::move(delResult.dose);
 

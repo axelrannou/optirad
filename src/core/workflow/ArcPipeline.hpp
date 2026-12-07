@@ -106,8 +106,10 @@ public:
     /// Per-bixel weights (open fraction x MU) of every control point, indexed like `cpStf`'s global bixels.
     /// With `integrateLeafMotion` the leaves keep moving through each slice (path through the adjacent
     /// control points' tips); otherwise each control point delivers its static aperture.
+    /// `leafTransmission` (MachineGeometry::leafTransmission, 0 = ignore) applies the primary transmission
+    /// model T + f * (1 - T) to each bixel's geometric open fraction f.
     static std::vector<double> bixelWeights(const Stf& cpStf, const ArcSequenceResult& sequence,
-                                            bool integrateLeafMotion = true);
+                                            bool integrateLeafMotion = true, double leafTransmission = 0.0);
 
     /// Machine MU per fraction of one unit of control point "MU" (`Plan::machineMuPerWeight`).
     static double machineMuPerWeight(const Plan& plan);

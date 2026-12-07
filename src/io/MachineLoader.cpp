@@ -2,6 +2,7 @@
 #include "utils/Logger.hpp"
 
 #include <nlohmann/json.hpp>
+#include <cmath>
 #include <fstream>
 #include <stdexcept>
 #include <filesystem>
@@ -84,6 +85,16 @@ Machine MachineLoader::loadFromFile(const std::string& filePath) {
         loadPhaseSpaceMachine(j, jsonDir, machine);
     } else {
         loadGenericMachine(j, machine);
+    }
+
+    // Primary gate for MLC.leaf_transmission: get<double>() accepts NaN/Infinity literals, whose range
+    // comparisons are all false and would silently disable the transmission model downstream. Reject here,
+    // where the file name is known, so a bad machine file fails at load.
+    const double leafTransmission = machine.getGeometry().leafTransmission;
+    if (std::isnan(leafTransmission) || std::isinf(leafTransmission) ||
+        leafTransmission < 0.0 || leafTransmission >= 1.0) {
+        throw std::runtime_error("MachineLoader: invalid MLC.leaf_transmission value in " + filePath +
+            " (must be finite and in [0, 1), e.g. 0.018 for 1.8 % primary transmission at 6 MV)");
     }
 
     Logger::info("Machine '" + machine.getName() + "' loaded successfully (" +

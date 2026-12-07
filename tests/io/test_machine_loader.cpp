@@ -2,7 +2,10 @@
 #include "io/MachineLoader.hpp"
 #include "core/Machine.hpp"
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
+#include <string>
 
 #ifndef OPTIRAD_DATA_DIR
 #define OPTIRAD_DATA_DIR "."
@@ -149,6 +152,70 @@ TEST_F(MachineLoaderTest, ThrowsOnBadPath) {
         MachineLoader::loadFromFile("/nonexistent/path/machine.json"),
         std::runtime_error
     );
+}
+
+// ============================================================================
+// MLC.leaf_transmission validation (the gate that protects the VMAT deliverable-dose model)
+// ============================================================================
+
+namespace {
+
+// Minimal generic machine file whose only interesting key is MLC.leaf_transmission.
+std::string writeTransmissionMachine(const std::string& name, const std::string& transmissionJson) {
+    const auto path = std::filesystem::temp_directory_path() / ("optirad_test_" + name + ".json");
+    std::ofstream file(path);
+    file << R"({"meta":{"name":")" << name << R"(","radiationMode":"photons","SAD":1000.0,"SCD":500.0,)"
+            R"("machineType":"Generic"},)"
+            R"("MLC":{"type":"TestMLC","num_leaves":4,"leaf_width_mm":[5.0],"num_inner_pairs":2,)"
+            R"("leaf_transmission":)" << transmissionJson << "}}";
+    file.close();
+    return path.string();
+}
+
+} // namespace
+
+TEST_F(MachineLoaderTest, LeafTransmissionInRangeLoads) {
+    const auto path = writeTransmissionMachine("trans_ok", "0.018");
+    Machine machine = MachineLoader::loadFromFile(path);
+    EXPECT_DOUBLE_EQ(machine.getGeometry().leafTransmission, 0.018);
+    std::filesystem::remove(path);
+}
+
+TEST_F(MachineLoaderTest, LeafTransmissionRejectsOutOfRangeWithFileName) {
+    for (const char* bad : {"1.0", "1.5", "-0.001", "-1.0"}) {
+        SCOPED_TRACE(bad);
+        const auto path = writeTransmissionMachine("trans_bad", bad);
+        try {
+            EXPECT_THROW(MachineLoader::loadFromFile(path), std::runtime_error);
+        } catch (...) {}
+        // The message must name the file and the key so a bad machine file is diagnosable.
+        try {
+            MachineLoader::loadFromFile(path);
+            FAIL() << "expected a throw for leaf_transmission=" << bad;
+        } catch (const std::exception& e) {
+            const std::string what = e.what();
+            EXPECT_NE(what.find("leaf_transmission"), std::string::npos) << what;
+            EXPECT_NE(what.find(path), std::string::npos) << what;
+        }
+        std::filesystem::remove(path);
+    }
+}
+
+// Strict JSON rejects NaN/Infinity literals at parse time; the loader's finite checks are the second
+// line of defence for programmatically built JSON. The parse error still fails the load with the file name.
+TEST_F(MachineLoaderTest, LeafTransmissionNaNLiteralFailsTheLoad) {
+    const auto path = writeTransmissionMachine("trans_nan", "NaN");
+    EXPECT_THROW(MachineLoader::loadFromFile(path), std::runtime_error);
+    std::filesystem::remove(path);
+}
+
+TEST_F(MachineLoaderTest, MissingLeafTransmissionMeansZero) {
+    const auto path = std::filesystem::temp_directory_path() / "optirad_test_trans_absent.json";
+    std::ofstream(path) << R"({"meta":{"name":"Absent","radiationMode":"photons","SAD":1000.0,"SCD":500.0},)"
+                          R"("MLC":{"type":"TestMLC","num_leaves":4,"leaf_width_mm":[5.0],"num_inner_pairs":2}})";
+    Machine machine = MachineLoader::loadFromFile(path.string());
+    EXPECT_DOUBLE_EQ(machine.getGeometry().leafTransmission, 0.0);
+    std::filesystem::remove(path);
 }
 
 // ============================================================================

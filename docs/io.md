@@ -214,6 +214,20 @@ The loader auto-detects the machine type based on the file system layout:
 }
 ```
 
+#### MLC section
+
+Both machine schemas carry an optional `"MLC"` object (`num_leaves`, `leaf_width_mm`,
+`num_inner_pairs`, `max_travel_mm`, `interdigitation`, `leaf_position_resolution_mm`,
+`tongue_and_groove_width_mm`, `leaf_tip_radius_mm`, `leaf_transmission`). `leaf_transmission` is the
+**primary** photon transmission fraction through closed leaf material at the beam energy
+(0.018 = 1.8 % for 6 MV Varian dual-stack MLCs); it is applied by **both** delivery modes — the VMAT
+deliverable-dose model as `T + f (1 - T)` on each bixel's geometric open fraction f, and the SMLC one as
+`T * MU_beam + (1 - T) * w_del` on the sequenced weight (see [Sequencing Module](sequencing.md)).
+It is *not* an interleaf-leakage term — leakage and tongue-and-groove shielding are not modelled —
+and a missing key means 0 (perfect blocking). The loader rejects a value that is not finite or outside
+[0, 1) (JSON accepts `NaN`/`Infinity` literals, whose range comparisons are all false) with an error
+naming the machine file.
+
 #### Phase-Space Machine Layout
 
 ```

@@ -8,7 +8,8 @@ namespace optirad {
 
 std::vector<double> ApertureFluence::bixelOpenFractions(const Beam& beam,
                                                         const Aperture& aperture,
-                                                        const std::vector<double>& zBounds) {
+                                                        const std::vector<double>& zBounds,
+                                                        double leafTransmission) {
     const size_t numRays = beam.getNumOfRays();
     std::vector<double> open(numRays, 0.0);
 
@@ -31,7 +32,10 @@ std::vector<double> ApertureFluence::bixelOpenFractions(const Beam& beam,
             if (overlapX <= 0.0) continue;
             fraction += (overlapZ / bw) * (overlapX / bw);
         }
-        open[r] = std::min(1.0, fraction);
+        const double geometric = std::min(1.0, fraction);
+        // f + (1 - f) * T is algebraically T + f * (1 - T) but exact at both endpoints: f = 1 gives 1.0 and
+        // f = 0 gives T without rounding; T = 0 leaves the geometric fraction bitwise unchanged.
+        open[r] = leafTransmission > 0.0 ? geometric + (1.0 - geometric) * leafTransmission : geometric;
     }
     return open;
 }
@@ -88,7 +92,8 @@ std::vector<double> ApertureFluence::integratedOpenFractions(const Beam& beam,
                                                              const Aperture* previous,
                                                              const Aperture& current,
                                                              const Aperture* next,
-                                                             const std::vector<double>& zBounds) {
+                                                             const std::vector<double>& zBounds,
+                                                             double leafTransmission) {
     const size_t numRays = beam.getNumOfRays();
     std::vector<double> open(numRays, 0.0);
     const size_t pairs = std::min(current.bankA.size(), current.bankB.size());
@@ -97,7 +102,7 @@ std::vector<double> ApertureFluence::integratedOpenFractions(const Beam& beam,
     const Aperture& after = next ? *next : current;
     if (before.bankA.size() < pairs || before.bankB.size() < pairs ||
         after.bankA.size() < pairs || after.bankB.size() < pairs)
-        return bixelOpenFractions(beam, current, zBounds);
+        return bixelOpenFractions(beam, current, zBounds, leafTransmission);
 
     const double bw = beam.getBixelWidth();
     const double half = 0.5 * bw;
@@ -119,7 +124,8 @@ std::vector<double> ApertureFluence::integratedOpenFractions(const Beam& beam,
                                          integrateOverlap(x0, x1, a, aAfter, b, bAfter, nullptr));
             fraction += (overlapZ / bw) * (motion / bw);
         }
-        open[r] = std::min(1.0, fraction);
+        const double geometric = std::min(1.0, fraction);
+        open[r] = leafTransmission > 0.0 ? geometric + (1.0 - geometric) * leafTransmission : geometric;
     }
     return open;
 }
@@ -132,7 +138,11 @@ void ApertureFluence::accumulateIntegratedTipGradient(const Beam& beam,
                                                       const std::vector<double>& rayWeight,
                                                       Aperture* gradPrevious,
                                                       Aperture& gradCurrent,
-                                                      Aperture* gradNext) {
+                                                      Aperture* gradNext,
+                                                      double leafTransmission) {
+    // d(T + f * (1 - T)) / d(tip) = (1 - T) * d f / d(tip): the transmission-aware gradient is the
+    // geometric one scaled by (1 - T).
+    const double transmissionScale = leafTransmission > 0.0 ? 1.0 - leafTransmission : 1.0;
     const size_t pairs = std::min(current.bankA.size(), current.bankB.size());
     if (pairs == 0 || zBounds.size() < pairs + 1) return;
     const Aperture& before = previous ? *previous : current;
@@ -155,7 +165,7 @@ void ApertureFluence::accumulateIntegratedTipGradient(const Beam& beam,
         for (; pair < pairs && zBounds[pair] < z1; ++pair) {
             const double overlapZ = std::min(z1, zBounds[pair + 1]) - std::max(z0, zBounds[pair]);
             if (overlapZ <= 0.0) continue;
-            const double scale = weight * 0.5 * overlapZ / (bw * bw);
+            const double scale = weight * 0.5 * overlapZ / (bw * bw) * transmissionScale;
             const double a = current.bankA[pair], b = current.bankB[pair];
             const double aBefore = 0.5 * (before.bankA[pair] + a), bBefore = 0.5 * (before.bankB[pair] + b);
             const double aAfter = 0.5 * (after.bankA[pair] + a), bAfter = 0.5 * (after.bankB[pair] + b);

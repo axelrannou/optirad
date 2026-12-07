@@ -71,7 +71,8 @@ public:
         const Stf& stf,
         const IDoseOperator& doseOp,
         const MachineGeometry& mlc,
-        const Grid& doseGrid);
+        const Grid& doseGrid,
+        double leafTransmission = 0.0);   // MachineGeometry::leafTransmission
 };
 ```
 
@@ -112,6 +113,78 @@ VMAT plans are always optimized with progressive-resolution DAO, the approach of
 2. **Leaf positions and MU are optimized directly** against the dose objectives and the NTO with a bounded L-BFGS (`refineLeaves`), using an exact-gradient matrix-free dose model with integrated leaf motion (`integrateLeafMotion`, `--no-icm` to disable).
 3. **Control points are inserted by interpolation** (`ArcSequencer::resample`: tips linear in the arc angle, MU per degree linear) and the optimization continues. Spacings halve until the plan's control point spacing (e.g. 16, 8, 4, 2 deg). Coarse levels allow large coordinated leaf moves; the finest level (twice the iterations) polishes.
 4. `ArcSequencer::computeTiming` derives gantry speed, dose rate and leaf speed from the machine constraints and reports slowed control points.
+
+**Leaf transmission — both delivery modes model it.** Both paths attenuate the primary fluence through
+closed leaf material with `MachineGeometry::leafTransmission` T (loaded from the machine JSON key
+`MLC.leaf_transmission`, validated finite and in [0, 1) at load by `MachineLoader` and again where it is
+used). A machine JSON without the key (or T = 0) reproduces the pre-transmission results **bitwise** in
+both modes. Interleaf leakage and tongue-and-groove shielding are **not** modelled in either mode.
+
+*VMAT.* The deliverable open fraction of a bixel with geometric open fraction f in [0, 1] becomes
+`T + f (1 - T)` — a fully closed bixel passes exactly T, a fully open one passes 1, linear in between
+(the standard primary-transmission model; `ApertureFluence::bixelOpenFractions` /
+`integratedOpenFractions`). The integrated path applies it to the time-averaged geometric fraction, and
+both tip-gradient paths scale by `d(T + f(1-T))/d(tip) = (1-T)·df/d(tip)`, so DAO gradients stay
+consistent with the forward model. Because DAO optimizes against this model, a nonzero T changes
+optimization results (the optimizer knows blocking leaks); plans from machines with a nonzero T are
+numerically different from pre-transmission builds and require clinical validation before use.
+
+*SMLC / step-and-shoot.* `DeliverableDoseCalculator` reconstructs the deliverable weight `w_del` from the
+quantized fluence (matRad: `w_del = D0 / numLevels × calFac`), which already encodes the aperture-**open**
+part of the fluence; no per-bixel open fraction exists on this path. Summing the VMAT model over the
+beam's segments instead (f is 0 or 1 per segment, `mu_j` the segment MU) gives
+
+```text
+w_eff = T · MU_beam + (1 − T) · w_del        with  MU_beam = Σ_j mu_j  of that beam
+```
+
+which is `T + f (1 − T)` multiplied by the fluence incident on the MLC. That incident fluence is the
+**beam's total MU at every bixel** — the beam sweeps the whole grid and the leaves block it — *not* the
+per-bixel optimized weight; using the optimized weight here would miss the leakage almost entirely
+(a shielded bixel has `w_del ≈ 0` *and* a small optimized weight, so the blocked fluence would look
+nearly zero). `MU_beam` is summed from the sequenced segments inside the calculator, not taken from
+`LeafSequenceResult::totalMU`, so a stale total cannot invent a floor; a beam with quantized fluence but
+no segment MU is left unattenuated with a warning rather than scaled down. Endpoints match the VMAT path:
+a fully shielded bixel (`w_del = 0`) gets the floor `T · MU_beam`, a bixel open in every segment
+(`w_del = MU_beam`) is unchanged, and because `w_del ≤ MU_beam` holds for sequencer output (the quantized
+fluence sums the level weights of the segments open at that bixel, a subset of the segments' total),
+transmission only ever *raises* the deliverable dose. A hand-built input that violates `w_del ≤ MU_beam`
+would make the model lower that bixel, so the calculator keeps `max(model, w_del)` and warns once per beam
+rather than silently reduce a deliverable dose. `compute`
+throws if T is not finite and in [0, 1), and logs the active T (as the VMAT path does, including T = 0).
+Nothing differentiates this dose (step-and-shoot sequencing is not part of a gradient — see below), so no
+`(1 − T)` gradient term is needed; a future gradient consumer must scale the `w_del` term by `(1 − T)`
+and the `T · MU_beam` term by its own derivative. The sequencer and the optimizer are unchanged, so the
+SMLC *objective* value is untouched: only the reported deliverable dose (and its DVH statistics) rises —
+by `T · (MU_beam − w_del)` per bixel, i.e. up to `T · MU_beam` where the beam is fully shielded, which is
+a *relative* increase well above T for low-dose structures.
+
+Measured on JOHN_DOE SMLC (9 beams, 135 segments, 121.1 MU, `--threads 1`) with the machine's
+T = 0.018 versus a copy of the same machine file with `leaf_transmission: 0.0` — the optimizer, the leaf
+sequence and the MU are **identical** in the two runs, so only the deliverable-dose model differs. Two
+independent runs of that comparison agree on: final objective unchanged; deliverable dose max up by
+about **+1 %**; and across 51 structures **44 mean doses rise, 7 hold, 0 fall** — about +1 % in the PTV
+and up to roughly +5 % mean in the low-dose OARs (Mandibule, ATM, cochlea: 0.1–15 Gy structures, where
+shielding leakage dominates), exactly the expected direction. Several shielded structures also show a
+**decrease in dose standard deviation** while their means hold or rise: the leakage floor lifts a
+shielded structure's cold voxels proportionally more than its hot ones, flattening the distribution.
+That is physics-correct, not a numerical artefact, but it does mean a transmission-aware deliverable dose
+reports a slightly *more homogeneous* (and higher) shielded-structure dose than a T = 0 one. Because the
+floor is only ever added, reported OAR/shielded-structure doses go **up**, never down: the change is
+conservative for the deliverable-dose estimate and requires clinical validation before use.
+
+**No gradient consumer on the SMLC path.** `DeliverableDoseCalculator::compute` is called once, from
+`LeafSequencingPipeline`, after `LeafSequencer::sequenceBeam` produced the levels and segments; the
+returned dose feeds `PlanAnalysis::computeStats`, the BEV/dose views and the export, and its weights are
+never differentiated (`LeafSequencer` is a greedy level-extraction, and the fluence optimizer works on
+the *optimized* fluence through the dose operator, not on the deliverable one). The `(1 − T)` gradient
+scaling therefore applies to the VMAT/DAO tip gradients only.
+
+**MU semantics are unchanged by transmission.** `LeafSequencer` sums the *segment* weights into
+`totalMU` (and the pipeline into `result.totalMU`), which is the open-fluence MU the machine is asked to
+deliver; the transmission floor is added to the deliverable **dose**, not to the MU, because the linac
+delivers the same monitor units whether or not the leaves leak. Reported MU, delivery time and the
+exported RT Plan are therefore identical with and without a nonzero T.
 
 **MU units.** Control point `mu` is a bixel weight for the whole course (the objectives are in total course dose). The machine's dose-rate limits (MU/s per fraction) are converted with the matRad calibration of the photon base data, 1 weight unit per fraction = 100 MU × (SAD / 1000 mm)², i.e. `Plan::machineMuPerWeight()` (also `ArcPipeline::machineMuPerWeight(plan)`) = 100 (SAD/1 m)² / fractions (3.33 for 30 fractions at SAD 1000 mm), and `ArcPipeline::deliveryConstraints(plan)` holds the converted limits used by the DAO bounds and the timing. The pipeline logs the total as approximate machine MU per fraction. The upper MU bound of a control point lets the gantry slow down (to the machine minimum gantry speed, or 1/10 of the maximum when the minimum is 0); leaf travel limits keep the full-speed time.
 

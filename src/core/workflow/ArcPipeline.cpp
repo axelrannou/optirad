@@ -81,6 +81,14 @@ void refineLeaves(ArcPipelineResult& result, const Plan& plan, const PatientData
                  ", control points=" + std::to_string(result.sequence.controlPoints.size()));
     const MachineConstraints limits = ArcPipeline::deliveryConstraints(plan);
     const auto& mlc = plan.getMachine().getGeometry();
+    const double leafTransmission = mlc.leafTransmission;
+    // NaN comparisons are all false: without the finite check a NaN would silently fall back to the
+    // geometric fractions instead of throwing (MachineLoader gates this at load; this is the second line).
+    if (!std::isfinite(leafTransmission) || leafTransmission < 0.0 || leafTransmission >= 1.0)
+        throw std::invalid_argument("ArcPipeline: machine '" + plan.getMachine().getName() +
+            "' leaf transmission (MLC.leaf_transmission) must be finite and in [0, 1)");
+    Logger::info("ArcPipeline: DAO deliverable-dose model uses leaf transmission T=" +
+                 std::to_string(leafTransmission) + " (machine '" + plan.getMachine().getName() + "')");
     const double resolution = mlc.leafPositionResolution;
     auto snap = [resolution](double position) {
         return resolution > 0.0 ? std::round(position / resolution) * resolution : position;
@@ -204,7 +212,8 @@ void refineLeaves(ArcPipelineResult& result, const Plan& plan, const PatientData
     double muSmooth = 0.0;   // objective units per MU^2, set from config.muSmoothing once the MU scale is known
     bool fusedFallbackWarned = false;
     auto evaluate = [&](const ArcSequenceResult& sequence, std::vector<double>* gradient) {
-        const auto weights = ArcPipeline::bixelWeights(*result.controlPointStf, sequence, config.integrateLeafMotion);
+        const auto weights = ArcPipeline::bixelWeights(*result.controlPointStf, sequence,
+                                                       config.integrateLeafMotion, leafTransmission);
         double value = 0.0;
         std::vector<double> unusedGradient;
         if (!supported || !doseOperator.evaluateObjectives(weights, descriptions, value,
@@ -302,8 +311,9 @@ void refineLeaves(ArcPipelineResult& result, const Plan& plan, const PatientData
             const auto* before = neighbour(sequence, index, -1);
             const auto* after = neighbour(sequence, index, 1);
             const auto open = config.integrateLeafMotion ?
-                ApertureFluence::integratedOpenFractions(beam, before, cp.aperture, after, cp.leafPairBoundariesZ) :
-                ApertureFluence::bixelOpenFractions(beam, cp.aperture, cp.leafPairBoundariesZ);
+                ApertureFluence::integratedOpenFractions(beam, before, cp.aperture, after,
+                    cp.leafPairBoundariesZ, leafTransmission) :
+                ApertureFluence::bixelOpenFractions(beam, cp.aperture, cp.leafPairBoundariesZ, leafTransmission);
             const double width = beam.getBixelWidth();
             std::vector<double> rayWeight(beam.getNumOfRays());
             for (size_t ray = 0; ray < beam.getNumOfRays(); ++ray) {
@@ -313,7 +323,7 @@ void refineLeaves(ArcPipelineResult& result, const Plan& plan, const PatientData
             if (config.integrateLeafMotion) {
                 ApertureFluence::accumulateIntegratedTipGradient(beam, before, cp.aperture, after,
                     cp.leafPairBoundariesZ, rayWeight, before ? &direction->controlPoints[index - 1].aperture : nullptr,
-                    delta.aperture, after ? &direction->controlPoints[index + 1].aperture : nullptr);
+                    delta.aperture, after ? &direction->controlPoints[index + 1].aperture : nullptr, leafTransmission);
             } else {
                 for (size_t ray = 0; ray < beam.getNumOfRays(); ++ray) {
                     const auto position = beam.getRay(ray)->getRayPosBev();
@@ -322,7 +332,9 @@ void refineLeaves(ArcPipelineResult& result, const Plan& plan, const PatientData
                     for (size_t pair = 0; pair < cp.aperture.bankA.size(); ++pair) {
                         const double overlap = std::max(0.0, std::min(top, cp.leafPairBoundariesZ[pair + 1]) -
                             std::max(bottom, cp.leafPairBoundariesZ[pair]));
-                        const double scale = rayWeight[ray] * overlap / (width * width);
+                        // d(T + f(1-T))/d(tip) = (1-T) * df/dtip: the static tip gradient carries the same
+                        // transmission scale as accumulateIntegratedTipGradient.
+                        const double scale = rayWeight[ray] * overlap / (width * width) * (1.0 - leafTransmission);
                         const double bankA = cp.aperture.bankA[pair], bankB = cp.aperture.bankB[pair];
                         if (bankA >= left && bankA < right && bankA <= bankB) delta.aperture.bankA[pair] -= scale;
                         if (bankB > left && bankB <= right && bankB >= bankA) delta.aperture.bankB[pair] += scale;
@@ -484,7 +496,8 @@ void refineLeaves(ArcPipelineResult& result, const Plan& plan, const PatientData
             }
         }
         auto breakdown = computeOptimizationBreakdown(objectives.ptrs, doseOperator.computeDose(
-            ArcPipeline::bixelWeights(*result.controlPointStf, sequence, config.integrateLeafMotion)),
+            ArcPipeline::bixelWeights(*result.controlPointStf, sequence, config.integrateLeafMotion,
+                                      leafTransmission)),
             {{"MU smoothing", smoothing}, {"Total MU", muLambda * mu},
              {"Leaf order", orderPenalty}, {"Leaf speed", speedPenalty}});
         if (terminal) logOptimizationBreakdown(context, breakdown);
@@ -695,11 +708,13 @@ std::shared_ptr<FluenceDoseModel> buildStageModel(const ArcPipelineResult& stage
 
 // Dose is linear in MU, so one dose calculation gives the global MU scale of the seed that minimizes the objectives.
 void calibrateSeedMu(ArcPipelineResult& stage, const FluenceDoseOperator& doseOperator,
-                     const BuiltObjectives& objectives, const ArcOptimizationConfig& config) {
+                     const BuiltObjectives& objectives, const ArcOptimizationConfig& config,
+                     double leafTransmission) {
     Logger::info("DAO seed: calibrating uniform MU against the dose objectives");
     for (auto& cp : stage.sequence.controlPoints) cp.mu = cp.aperture.weight = 1.0;
     const auto unitDose = doseOperator.computeDose(
-        ArcPipeline::bixelWeights(*stage.controlPointStf, stage.sequence, config.integrateLeafMotion));
+        ArcPipeline::bixelWeights(*stage.controlPointStf, stage.sequence, config.integrateLeafMotion,
+                                  leafTransmission));
     auto cost = [&](double scale) {
         std::vector<double> dose(unitDose);
         for (double& value : dose) value *= scale;
@@ -773,7 +788,8 @@ void runProgressive(ArcPipelineResult& result, const Stf& sectorStf,
                                                        patient, grid, &doseOperator);
             if (objectives.ptrs.empty()) throw std::invalid_argument("ArcPipeline: DAO needs at least one objective");
             logObjectiveConfiguration("ArcPipeline", objectives.ptrs);
-            calibrateSeedMu(stage, doseOperator, objectives, config);
+            calibrateSeedMu(stage, doseOperator, objectives, config,
+                            plan.getMachine().getGeometry().leafTransmission);
         }
 
         RefineOptions refine;
@@ -852,9 +868,11 @@ std::shared_ptr<Stf> ArcPipeline::buildControlPointStf(const Plan& plan,
 }
 
 std::vector<double> ArcPipeline::bixelWeights(const Stf& cpStf, const ArcSequenceResult& sequence,
-                                              bool integrateLeafMotion) {
+                                              bool integrateLeafMotion, double leafTransmission) {
     if (cpStf.getCount() != sequence.controlPoints.size())
         throw std::invalid_argument("ArcPipeline::bixelWeights: STF and control point counts differ");
+    if (!std::isfinite(leafTransmission) || leafTransmission < 0.0 || leafTransmission >= 1.0)
+        throw std::invalid_argument("ArcPipeline::bixelWeights: leaf transmission must be finite and in [0, 1)");
 
     std::vector<double> weights(cpStf.getTotalNumOfBixels(), 0.0);
     size_t offset = 0;
@@ -864,8 +882,8 @@ std::vector<double> ArcPipeline::bixelWeights(const Stf& cpStf, const ArcSequenc
         if (cp.mu > 0.0) {
             const auto open = integrateLeafMotion ?
                 ApertureFluence::integratedOpenFractions(beam, neighbour(sequence, j, -1), cp.aperture,
-                    neighbour(sequence, j, 1), cp.leafPairBoundariesZ) :
-                ApertureFluence::bixelOpenFractions(beam, cp.aperture, cp.leafPairBoundariesZ);
+                    neighbour(sequence, j, 1), cp.leafPairBoundariesZ, leafTransmission) :
+                ApertureFluence::bixelOpenFractions(beam, cp.aperture, cp.leafPairBoundariesZ, leafTransmission);
             for (size_t r = 0; r < open.size(); ++r) weights[offset + r] = open[r] * cp.mu;
         }
         offset += beam.getTotalNumOfBixels();
@@ -927,8 +945,11 @@ void ArcPipeline::computeDeliveredDose(ArcPipelineResult& result,
     engineOptions.requireGpuRayTracing = true;
 
     say("computing delivered dose");
+    const double leafTransmission = plan.getMachine().getGeometry().leafTransmission;
+    Logger::info("ArcPipeline: delivered dose uses leaf transmission T=" +
+                 std::to_string(leafTransmission) + " (machine '" + plan.getMachine().getName() + "')");
     const std::vector<double> weights = bixelWeights(*result.controlPointStf, result.sequence,
-                                                     config.integrateLeafMotion);
+                                                     config.integrateLeafMotion, leafTransmission);
     // Domain-covered fluence model over the external body: the delivered dose is the device-side
     // gather of the same per-beam depth tracing, not a direct ray re-trace of the full cube.
     result.dose = computeDomainCoveredFinalDose(

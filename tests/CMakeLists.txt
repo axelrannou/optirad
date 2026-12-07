@@ -361,3 +361,17 @@ add_executable(test_mlc_geometry
 target_include_directories(test_mlc_geometry PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_mlc_geometry PRIVATE optirad_sequencing GTest::gtest GTest::gtest_main)
 add_test(NAME MlcGeometryTest COMMAND test_mlc_geometry)
+
+add_executable(test_aperture_fluence
+    sequencing/test_aperture_fluence.cpp
+)
+target_include_directories(test_aperture_fluence PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_aperture_fluence PRIVATE optirad_sequencing GTest::gtest GTest::gtest_main)
+add_test(NAME ApertureFluenceTransmissionTest COMMAND test_aperture_fluence)
+
+add_executable(test_deliverable_dose_transmission
+    sequencing/test_deliverable_dose_transmission.cpp
+)
+target_include_directories(test_deliverable_dose_transmission PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_deliverable_dose_transmission PRIVATE optirad_sequencing GTest::gtest GTest::gtest_main)
+add_test(NAME DeliverableDoseTransmissionTest COMMAND test_deliverable_dose_transmission)

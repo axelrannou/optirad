@@ -16,8 +16,10 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <sstream>
+#include <stdexcept>
 
 namespace optirad::tests {
 
@@ -785,8 +787,11 @@ TEST(ArcPipelineTest, DeliveredDoseHonorsTheBackend) {
                 << deliveredLog;
 
             PencilBeamEngine referenceEngine;
+            // The reference must use the machine's leaf transmission: `result.dose` was built by
+            // computeDeliveredDose with it, so comparing against T = 0 weights would inject the whole
+            // primary-transmission bias into the "same engine math" residual.
             const auto finalWeights = ArcPipeline::bixelWeights(*result.controlPointStf, result.sequence,
-                config.integrateLeafMotion);
+                config.integrateLeafMotion, f.built.plan->getMachine().getGeometry().leafTransmission);
             const auto reference = referenceEngine.calculateDoseDirect(*f.built.plan, *result.controlPointStf,
                 *f.patient, grid, finalWeights);
             const double peak = reference.getMax();
@@ -812,6 +817,153 @@ TEST(ArcPipelineTest, DeliveredDoseHonorsTheBackend) {
             EXPECT_LT(p99, 0.01 * peak) << "p99 deviation " << 100.0 * p99 / peak << " % of peak";
         }
     }
+}
+
+// ============================================================================
+// Leaf transmission in the deliverable-dose plumbing (ArcPipeline level)
+// ============================================================================
+
+namespace {
+
+/// A small fixed control-point sequence with its own bixel grid: no dose engine needed, so the
+/// bixelWeights checks below run in microseconds.
+struct WeightsFixture {
+    Stf cpStf;
+    ArcSequenceResult sequence;
+
+    explicit WeightsFixture(int count = 6, int cols = 9, int rows = 5, double bw = 5.0) {
+        const std::vector<double> z = { -12.5, -10.0, -5.0, 0.0, 5.0, 12.5 };   // 5 pairs, non-uniform
+        for (int j = 0; j < count; ++j) {
+            Beam beam = makeBeam(cols, rows, bw);
+            cpStf.addBeam(beam);
+
+            DeliveredControlPoint cp;
+            cp.leafPairBoundariesZ = z;
+            cp.aperture.bankA.assign(5, 0.0);
+            cp.aperture.bankB.assign(5, 0.0);
+            for (size_t p = 0; p < 5; ++p) {
+                const double phase = 0.7 * j + 1.3 * p;
+                double a = -14.0 + 6.0 * (1.0 + std::sin(phase));
+                double b = a + 4.0 * (1.0 + std::cos(1.7 * phase));
+                if (p == 0) { a = 0.0; b = 0.0; }        // fully closed pair -> f = 0
+                if (p == 4) { a = -60.0; b = 60.0; }     // fully open pair   -> f = 1
+                cp.aperture.bankA[p] = a;
+                cp.aperture.bankB[p] = b;
+            }
+            cp.mu = 1.0 + 0.25 * j;
+            cp.aperture.weight = cp.mu;
+            sequence.controlPoints.push_back(cp);
+        }
+    }
+};
+
+} // namespace
+
+// The T = 0 default must reproduce the pre-transmission deliverable fluence exactly: this is the
+// regression guard for every machine JSON without a leaf_transmission key.
+TEST(ArcPipelineTest, BixelWeightsWithZeroTransmissionReproduceTheGeometricFluenceBitwise) {
+    WeightsFixture f;
+    for (const bool icm : {true, false}) {
+        SCOPED_TRACE(icm ? "integrated leaf motion" : "static apertures");
+        const auto geometric = ArcPipeline::bixelWeights(f.cpStf, f.sequence, icm);
+        const auto zero = ArcPipeline::bixelWeights(f.cpStf, f.sequence, icm, 0.0);
+        ASSERT_EQ(geometric.size(), zero.size());
+        ASSERT_FALSE(geometric.empty());
+        for (size_t r = 0; r < geometric.size(); ++r) EXPECT_EQ(geometric[r], zero[r]);
+    }
+}
+
+// With a nonzero T the deliverable fluence follows T + f (1 - T) per bixel: never below the geometric
+// value, never above MU, and exactly MU where the bixel is fully open.
+TEST(ArcPipelineTest, BixelWeightsApplyLeafTransmissionToTheDeliverableFluence) {
+    WeightsFixture f;
+    const double T = 0.018;
+    for (const bool icm : {true, false}) {
+        SCOPED_TRACE(icm ? "integrated leaf motion" : "static apertures");
+        const auto zero = ArcPipeline::bixelWeights(f.cpStf, f.sequence, icm, 0.0);
+        const auto withT = ArcPipeline::bixelWeights(f.cpStf, f.sequence, icm, T);
+        ASSERT_EQ(zero.size(), withT.size());
+        int saturated = 0, lifted = 0;
+        for (size_t r = 0; r < withT.size(); ++r) {
+            const double mu = f.sequence.controlPoints[r / (f.cpStf.getBeam(0)->getTotalNumOfBixels())].mu;
+            EXPECT_GE(withT[r], zero[r]) << "bixel " << r;
+            EXPECT_LE(withT[r], mu + 1e-12) << "bixel " << r;
+            EXPECT_GE(withT[r], T * mu - 1e-12) << "bixel " << r;
+            if (zero[r] == mu) { EXPECT_DOUBLE_EQ(withT[r], mu); ++saturated; }
+            else if (zero[r] > 0.0) {
+                // open = T + f (1 - T) scaled by MU, with f = zero[r] / MU.
+                EXPECT_NEAR(withT[r], mu * (T + (zero[r] / mu) * (1.0 - T)), 1e-12) << "bixel " << r;
+                EXPECT_GT(withT[r], zero[r]) << "a partially open bixel must gain transmission fluence";
+                ++lifted;
+            }
+        }
+        EXPECT_GT(saturated, 0) << "the fixture must contain fully open bixels";
+        EXPECT_GT(lifted, 0) << "the fixture must contain partially open bixels";
+    }
+}
+
+// The range contract of the new parameter: a machine value outside [0, 1) is a configuration error and
+// must be reported, not silently turned into negative or > 100 % fluence.
+TEST(ArcPipelineTest, BixelWeightsRejectLeafTransmissionOutsideTheUnitRange) {
+    WeightsFixture f;
+    for (const double bad : {1.0, 1.5, 2.0, -0.001, -1.0,
+                             std::numeric_limits<double>::infinity(),
+                             -std::numeric_limits<double>::infinity()}) {
+        SCOPED_TRACE(bad);
+        EXPECT_THROW(ArcPipeline::bixelWeights(f.cpStf, f.sequence, true, bad), std::invalid_argument);
+        EXPECT_THROW(ArcPipeline::bixelWeights(f.cpStf, f.sequence, false, bad), std::invalid_argument);
+    }
+    // The accepted edges really are accepted.
+    EXPECT_NO_THROW(ArcPipeline::bixelWeights(f.cpStf, f.sequence, true, 0.0));
+    EXPECT_NO_THROW(ArcPipeline::bixelWeights(f.cpStf, f.sequence, true, 0.999999));
+}
+
+// End to end: the delivered dose of a fixed sequence must actually carry the transmission term (the
+// plumbing from the machine JSON to computeDeliveredDose), stay non-negative, and grow with T.
+TEST(ArcPipelineTest, DeliveredDoseCarriesTheMachineLeafTransmission) {
+    ArcFixture f;
+    const Grid grid = Grid::createDoseGrid(f.patient->getGrid(), {5.0, 5.0, 5.0});
+    ArcOptimizationConfig config;
+    config.computeBackend = DoseComputeBackend::Auto;
+    config.base.targetDose = 60.0;
+    config.base.nto.enabled = false;
+
+    auto deliveredWith = [&](double T) {
+        Plan plan = *f.built.plan;
+        Machine machine = plan.getMachine();
+        MachineGeometry geometry = machine.getGeometry();
+        geometry.leafTransmission = T;
+        machine.setGeometry(geometry);
+        plan.setMachine(machine);
+        auto seq = ArcSequencer::conformalSeed(*f.built.stf, plan.getVmatSettings(), machine);
+        // The conformal seed opens every pair over the whole target projection (f = 1), where
+        // T + f(1 - T) = 1 and transmission is invisible. Halve each opening so the apertures really
+        // block fluence and the transmission floor has somewhere to show up.
+        for (auto& cp : seq.controlPoints) {
+            for (size_t p = 0; p < cp.aperture.bankA.size(); ++p) {
+                const double mid = 0.5 * (cp.aperture.bankA[p] + cp.aperture.bankB[p]);
+                const double halfWidth = 0.25 * (cp.aperture.bankB[p] - cp.aperture.bankA[p]);
+                cp.aperture.bankA[p] = mid - halfWidth;
+                cp.aperture.bankB[p] = mid + halfWidth;
+            }
+        }
+        testing::internal::CaptureStdout();
+        const auto r = ArcPipeline::computeSequenceDose(seq, plan, *f.patient, grid, config);
+        testing::internal::GetCapturedStdout();
+        EXPECT_NE(r.dose, nullptr);
+        return r.dose;
+    };
+
+    const auto zero = deliveredWith(0.0);
+    const auto leaky = deliveredWith(0.018);
+    ASSERT_EQ(zero->size(), leaky->size());
+    int strictlyHigher = 0;
+    for (size_t v = 0; v < leaky->size(); ++v) {
+        EXPECT_GE(leaky->data()[v], -1e-12) << "voxel " << v;             // dose stays non-negative
+        EXPECT_GE(leaky->data()[v], zero->data()[v] - 1e-9) << "voxel " << v;  // more fluence, more dose
+        if (leaky->data()[v] > zero->data()[v] + 1e-9) ++strictlyHigher;
+    }
+    EXPECT_GT(strictlyHigher, 0) << "a nonzero leaf transmission must raise the delivered dose somewhere";
 }
 
 } // namespace optirad::tests

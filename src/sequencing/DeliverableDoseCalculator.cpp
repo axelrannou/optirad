@@ -1,7 +1,10 @@
 #include "DeliverableDoseCalculator.hpp"
 #include "core/FluenceMap.hpp"
+#include "utils/Logger.hpp"
+
 #include <cmath>
 #include <algorithm>
+#include <stdexcept>
 
 namespace optirad {
 
@@ -10,7 +13,18 @@ DeliverableDoseResult DeliverableDoseCalculator::compute(
     const Stf& stf,
     const IDoseOperator& dij,
     const MachineGeometry& mlc,
-    const Grid& doseGrid) {
+    const Grid& doseGrid,
+    double leafTransmission) {
+
+    // NaN comparisons are all false: without the finite check a NaN would silently propagate into the
+    // weights. MachineLoader gates machine files at load; this is the second line (same as ArcPipeline).
+    if (!std::isfinite(leafTransmission) || leafTransmission < 0.0 || leafTransmission >= 1.0)
+        throw std::invalid_argument("DeliverableDoseCalculator: leaf transmission must be finite and in [0, 1), got " +
+                                    std::to_string(leafTransmission));
+    // Logged unconditionally, as the VMAT path does: "T = 0" in the log is useful provenance for a plan
+    // whose deliverable dose ignored transmission.
+    Logger::info("DeliverableDoseCalculator: SMLC deliverable dose uses leaf transmission T=" +
+                 std::to_string(leafTransmission) + " (machine leaf_transmission)");
 
     DeliverableDoseResult result;
     size_t totalBixels = dij.getNumBixels();
@@ -36,6 +50,27 @@ DeliverableDoseResult DeliverableDoseCalculator::compute(
         double calFac = seqResult.calFac;
         int numLevels = seqResult.numLevels;
         if (numLevels <= 0 || calFac <= 0.0) continue;
+
+        // Fluence incident on the MLC at every bixel of this beam: the sum of the delivered segment
+        // weights. Derived from the segments themselves (the same data the quantized fluence was
+        // filtered through) rather than LeafSequenceResult::totalMU, so an unset or stale total cannot
+        // invent a leakage floor.
+        double beamTotalMU = 0.0;
+        for (const auto& seg : seqResult.segments) beamTotalMU += seg.weight;
+        // Quantized fluence without segments (a hand-built or partially filled result): the incident
+        // fluence is unknown, and applying the model with MU = 0 would *reduce* the weights. Skip the
+        // transmission for that beam rather than invent a floor or silently lower the dose.
+        const bool applyTransmission = leafTransmission > 0.0 && beamTotalMU > 0.0;
+        if (!applyTransmission && leafTransmission > 0.0 && beamTotalMU <= 0.0 &&
+            std::any_of(seqResult.quantizedFluence.begin(), seqResult.quantizedFluence.end(),
+                        [](int level) { return level != 0; })) {
+            Logger::warn("DeliverableDoseCalculator: beam " + std::to_string(bi) +
+                         " has quantized fluence but no segment MU; leaf transmission not applied to it");
+        }
+
+        // Set when a bixel's reconstructed weight exceeds the beam's total MU, which the model cannot
+        // handle without lowering that bixel (see the guard in the ray loop). Warn once per beam.
+        bool overshootWarned = false;
 
         // Reconstruct the fluence map grid parameters from ray positions
         double xMin = 1e30, zMin = 1e30;
@@ -65,9 +100,37 @@ DeliverableDoseResult DeliverableDoseCalculator::compute(
             double deliverableWeight = static_cast<double>(D0) / numLevels * calFac;
 
             size_t globalIdx = offset + ri;
-            if (globalIdx < totalBixels) {
-                result.deliverableWeights[globalIdx] = deliverableWeight;
+            if (globalIdx >= totalBixels) continue;
+
+            // Primary transmission. Summing the VMAT model T + f (1 - T) over the segments of this beam
+            // (f is 0 or 1 per segment, mu_j the segment MU) gives
+            //     w_eff = T * sum_j mu_j + (1 - T) * sum_j f_j * mu_j = T * MU_beam + (1 - T) * w_del
+            // The fluence incident on the MLC is the beam's total MU at *every* bixel — the beam passes
+            // over the whole grid and the leaves block it — so a fully shielded bixel (w_del = 0) still
+            // receives T * MU_beam, the leakage floor this model exists to add. MU_beam is the sum of the
+            // segment weights. Written to leave the T = 0 case bitwise identical.
+            //
+            // For sequencer output w_del <= MU_beam holds by construction (w_del sums the level weights of
+            // the segments open at that bixel), so the model only ever raises the weight. A hand-built or
+            // truncated input can break that (e.g. D0 = numLevels with a short segment list), where the
+            // model would *lower* the bixel; keep the larger of the two and warn once per beam rather than
+            // silently reduce a deliverable dose.
+            if (applyTransmission) {
+                const double transmitted = leafTransmission * beamTotalMU +
+                                           (1.0 - leafTransmission) * deliverableWeight;
+                if (transmitted < deliverableWeight) {
+                    if (!overshootWarned) {
+                        Logger::warn("DeliverableDoseCalculator: beam " + std::to_string(bi) +
+                                     " has a bixel weight above its total segment MU (" +
+                                     std::to_string(deliverableWeight) + " > " + std::to_string(beamTotalMU) +
+                                     "); leaf transmission would lower it, keeping the larger weight");
+                        overshootWarned = true;
+                    }
+                } else {
+                    deliverableWeight = transmitted;
+                }
             }
+            result.deliverableWeights[globalIdx] = deliverableWeight;
         }
     }
 
