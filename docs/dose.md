@@ -420,6 +420,21 @@ class PlanAnalysis {
 | **CI** | $\frac{V_{\text{target receiving } \geq \text{Rx}}}{V_{\text{target}}}$ | Conformity Index (ideal = 1.0) |
 | **HI** | $\frac{D_2 - D_{98}}{D_{50}}$ | Homogeneity Index (ideal = 0.0) |
 
+> **CI is sensitive to the dose algorithm.** CI counts voxels at or above the prescription
+> isodose, so it is a hard threshold on a quantity that carries discretisation error. Switching
+> the final/deliverable dose from a direct ray re-trace to the matrix-free gather (see
+> [Matrix-free fluence dose](#matrix-free-fluence-dose)) shifted CI by ~0.06 on a 4-field
+> JOHN_DOE plan (PTV 0.673 → 0.615) while the dose itself agreed to 100 % at 3 %/2 mm gamma:
+> the gather's small high-dose bias (≈ −0.09 % of peak) moves borderline voxels below the
+> prescription line. This is inherent to a threshold metric, not a defect.
+>
+> **Decision:** the matrix-free gather dose is the single canonical dose for all reported
+> indices — there is no second algorithm to compare against, and CI/HI are reported as-is.
+> Compare CI only between plans evaluated on the same dose path, and prefer DVH metrics
+> (D95/D2, VxGy), which are quantile-based and far less threshold-sensitive, when judging
+> plans across algorithm or fluence-pixel-resolution changes. Reducing the fluence pixel size
+> (`fluencePixelMm`, default 1.5 mm) shrinks the effect.
+
 ## Mathematical Tools
 
 ### FFT2D
