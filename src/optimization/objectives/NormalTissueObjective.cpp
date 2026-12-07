@@ -1,4 +1,5 @@
 #include "NormalTissueObjective.hpp"
+#include "utils/DeterministicSum.hpp"
 #include "utils/Logger.hpp"
 #include <algorithm>
 #include <cmath>
@@ -148,13 +149,14 @@ std::string NormalTissueObjective::describe() const {
 double NormalTissueObjective::compute(const std::vector<double>& dose) const {
     const auto& indices = getActiveIndices();
     if (indices.empty()) return 0.0;
-    double sum = 0.0;
-    #pragma omp parallel for reduction(+:sum)
-    for (long long i = 0; i < static_cast<long long>(indices.size()); ++i) {
-        if (indices[i] >= dose.size()) continue;
-        const double excess = dose[indices[i]] - m_limits[i];
-        if (excess > 0.0) sum += excess * excess;
-    }
+    // Deterministic reduction: the summation order is fixed by the voxel index, not by how the
+    // OpenMP runtime distributes the iterations, so the objective is bit-reproducible.
+    const double sum = deterministicSum(
+        static_cast<long long>(indices.size()), [&](long long i) {
+            if (indices[i] >= dose.size()) return 0.0;
+            const double excess = dose[indices[i]] - m_limits[i];
+            return excess > 0.0 ? excess * excess : 0.0;
+        });
     return m_weight * sum / static_cast<double>(indices.size());
 }
 

@@ -1,5 +1,6 @@
 #include "LBFGSOptimizer.hpp"
 #include "optimization/OptimizationLogging.hpp"
+#include "utils/DeterministicSum.hpp"
 #include "utils/Logger.hpp"
 #include <cmath>
 #include <algorithm>
@@ -382,26 +383,27 @@ double LBFGSOptimizer::computeObjectiveAndGradient(
     
     // ── L2 regularization (Tikhonov: alpha * sum w_i^2) ──
     if (m_l2RegWeight > 0.0) {
-        double l2Obj = 0.0;
-        #pragma omp parallel for reduction(+:l2Obj)
+        #pragma omp parallel for
         for (int i = 0; i < n; ++i) {
-            l2Obj += weights[i] * weights[i];
             grad[i] += 2.0 * m_l2RegWeight * weights[i];
         }
-        objVal += m_l2RegWeight * l2Obj;
+        // Deterministic reduction: the summation order is fixed by the index, not by the OpenMP
+        // schedule, so the objective is bit-reproducible across runs and thread counts.
+        objVal += m_l2RegWeight *
+                  deterministicSum(n, [&](long long i) { return weights[i] * weights[i]; });
     }
     
     // ── L1 regularization (Total MU: beta * sum w_i, w_i >= 0) ──
     if (m_l1RegWeight > 0.0) {
-        double l1Obj = 0.0;
-        #pragma omp parallel for reduction(+:l1Obj)
+        #pragma omp parallel for
         for (int i = 0; i < n; ++i) {
-            l1Obj += weights[i];
             if (weights[i] > 0.0) {
                 grad[i] += m_l1RegWeight;
             }
         }
-        objVal += m_l1RegWeight * l1Obj;
+        // Deterministic reduction: the summation order is fixed by the index, not by the OpenMP
+        // schedule, so the objective is bit-reproducible across runs and thread counts.
+        objVal += m_l1RegWeight * deterministicSum(n, [&](long long i) { return weights[i]; });
     }
     
     return objVal;
@@ -614,15 +616,15 @@ double LBFGSOptimizer::computeProjectedGradNorm(
 }
 
 double LBFGSOptimizer::dot(const std::vector<double>& a, const std::vector<double>& b) {
-    double result = 0.0;
-    int n = static_cast<int>(a.size());
-    
-    #pragma omp parallel for reduction(+:result)
-    for (int i = 0; i < n; ++i) {
-        result += a[i] * b[i];
+    // Deterministic dot product. This is the critical one: dot() gates the curvature test
+    // (sDotY) and the Armijo derivative, so a last-bit difference changes which BFGS pairs are
+    // accepted and which line-search steps are taken, and the whole trajectory diverges. The
+    // fixed block-order summation is invariant to the thread count and the run.
+    if (a.size() != b.size()) {
+        throw std::invalid_argument("LBFGSOptimizer::dot: size mismatch (a=" +
+                                    std::to_string(a.size()) + ", b=" + std::to_string(b.size()) + ")");
     }
-    
-    return result;
+    return detDot(a.data(), b.data(), static_cast<long long>(a.size()));
 }
 
 void LBFGSOptimizer::axpy(double a, const std::vector<double>& x, std::vector<double>& y) {

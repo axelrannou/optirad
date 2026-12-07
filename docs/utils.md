@@ -14,6 +14,7 @@ The utilities module provides cross-cutting utility classes: logging, configurat
 | `Timer.hpp/cpp` | High-resolution timer |
 | `MathUtils.hpp/cpp` | Vec3 math operations |
 | `Interpolation.hpp/cpp` | Linear, bilinear, trilinear interpolation |
+| `DeterministicSum.hpp` | Bit-reproducible parallel summation (header-only) |
 
 ## Classes
 
@@ -136,6 +137,24 @@ namespace Interpolation {
 double v[8] = { /* 8 corner values */ };
 double result = Interpolation::trilinear(v, 0.3, 0.5, 0.7);
 ```
+
+### DeterministicSum
+
+Bit-reproducible parallel summation (header-only). OpenMP's `reduction(+:...)` combines partial
+sums in a schedule-dependent order, so parallel results vary run to run and with the thread
+count. `deterministicSum` splits `[0, count)` into a fixed number of contiguous blocks (a
+function of `count` only, at least 1024 terms per block, capped at 16), each block owned by one
+thread and accumulated in index order, and merges the block sums in block order. Any thread
+count produces the same bits.
+
+```cpp
+// Sum f(i) in a thread-count-invariant order (parallel across blocks when OpenMP is on).
+double s = deterministicSum(n, [&](long long i) { return a[i] * b[i]; });
+double d = detDot(a.data(), b.data(), n);   // convenience wrapper
+```
+
+**Used by:** the L-BFGS `dot` and L1/L2 regularization sums, and the normal tissue objective.
+See [Optimization Module](optimization.md) (Determinism).
 
 ## Related Documentation
 

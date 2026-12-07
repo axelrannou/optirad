@@ -954,7 +954,17 @@ int optimize(const std::vector<std::string>& args, WorkflowState& state) {
 
         std::cout << "\nOptimization " << (result.converged ? "converged" : "reached max iterations")
                   << " in " << result.iterations << " iterations\n"
-                  << "Final objective: " << result.finalObjective << "\n";
+                  << "Final objective: ";
+        // OPTIRAD_FULL_PRECISION=1 (exactly) prints the objective to full precision, which is how
+        // run-to-run bit-reproducibility is verified. Formatting goes through a local stream so
+        // std::scientific/setprecision never leak into the default output or PlanAnalysis::print.
+        {
+            std::ostringstream objOut;
+            if (const char* fp = std::getenv("OPTIRAD_FULL_PRECISION"); fp && fp[0] == '1' && fp[1] == '\0')
+                objOut << std::scientific << std::setprecision(17);
+            objOut << result.finalObjective;
+            std::cout << objOut.str() << "\n";
+        }
 
         PlanAnalysis::print(result.stats);
     } catch (const std::exception& e) {

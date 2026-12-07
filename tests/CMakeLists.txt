@@ -151,6 +151,14 @@ target_include_directories(test_mathutils PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_mathutils PRIVATE optirad_geometry GTest::gtest GTest::gtest_main)
 add_test(NAME MathUtilsTest COMMAND test_mathutils)
 
+add_executable(test_lbfgs_determinism optimization/test_lbfgs_determinism.cpp)
+target_include_directories(test_lbfgs_determinism PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_lbfgs_determinism PRIVATE optirad_optimization GTest::gtest_main)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(test_lbfgs_determinism PRIVATE OpenMP::OpenMP_CXX)
+endif()
+add_test(NAME LbfgsDeterminismTest COMMAND test_lbfgs_determinism)
+
 # ============================================================================
 # LEGACY TEST REGISTRATION (Manual tests)
 # ============================================================================

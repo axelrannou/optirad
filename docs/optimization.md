@@ -213,6 +213,25 @@ class LBFGSOptimizer : public IOptimizer {
 };
 ```
 
+#### Determinism
+
+The optimizer's parallel summations use `utils/DeterministicSum.hpp` (`dot`, the L1 and L2
+regularization sums, and the NTO's `compute`), which fixes the summation order to the data index
+— a fixed number of contiguous blocks determined by the length alone, merged in block order —
+instead of OpenMP's schedule-dependent `reduction(+:...)`. Combined with the deterministic CUDA
+dose path (see [Dose Module](dose.md), *Deterministic CUDA accumulation*), an optimization run is
+now fully reproducible: the same inputs produce the same final objective and fluence weights, run
+to run and at any `OMP_NUM_THREADS` (verified at 1/2/4/8; regression test
+`LbfgsDeterminismTest`). This mattered because `dot` gates the curvature test and the Armijo
+derivative, so a last-bit difference changed which BFGS pairs and line-search steps were accepted
+and the whole trajectory diverged (a 9-field/400-iteration run varied ±2 % run to run).
+
+**The deterministic value differs in the last bits from historical runs** — it is not the same
+number as the average of the old jittering runs, and trajectories diverge from any pre-M8 run.
+The arithmetic per term is unchanged; only the summation order is fixed. The CLI prints the
+objective to full precision when `OPTIRAD_FULL_PRECISION=1` is set (the value must be exactly
+`1`), which is how reproducibility is verified.
+
 #### GUI DAO progress
 
 The **Optimization > DAO Progress** section displays live objective and total-MU
