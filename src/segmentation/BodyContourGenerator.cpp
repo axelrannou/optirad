@@ -33,7 +33,10 @@ std::unique_ptr<Structure> BodyContourGenerator::generate(const Volume<int16_t>&
     // Per-slice results
     std::vector<Contour> contours(nSlices);
     std::vector<std::vector<size_t>> sliceVoxelIndices(nSlices);
-    std::vector<bool> sliceHasBody(nSlices, false);
+    // std::vector<char>, NOT std::vector<bool>: vector<bool> is bit-packed, so
+    // concurrent sliceHasBody[k] = true writes from different TBB threads are
+    // non-atomic read-modify-writes on a shared byte -> lost updates (data race).
+    std::vector<char> sliceHasBody(nSlices, 0);
 
 #ifdef OPTIRAD_HAS_TBB
     Logger::info("Using TBB parallel body contour generation");
