@@ -64,8 +64,8 @@ void OptimizationPanel::render() {
     ImGui::Begin("Optimization", &m_visible, ImGuiWindowFlags_HorizontalScrollbar);
 
     const bool dao = m_state.directDao();
-    if (dao ? !m_state.patientData : !m_state.dijComputed()) {
-        ImGui::TextDisabled(dao ? "Load a patient and create a plan first." : "Calculate Dij first to enable optimization.");
+    if (dao ? !m_state.patientData : !m_state.doseOperatorReady()) {
+        ImGui::TextDisabled(dao ? "Load a patient and create a plan first." : "Build the dose model first (Planning workspace) to enable optimization.");
         ImGui::End();
         return;
     }
@@ -342,7 +342,7 @@ void OptimizationPanel::render() {
 
     } else {
         // Optimization should be possible only when PTV constraints are present to avoid meaningless runs.
-        bool canOptimize = (dao ? m_state.stf != nullptr : m_state.dijComputed()) && !m_objectives.empty() &&
+        bool canOptimize = (dao ? m_state.stf != nullptr : m_state.doseOperatorReady()) && !m_objectives.empty() &&
                           m_state.patientData && m_state.patientData->getStructureSet() &&
                           std::any_of(m_objectives.begin(), m_objectives.end(),
                                       [this](const ObjectiveConfig& obj) {

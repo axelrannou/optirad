@@ -36,17 +36,6 @@ class PencilBeamEngine : public IDoseEngine {
 public:
     std::string getName() const override;
 
-    DoseInfluenceMatrix calculateDij(
-        const Plan& plan,
-        const Stf& stf,
-        const PatientData& patientData,
-        const Grid& doseGrid) override;
-
-    DoseMatrix calculateDose(
-        const DoseInfluenceMatrix& dij,
-        const std::vector<double>& weights,
-        const Grid& grid) override;
-
     DoseMatrix calculateDoseDirect(
         const Plan& plan,
         const Stf& stf,
@@ -54,14 +43,7 @@ public:
         const Grid& doseGrid,
         const std::vector<double>& weights) override;
 
-    DoseInfluenceMatrix calculateBeamDij(
-        const Plan& plan,
-        const Stf& stf,
-        const PatientData& patientData,
-        const Grid& doseGrid,
-        const std::vector<double>& bixelWeights) override;
-
-    /// Matrix-free model over the same voxel selection as calculateDij(); always uses divergent bixels.
+    /// Matrix-free model over the same voxel selection as the direct dose; always uses divergent bixels.
     FluenceDoseModel buildFluenceModel(
         const Plan& plan,
         const Stf& stf,
@@ -95,22 +77,6 @@ private:
     BeamData initBeam(const Beam& beam, const PatientData& patientData,
                       const Grid& doseGrid, const std::vector<size_t>& allVoxelIndices,
                       bool buildKernels = true);
-
-    // ── Per-ray: compute lateral distances and voxel selection ──
-    struct RayVoxelData {
-        std::vector<size_t> localIndices;    // Indices into BeamData arrays for voxels near this ray
-        std::vector<double> isoLatX;         // Lateral X distance at isocenter plane
-        std::vector<double> isoLatZ;         // Lateral Z distance at isocenter plane
-        double fluenceScale = 1.0;           // Relative primary fluence of this bixel (FFF profile)
-    };
-
-    RayVoxelData initRay(const Ray& ray, const Beam& beam, const BeamData& beamData);
-
-    // ── Per-bixel dose calculation (Bortfeld formula) ──
-    std::vector<double> calcBixelDose(
-        const RayVoxelData& rayData,
-        const BeamData& beamData,
-        double SAD);
 
     // ── Machine parameters (cached from init) ──
     std::array<double, 3> m_betas;

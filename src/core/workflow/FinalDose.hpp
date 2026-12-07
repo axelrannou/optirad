@@ -4,7 +4,7 @@
 #include "core/Plan.hpp"
 #include "core/Stf.hpp"
 #include "dose/DoseCalcOptions.hpp"
-#include "dose/DoseInfluenceMatrix.hpp"
+#include "dose/IDoseOperator.hpp"
 #include "dose/DoseMatrix.hpp"
 #include "dose/FluenceDoseModel.hpp"
 #include "geometry/Grid.hpp"
@@ -15,8 +15,8 @@ namespace optirad {
 
 /// Settings for the final (deliverable) dose of a workflow: the fluence discretisation and the
 /// backend the plan was computed with. Callers thread these from their own options/state; they
-/// must not be reconstructed from an operator's engineOptions(), which is empty for a stored Dij
-/// and would silently select the wrong backend or pixel size.
+/// must not be reconstructed from an operator's engineOptions(), which does not carry the backend
+/// or pixel size and would silently select the wrong ones.
 struct FinalDoseOptions {
     double pixelMm = 1.5;            // fluence pixel size, same as the model the plan was optimized with
     DoseComputeBackend backend = DoseComputeBackend::Auto;

@@ -215,8 +215,9 @@ PencilBeamEngine::BeamData PencilBeamEngine::initBeam(
             throw std::runtime_error("PencilBeamEngine: CUDA radiological-depth tracing requested but "
                 "OptiRad was built without CUDA; OptiRad requires CUDA for dose calculation");
 #endif
-        // The CPU Siddon trace below only serves the legacy stored-Dij path (gpuRayTracing == false),
-        // which is removed with the Dij engine; the matrix-free and direct paths always trace on GPU.
+        // The CPU Siddon trace below only runs for the test-only CPU reference model
+        // (gpuRayTracing == false, see FluenceModelOptions::allowCpuModelForTests); the production
+        // matrix-free and direct paths always trace on GPU.
         if (!tracedOnGpu) {
         #pragma omp parallel for schedule(dynamic, 256)
         for (size_t i = 0; i < nFiltered; ++i) {
@@ -379,108 +380,6 @@ PencilBeamEngine::BeamData PencilBeamEngine::initBeam(
 }
 
 // ────────────────────────────────────────────────
-// initRay: select voxels within lateral cutoff and compute iso-plane positions
-// ────────────────────────────────────────────────
-PencilBeamEngine::RayVoxelData PencilBeamEngine::initRay(
-    const Ray& ray, const Beam& beam, const BeamData& beamData)
-{
-    RayVoxelData rd;
-
-    // Ray target in BEV
-    Vec3 rayPosBev = ray.getRayPosBev();
-    rd.fluenceScale = m_beamModel.relativeFluence(std::hypot(rayPosBev[0], rayPosBev[2]));
-
-    // For each voxel, check if within lateral cutoff from this ray
-    for (size_t i = 0; i < beamData.bevCoords.size(); ++i) {
-        const Vec3& bev = beamData.bevCoords[i];
-        double geoDist = beamData.geoDistances[i];
-
-        if (geoDist < 1e-6) continue;
-
-        // BEV: x is lateral, y is depth (along beam), z is lateral
-        // Depth in BEV is along y axis: depth = SAD + bev[1] (since source is at -SAD)
-        double depth = m_SAD + bev[1];
-        if (depth < 1.0) continue; // Behind source
-
-        // Restore the previous lateral projection math used before the regression.
-        // This projects the voxel offset to the isocenter plane before subtracting the ray position,
-        // matching the historical beamlet geometry and avoiding an incorrect field expansion.
-        double isoLatX, isoLatZ;
-        if (m_options.divergentBixels) {
-            isoLatX = bev[0] * m_SAD / depth - rayPosBev[0];
-            isoLatZ = bev[2] * m_SAD / depth - rayPosBev[2];
-        } else {
-            isoLatX = (bev[0] - rayPosBev[0]) * m_SAD / depth;
-            isoLatZ = (bev[2] - rayPosBev[2]) * m_SAD / depth;
-        }
-
-        double radialDist = std::sqrt(isoLatX * isoLatX + isoLatZ * isoLatZ);
-
-        if (radialDist <= m_lateralCutOff) {
-            rd.localIndices.push_back(i);
-            rd.isoLatX.push_back(isoLatX);
-            rd.isoLatZ.push_back(isoLatZ);
-        }
-    }
-
-    return rd;
-}
-
-// ────────────────────────────────────────────────
-// calcBixelDose: Bortfeld formula for a single bixel
-// ────────────────────────────────────────────────
-std::vector<double> PencilBeamEngine::calcBixelDose(
-    const RayVoxelData& rayData,
-    const BeamData& beamData,
-    double SAD)
-{
-    size_t n = rayData.localIndices.size();
-    std::vector<double> dose(n, 0.0);
-
-    for (size_t vi = 0; vi < n; ++vi) {
-        size_t idx = rayData.localIndices[vi];
-        double radDepth = beamData.radDepths[idx];
-        double geoDist = beamData.geoDistances[idx];
-        double isoX = rayData.isoLatX[vi];
-        double isoZ = rayData.isoLatZ[vi];
-
-        if (radDepth <= 0.0 || geoDist < 1.0) continue;
-
-        // Bortfeld depth-dose formula for 3 components
-        double totalDose = 0.0;
-        for (int k = 0; k < 3; ++k) {
-            double beta = m_betas[k];
-            double denom = beta - m_mu;
-
-            double depthDose = 0.0;
-            if (std::abs(denom) > 1e-12) {
-                depthDose = (beta / denom) *
-                    (std::exp(-m_mu * radDepth) - std::exp(-beta * radDepth));
-            } else {
-                // Special case: beta ≈ mu → use L'Hôpital limit = mu * d * exp(-mu*d)
-                depthDose = m_mu * radDepth * std::exp(-m_mu * radDepth);
-            }
-
-            // Lateral kernel profile (from convolved interpolator)
-            double lateralVal = beamData.kernelInterps[k](isoX, isoZ);
-
-            totalDose += depthDose * lateralVal;
-        }
-
-        // Inverse square correction
-        double invSq = (SAD * SAD) / (geoDist * geoDist);
-        totalDose *= invSq * rayData.fluenceScale * m_beamModel.depthDoseCorrection(radDepth);
-
-        // Clamp negative (can arise from FFT ringing)
-        if (totalDose < 0.0) totalDose = 0.0;
-
-        dose[vi] = totalDose;
-    }
-
-    return dose;
-}
-
-// ────────────────────────────────────────────────
 // collectDoseVoxels: dose-grid voxels covered by the structures
 // ────────────────────────────────────────────────
 std::vector<size_t> PencilBeamEngine::collectDoseVoxels(
@@ -506,7 +405,7 @@ std::vector<size_t> PencilBeamEngine::collectDoseVoxels(
         if (ct.empty()) return ct;
 
         // Union of both CT→dose mappings: ObjectiveBuilder uses mapVoxelIndices, so every voxel it can
-        // reference must have a Dij row; resampleMaskNearestToGrid alone misses boundary voxels.
+        // reference must have a dose row; resampleMaskNearestToGrid alone misses boundary voxels.
         std::vector<size_t> voxels = Grid::resampleMaskNearestToGrid(ctGrid, doseGrid, ct);
         const auto forward = Grid::mapVoxelIndices(ctGrid, doseGrid, ct);
         voxels.insert(voxels.end(), forward.begin(), forward.end());
@@ -542,241 +441,7 @@ std::vector<size_t> PencilBeamEngine::collectDoseVoxels(
 }
 
 // ────────────────────────────────────────────────
-// calculateDij: main dij computation loop
-// ────────────────────────────────────────────────
-DoseInfluenceMatrix PencilBeamEngine::calculateDij(
-    const Plan& plan,
-    const Stf& stf,
-    const PatientData& patientData,
-    const Grid& doseGrid)
-{
-    auto startTime = std::chrono::steady_clock::now();
-
-    m_bixelWidth = plan.getStfProperties().bixelWidth;
-    initDoseCalc(plan, doseGrid);
-
-    // Apply OMP thread setting from options
-    const auto& opts = m_options;
-#ifdef _OPENMP
-    if (opts.numThreads > 0) {
-        omp_set_num_threads(opts.numThreads);
-    }
-    Logger::info("PencilBeamEngine: Using " +
-        std::to_string(opts.numThreads > 0 ? opts.numThreads : omp_get_max_threads()) +
-        " OpenMP threads");
-#endif
-    Logger::info("PencilBeamEngine: absoluteThreshold=" +
-        std::to_string(opts.absoluteThreshold) +
-        ", relativeThreshold=" + std::to_string(opts.relativeThreshold));
-
-    // Ensure ED volume exists
-    if (!patientData.getEDVolume()) {
-        Logger::warn("PencilBeamEngine: No electron density volume. Using unit density.");
-    }
-
-    std::vector<size_t> doseVoxelIndices = collectDoseVoxels(patientData, doseGrid, opts.excludeExternal);
-
-    // Count total bixels across all beams
-    size_t totalBixels = stf.getTotalNumOfBixels();
-    size_t numDoseVoxels = doseGrid.getNumVoxels();
-
-    Logger::info("PencilBeamEngine: Dij dimensions = " +
-        std::to_string(numDoseVoxels) + " voxels x " +
-        std::to_string(totalBixels) + " bixels");
-    Logger::info("PencilBeamEngine: Active voxels (in structures) = " +
-        std::to_string(doseVoxelIndices.size()));
-
-    // Allocate Dij
-    DoseInfluenceMatrix dij(numDoseVoxels, totalBixels);
-    if (doseVoxelIndices.size() < numDoseVoxels) {
-        std::vector<uint8_t> mask(numDoseVoxels, 0);
-        for (size_t idx : doseVoxelIndices) mask[idx] = 1;
-        dij.setComputedRows(std::move(mask));
-    }
-
-    // Precompute bixel offsets for each beam and ray
-    // bixelOffsets[bi] = global bixel index where beam bi starts
-    size_t numBeams = stf.getCount();
-    std::vector<size_t> beamBixelOffset(numBeams + 1, 0);
-    for (size_t bi = 0; bi < numBeams; ++bi) {
-        const auto* beam = stf.getBeam(bi);
-        size_t beamBixels = 0;
-        if (beam) {
-            for (size_t ri = 0; ri < beam->getNumOfRays(); ++ri) {
-                const auto* ray = beam->getRay(ri);
-                if (ray) beamBixels += ray->getNumOfBixels();
-            }
-        }
-        beamBixelOffset[bi + 1] = beamBixelOffset[bi] + beamBixels;
-    }
-
-    // Stats
-    size_t totalEntriesBefore = 0;
-    size_t totalEntriesAfter = 0;
-
-    // Main loop: beams → parallel rays → bixels
-    for (size_t bi = 0; bi < numBeams; ++bi) {
-        if (m_cancelFlag && m_cancelFlag->load()) {
-            Logger::warn("PencilBeamEngine: Cancelled by user.");
-            break;
-        }
-
-        const auto* beam = stf.getBeam(bi);
-        if (!beam) continue;
-
-        size_t numRays = beam->getNumOfRays();
-
-        Logger::info("PencilBeamEngine: Processing beam " + std::to_string(bi + 1) +
-            "/" + std::to_string(numBeams) +
-            " (gantry=" + std::to_string(beam->getGantryAngle()) +
-            " deg, couch=" + std::to_string(beam->getCouchAngle()) +
-            " deg, " + std::to_string(numRays) + " rays)");
-
-        if (m_progressCallback) {
-            m_progressCallback(static_cast<int>(bi), static_cast<int>(numBeams),
-                "Beam " + std::to_string(bi + 1) + "/" + std::to_string(numBeams));
-        }
-
-        // Per-beam initialization (parallelised radDepth + BEV)
-        BeamData beamData = initBeam(*beam, patientData, doseGrid, doseVoxelIndices);
-
-        // Precompute per-ray bixel offset within this beam
-        std::vector<size_t> rayBixelOff(numRays + 1, 0);
-        for (size_t ri = 0; ri < numRays; ++ri) {
-            const auto* ray = beam->getRay(ri);
-            rayBixelOff[ri + 1] = rayBixelOff[ri] + (ray ? ray->getNumOfBixels() : 0);
-        }
-
-        size_t beamStart = beamBixelOffset[bi];
-        size_t beamEntriesBefore = 0;
-        size_t beamEntriesAfter = 0;
-
-        // ── Parallel ray processing ──
-        // Each thread collects COO entries locally, then merges under critical section.
-        #pragma omp parallel reduction(+:beamEntriesBefore,beamEntriesAfter)
-        {
-            // Thread-local COO buffers
-            std::vector<uint32_t> localRows;
-            std::vector<uint32_t> localCols;
-            std::vector<float>    localVals;
-
-            #pragma omp for schedule(dynamic, 4)
-            for (size_t ri = 0; ri < numRays; ++ri) {
-                const auto* ray = beam->getRay(ri);
-                if (!ray) continue;
-
-                // Per-ray initialization (voxel selection within lateral cutoff)
-                RayVoxelData rayData = initRay(*ray, *beam, beamData);
-
-                if (rayData.localIndices.empty()) continue;
-
-                // Per-bixel dose calculation (photons: 1 bixel per ray)
-                auto bixelDose = calcBixelDose(rayData, beamData, m_SAD);
-
-                size_t bixelCol = beamStart + rayBixelOff[ri];
-
-                // Find max dose for this bixel (for relative threshold)
-                double maxDose = 0.0;
-                for (size_t vi = 0; vi < bixelDose.size(); ++vi) {
-                    if (bixelDose[vi] > maxDose) maxDose = bixelDose[vi];
-                }
-
-                double relThresh = maxDose * opts.relativeThreshold;
-                double threshold = std::max(relThresh, opts.absoluteThreshold);
-
-                beamEntriesBefore += bixelDose.size();
-
-                // Filter and collect entries
-                for (size_t vi = 0; vi < rayData.localIndices.size(); ++vi) {
-                    if (bixelDose[vi] >= threshold) {
-                        size_t voxelIdx = beamData.voxelIndices[rayData.localIndices[vi]];
-                        localRows.push_back(static_cast<uint32_t>(voxelIdx));
-                        localCols.push_back(static_cast<uint32_t>(bixelCol));
-                        localVals.push_back(static_cast<float>(bixelDose[vi]));
-                        beamEntriesAfter++;
-                    }
-                }
-            }
-
-            // Merge thread-local COO into shared Dij
-            #pragma omp critical
-            {
-                dij.appendBatch(localRows, localCols, localVals);
-            }
-        } // end parallel
-
-        // One CSR block per beam: only this beam's COO entries are ever held in memory.
-        dij.endBlock();
-
-        totalEntriesBefore += beamEntriesBefore;
-        totalEntriesAfter += beamEntriesAfter;
-        
-        double pctKept = beamEntriesBefore > 0
-            ? 100.0 * static_cast<double>(beamEntriesAfter) / static_cast<double>(beamEntriesBefore)
-            : 0.0;
-        Logger::info("PencilBeamEngine: Beam " + std::to_string(bi + 1) +
-            ": " + std::to_string(beamEntriesAfter) + " entries kept" +
-            " (threshold removed " + std::to_string(100.0 - pctKept).substr(0, 5) + "%" +
-            ", Dij size ~" + std::to_string(dij.getNumNonZeros() * 8 / (1024 * 1024)) + " MB total)");
-    }
-
-    // Finalize: convert to CSR sparse format
-    Logger::info("PencilBeamEngine: Finalizing Dij (sparse conversion)...");
-    Logger::info("PencilBeamEngine: Total entries before threshold: " +
-        std::to_string(totalEntriesBefore) +
-        ", after: " + std::to_string(totalEntriesAfter) +
-        " (" + std::to_string(totalEntriesBefore > 0
-            ? 100.0 * static_cast<double>(totalEntriesAfter) / static_cast<double>(totalEntriesBefore)
-            : 0.0).substr(0, 5) + "% kept)");
-    dij.finalize();
-
-    auto endTime = std::chrono::steady_clock::now();
-    double elapsed = std::chrono::duration<double>(endTime - startTime).count();
-    Logger::info("PencilBeamEngine: Dij computation complete in " +
-        std::to_string(elapsed) + "s" +
-        " (nnz=" + std::to_string(dij.getNumNonZeros()) + ")");
-
-    if (m_progressCallback) {
-        m_progressCallback(static_cast<int>(numBeams), static_cast<int>(numBeams), "Done");
-    }
-
-    return dij;
-}
-
-// ────────────────────────────────────────────────
-// calculateDose: forward dose from Dij and weights
-// ────────────────────────────────────────────────
-DoseMatrix PencilBeamEngine::calculateDose(
-    const DoseInfluenceMatrix& dij,
-    const std::vector<double>& weights,
-    const Grid& grid)
-{
-    DoseMatrix dose;
-    dose.setGrid(grid);
-    dose.allocate();
-
-    auto doseVec = dij.computeDose(weights);
-
-    // Copy into dose matrix
-    auto dims = grid.getDimensions();
-    size_t nx = dims[0], ny = dims[1], nz = dims[2];
-
-    for (size_t k = 0; k < nz; ++k) {
-        for (size_t j = 0; j < ny; ++j) {
-            for (size_t i = 0; i < nx; ++i) {
-                size_t flatIdx = i + j * nx + k * nx * ny;
-                if (flatIdx < doseVec.size()) {
-                    dose.at(i, j, k) = doseVec[flatIdx];
-                }
-            }
-        }
-    }
-
-    return dose;
-}
-
-// ────────────────────────────────────────────────
-// calculateDoseDirect: dose of a weight vector without storing a Dij
+// calculateDoseDirect: dose of a weight vector by direct CUDA ray deposition
 // ────────────────────────────────────────────────
 DoseMatrix PencilBeamEngine::calculateDoseDirect(
     const Plan& plan,
@@ -794,7 +459,7 @@ DoseMatrix PencilBeamEngine::calculateDoseDirect(
     m_bixelWidth = plan.getStfProperties().bixelWidth;
     // Direct dose is CUDA-only: radiological depths must be traced on the device too, regardless
     // of the options the caller happened to configure (the CPU ray-deposition loop was removed).
-    // Restore the caller's flags afterwards so a reused engine keeps its configured Dij behaviour.
+    // Restore the caller's flags afterwards so a reused engine keeps its configured behaviour.
     const bool savedGpuRayTracing = m_options.gpuRayTracing;
     const bool savedRequireGpuRayTracing = m_options.requireGpuRayTracing;
     m_options.gpuRayTracing = true;
@@ -888,129 +553,6 @@ DoseMatrix PencilBeamEngine::calculateDoseDirect(
 
 
 // ────────────────────────────────────────────────
-// calculateBeamDij: one Dij column per beam, bixels pre-weighted
-// ────────────────────────────────────────────────
-DoseInfluenceMatrix PencilBeamEngine::calculateBeamDij(
-    const Plan& plan,
-    const Stf& stf,
-    const PatientData& patientData,
-    const Grid& doseGrid,
-    const std::vector<double>& weights)
-{
-    m_bixelWidth = plan.getStfProperties().bixelWidth;
-    initDoseCalc(plan, doseGrid);
-
-    int numThreads = 1;
-#ifdef _OPENMP
-    if (m_options.numThreads > 0) omp_set_num_threads(m_options.numThreads);
-    numThreads = omp_get_max_threads();
-#endif
-
-    const std::vector<size_t> voxels = collectDoseVoxels(patientData, doseGrid, m_options.excludeExternal);
-    const size_t numVoxels = doseGrid.getNumVoxels();
-    const size_t numBeams = stf.getCount();
-
-    DoseInfluenceMatrix dij(numVoxels, numBeams);
-    if (voxels.size() < numVoxels) {
-        std::vector<uint8_t> mask(numVoxels, 0);
-        for (size_t idx : voxels) mask[idx] = 1;
-        dij.setComputedRows(std::move(mask));
-    }
-
-    std::vector<std::vector<double>> acc(static_cast<size_t>(numThreads));
-    size_t beamStart = 0;
-    for (size_t bi = 0; bi < numBeams; ++bi) {
-        const auto* beam = stf.getBeam(bi);
-        if (!beam) continue;
-        const size_t numRays = beam->getNumOfRays();
-
-        std::vector<size_t> rayBixelOff(numRays + 1, 0);
-        for (size_t ri = 0; ri < numRays; ++ri) {
-            const auto* ray = beam->getRay(ri);
-            rayBixelOff[ri + 1] = rayBixelOff[ri] + (ray ? ray->getNumOfBixels() : 0);
-        }
-        const size_t thisBeamStart = beamStart;
-        beamStart += rayBixelOff[numRays];
-
-        if (m_cancelFlag && m_cancelFlag->load()) {
-            Logger::warn("PencilBeamEngine: Cancelled by user.");
-            break;
-        }
-        if (m_progressCallback) {
-            m_progressCallback(static_cast<int>(bi), static_cast<int>(numBeams),
-                "Beam " + std::to_string(bi + 1) + "/" + std::to_string(numBeams));
-        }
-
-        bool anyWeight = false;
-        for (size_t ri = 0; ri < numRays && !anyWeight; ++ri) {
-            const size_t col = thisBeamStart + rayBixelOff[ri];
-            anyWeight = col < weights.size() && weights[col] > 0.0;
-        }
-        if (!anyWeight) continue;  // empty column
-
-        BeamData beamData = initBeam(*beam, patientData, doseGrid, voxels);
-
-        #pragma omp parallel
-        {
-            int tid = 0;
-#ifdef _OPENMP
-            tid = omp_get_thread_num();
-#endif
-            auto& local = acc[static_cast<size_t>(tid)];
-            if (local.empty()) local.assign(numVoxels, 0.0);
-
-            #pragma omp for schedule(dynamic, 4)
-            for (size_t ri = 0; ri < numRays; ++ri) {
-                const auto* ray = beam->getRay(ri);
-                if (!ray) continue;
-                const size_t col = thisBeamStart + rayBixelOff[ri];
-                const double w = col < weights.size() ? weights[col] : 0.0;
-                if (w <= 0.0) continue;
-
-                RayVoxelData rayData = initRay(*ray, *beam, beamData);
-                if (rayData.localIndices.empty()) continue;
-                const auto bixelDose = calcBixelDose(rayData, beamData, m_SAD);
-                for (size_t vi = 0; vi < bixelDose.size(); ++vi)
-                    local[beamData.voxelIndices[rayData.localIndices[vi]]] += w * bixelDose[vi];
-            }
-        }
-
-        // Reduce the thread accumulators over the active voxels, threshold, and close one block.
-        std::vector<double> beamDose(voxels.size(), 0.0);
-        double maxDose = 0.0;
-        for (size_t k = 0; k < voxels.size(); ++k) {
-            double sum = 0.0;
-            for (auto& local : acc) {
-                if (local.empty()) continue;
-                sum += local[voxels[k]];
-                local[voxels[k]] = 0.0;
-            }
-            beamDose[k] = sum;
-            maxDose = std::max(maxDose, sum);
-        }
-        const double threshold = std::max(maxDose * m_options.relativeThreshold, m_options.absoluteThreshold);
-
-        std::vector<uint32_t> rows, cols;
-        std::vector<float> vals;
-        for (size_t k = 0; k < voxels.size(); ++k) {
-            if (beamDose[k] > 0.0 && beamDose[k] >= threshold) {
-                rows.push_back(static_cast<uint32_t>(voxels[k]));
-                cols.push_back(static_cast<uint32_t>(bi));
-                vals.push_back(static_cast<float>(beamDose[k]));
-            }
-        }
-        dij.appendBatch(rows, cols, vals);
-        dij.endBlock();
-    }
-
-    dij.finalize();
-    if (m_progressCallback) {
-        m_progressCallback(static_cast<int>(numBeams), static_cast<int>(numBeams), "Done");
-    }
-    return dij;
-}
-
-// ────────────────────────────────────────────────
 // buildPointKernels: lateral kernels for a fluence image (no bixel field), summed over pixel boxes
 // ────────────────────────────────────────────────
 std::array<std::vector<double>, 3> PencilBeamEngine::buildPointKernels(
@@ -1097,9 +639,8 @@ FluenceDoseModel PencilBeamEngine::buildFluenceModel(
     const auto modelStart = std::chrono::steady_clock::now();
     // CUDA is a hard requirement for dose calculation. The CPU backend builds the host-side model
     // only as the reference implementation for the CPU-vs-CUDA comparison tests, which opt in
-    // explicitly; production surfaces reject it (CLI --backend cpu, GUI, FinalDose maps the legacy
-    // Dij path to Auto) and FluenceDoseOperator refuses to compute on a model without its CUDA
-    // backend, so it can never run a plan silently.
+    // explicitly; production surfaces reject it (CLI --backend cpu, GUI) and FluenceDoseOperator
+    // refuses to compute on a model without its CUDA backend, so it can never run a plan silently.
     if (options.backend == DoseComputeBackend::CPU && !options.allowCpuModelForTests)
         throw std::runtime_error("PencilBeamEngine: the CPU compute backend was removed; OptiRad "
             "requires CUDA for dose calculation (use --backend auto or cuda)");
@@ -1111,9 +652,10 @@ FluenceDoseModel PencilBeamEngine::buildFluenceModel(
 
     const double res = m_convResolution;
     const double h = std::max(1, static_cast<int>(std::lround(options.pixelMm / res)) | 1) * res;
-    const double boxMm = std::floor(m_bixelWidth / res) * res;  // the Dij engine models bixels as whole 0.5 mm pixels
-    // The Dij engine's kernel grid puts a bixel's dose centre (fieldN - 1) / 2 - fieldLimit pixels off its nominal
-    // position (inherited from matRad's grid convention); reproduced so both engines agree.
+    const double boxMm = std::floor(m_bixelWidth / res) * res;  // bixels are modelled as whole 0.5 mm pixel boxes
+    // The kernel grid puts a bixel's dose centre (fieldN - 1) / 2 - fieldLimit pixels off its nominal
+    // position (inherited from matRad's grid convention); reproduced so the model agrees with the
+    // per-ray kernel-interpolator geometry used by the direct dose.
     const int fieldN = static_cast<int>(std::floor(m_bixelWidth / res));
     const int fieldLimit = static_cast<int>(std::ceil(m_bixelWidth / (2.0 * res)));
     const double bixelShiftMm = (0.5 * (fieldN - 1) - fieldLimit) * res;

@@ -1,8 +1,6 @@
 add_library(optirad_dose
     DoseMatrix.cpp
-    DoseInfluenceMatrix.cpp
     DoseEngineFactory.cpp
-    DijSerializer.cpp
     SiddonRayTracer.cpp
     SSDCalculator.cpp
     RadDepthCalculator.cpp

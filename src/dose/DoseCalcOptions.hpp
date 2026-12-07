@@ -3,31 +3,22 @@
 namespace optirad {
 
 /**
- * Options for dose influence matrix (Dij) computation.
+ * Options for dose calculation.
  *
- * Controls memory usage and parallelism during dose calculation.
- * Inspired by matRad's batched dose calculation with thresholding.
+ * Controls the voxel selection and parallelism of the matrix-free pencil beam paths
+ * (fluence model build and direct CUDA dose).
  */
 struct DoseCalcOptions {
     bool gpuRayTracing = false;
     bool requireGpuRayTracing = false;
-    /// Discard dose entries below this absolute value (Gy).
-    /// Removes noise from far-field kernel tails. Default 1e-6.
-    double absoluteThreshold = 1e-6;
-
-    /// Discard dose entries below this fraction of the bixel's max dose.
-    /// Applied per-bixel after computing all voxel doses for that bixel.
-    /// 1e-4 = keep only values >= 0.01% of max. Scatter tails of many bixels add up, so
-    /// 1% removes ~15% of the dose at depth (validated on the water phantom).
-    double relativeThreshold = 1e-4;
 
     /// Skip voxels that belong only to the external/body structure (saves memory).
-    /// Dose there is only available on a coarse lattice; use calculateDoseDirect() for the full cube.
+    /// Dose there is only available on a coarse lattice; use calculateDoseDirect() or a
+    /// domain-covered fluence model for the full cube.
     bool excludeExternal = true;
 
     /// With excludeExternal, keep every n-th voxel (per axis) of the body so dose-wide terms such as the
-    /// normal tissue objective still see the dose outside the structures. 1 = keep none. Changing it alters the Dij
-    /// content, so bump DijSerializer::kEngineVersion.
+    /// normal tissue objective still see the dose outside the structures. 1 = keep none.
     int externalSampleStep = 3;
 
     /// Bixels diverge from the source (a voxel is projected onto the isocenter plane before the ray position is

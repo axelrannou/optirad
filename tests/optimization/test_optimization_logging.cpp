@@ -7,9 +7,11 @@
 #include "optimization/objectives/SquaredOverdose.hpp"
 #include "optimization/objectives/SquaredUnderdose.hpp"
 #include "optimization/optimizers/LBFGSOptimizer.hpp"
-#include "dose/DoseInfluenceMatrix.hpp"
+#include "dose/IDoseOperator.hpp"
+#include "../DenseDoseOperator.hpp"
 #include "geometry/Structure.hpp"
 
+#include <algorithm>
 #include <array>
 #include <iostream>
 #include <limits>
@@ -30,28 +32,17 @@ size_t countOccurrences(const std::string& text, const std::string& needle) {
     return count;
 }
 
-class CountingDoseOperator : public IDoseOperator {
+// DenseDoseOperator with a counter on computeDose, used to check the logging cadence.
+class CountingDoseOperator : public DenseDoseOperator {
 public:
-    explicit CountingDoseOperator(const DoseInfluenceMatrix& dij) : m_dij(dij) {}
+    using DenseDoseOperator::DenseDoseOperator;
 
-    size_t getNumVoxels() const override { return m_dij.getNumVoxels(); }
-    size_t getNumBixels() const override { return m_dij.getNumBixels(); }
     std::vector<double> computeDose(const std::vector<double>& weights) const override {
         ++doseCalls;
-        return m_dij.computeDose(weights);
+        return DenseDoseOperator::computeDose(weights);
     }
-    void accumulateTransposeProduct(const std::vector<double>& voxelGrad,
-                                    std::vector<double>& grad) const override {
-        m_dij.accumulateTransposeProduct(voxelGrad, grad);
-    }
-    double getMaxValue() const override { return m_dij.getMaxValue(); }
-    bool hasAllRows() const override { return m_dij.hasAllRows(); }
-    bool isRowComputed(size_t voxel) const override { return m_dij.isRowComputed(voxel); }
 
     mutable size_t doseCalls = 0;
-
-private:
-    const DoseInfluenceMatrix& m_dij;
 };
 
 double loggedValue(const std::string& log, const std::string& field) {
@@ -256,10 +247,9 @@ TEST(OptimizationLoggingTest, ZeroCostIsReportedWithoutNan) {
 }
 
 TEST(OptimizationLoggingTest, LbfgsBreakdownMatchesTheSolverIncludingRegularizers) {
-    DoseInfluenceMatrix dij(2, 2);
+    DenseDoseOperator dij(2, 2);
     dij.setValue(0, 0, 1.0);
     dij.setValue(1, 1, 1.0);
-    dij.finalize();
     SquaredDeviation deviation;
     deviation.setPrescribedDose(1.0);
     deviation.setWeight(2.0);
@@ -284,11 +274,9 @@ TEST(OptimizationLoggingTest, LbfgsBreakdownMatchesTheSolverIncludingRegularizer
 }
 
 TEST(OptimizationLoggingTest, VerboseLoggingPreservesResultsAndReportsAtTheExpectedCadence) {
-    DoseInfluenceMatrix dij(2, 2);
-    dij.setValue(0, 0, 0.5);
-    dij.setValue(1, 1, 1.0);
-    dij.finalize();
-    CountingDoseOperator countedDij(dij);
+    CountingDoseOperator countedDij(2, 2);
+    countedDij.setValue(0, 0, 0.5);
+    countedDij.setValue(1, 1, 1.0);
     SquaredDeviation deviation;
     deviation.setPrescribedDose(2.0);
     deviation.setVoxelIndices({0, 1});

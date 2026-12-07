@@ -24,7 +24,6 @@ WaterPhantomConfig baseConfig(double resolution, double bixelWidth) {
     c.lateralHalfSizeMm = 90.0;
     c.depthMm = 210.0;
     c.isocenterDepthMm = 100.0;
-    c.relativeThreshold = 1e-4;
     auto inside = [](double x, double z) { return std::abs(x) <= kHalf + 1e-6 && std::abs(z) <= kHalf + 1e-6; };
     c.fluences = {
         [=](double x, double z) { return inside(x, z) ? 1.0 : 0.0; },                       // open
@@ -42,14 +41,14 @@ void score(const Row& ref, const Row& row, const char* fluenceName, size_t f) {
     GammaOptions g11; g11.doseDifferencePercent = 1.0; g11.distanceToAgreementMm = 1.0;
     const auto a = GammaAnalysis::compute(*ref.result.doses[f], *row.result.doses[f], g32);
     const auto b = GammaAnalysis::compute(*ref.result.doses[f], *row.result.doses[f], g11);
-    std::printf("  %-14s %-6s  3%%/2mm: %6.2f%% (mean %.3f)   1%%/1mm: %6.2f%% (mean %.3f)   Dij %5.1fM nnz %6.1fs\n",
+    std::printf("  %-14s %-6s  3%%/2mm: %6.2f%% (mean %.3f)   1%%/1mm: %6.2f%% (mean %.3f)   model %5.1fMB %6.1fs\n",
                 row.label.c_str(), fluenceName, a.passRate, a.meanGamma, b.passRate, b.meanGamma,
-                row.result.dijNonZeros / 1e6, row.result.dijSeconds);
+                row.result.modelMemoryBytes / (1024.0 * 1024.0), row.result.modelSeconds);
 }
 
 void study(const char* title, const Row& ref, const std::vector<Row>& rows) {
-    std::printf("\n%s (reference: %s, Dij %.1fM nnz, %.1fs)\n", title, ref.label.c_str(),
-                ref.result.dijNonZeros / 1e6, ref.result.dijSeconds);
+    std::printf("\n%s (reference: %s, model %.1fMB, %.1fs)\n", title, ref.label.c_str(),
+                ref.result.modelMemoryBytes / (1024.0 * 1024.0), ref.result.modelSeconds);
     for (const auto& row : rows) {
         score(ref, row, "open", 0);
         score(ref, row, "step", 1);

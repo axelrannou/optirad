@@ -6,7 +6,7 @@
 #include "core/Machine.hpp"
 #include "steering/StfProperties.hpp"
 #include "phsp/PhaseSpaceBeamSource.hpp"
-#include "dose/DoseInfluenceMatrix.hpp"
+#include "dose/IDoseOperator.hpp"
 #include "dose/FluenceDoseModel.hpp"
 #include "dose/DoseMatrix.hpp"
 #include "dose/DoseStore.hpp"
@@ -37,8 +37,7 @@ struct WorkflowState {
     std::vector<std::shared_ptr<PhaseSpaceBeamSource>> phaseSpaceSources;
 
     // ── Dose calculation state ──
-    std::shared_ptr<DoseInfluenceMatrix> dij;
-    std::shared_ptr<IDoseOperator> doseOp;
+    std::shared_ptr<IDoseOperator> doseOp;          // the matrix-free operator
     DoseComputeBackend computeBackend = DoseComputeBackend::Auto;
     size_t gpuMemoryBudgetMiB = 0;
     double fluencePixelMm = DoseCalcPipelineOptions{}.fluencePixelMm;  // for the final dose gather
@@ -72,7 +71,7 @@ struct WorkflowState {
     bool phaseSpaceLoaded() const {
         return !phaseSpaceSources.empty() && phaseSpaceSources[0]->isBuilt();
     }
-    bool dijComputed() const { return doseOp != nullptr && (!dij || dij->getNumNonZeros() > 0); }
+    bool doseOperatorReady() const { return doseOp != nullptr; }
     bool optimizationDone() const { return !optimizedWeights.empty() && doseResult != nullptr; }
     bool leafSequenceDone() const { return !leafSequences.empty(); }
     bool doseAvailable() const { return doseStore.count() > 0 && doseStore.getSelected() != nullptr; }
@@ -95,12 +94,11 @@ struct WorkflowState {
     // ── Reset cascades ──
     void resetPlan() {
         plan.reset(); stfProps.reset(); stf.reset(); phaseSpaceSources.clear();
-        resetDij();
+        resetDoseOperator();
     }
-    void resetStf() { stfProps.reset(); stf.reset(); resetDij(); }
+    void resetStf() { stfProps.reset(); stf.reset(); resetDoseOperator(); }
     void resetPhaseSpace() { phaseSpaceSources.clear(); }
-    void resetDij() {
-        dij.reset();
+    void resetDoseOperator() {
         doseOp.reset();
         computeGrid.reset();
         optimizedWeights.clear();

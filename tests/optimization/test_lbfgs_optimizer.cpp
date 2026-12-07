@@ -11,7 +11,6 @@
  *       ../../src/optimization/objectives/SquaredDeviation.cpp \
  *       ../../src/optimization/objectives/SquaredOverdose.cpp \
  *       ../../src/optimization/objectives/SquaredUnderdose.cpp \
- *       ../../src/dose/DoseInfluenceMatrix.cpp \
  *       ../../src/geometry/Structure.cpp \
  *       ../../src/utils/Logger.cpp \
  *       -o test_lbfgs_optimizer
@@ -20,12 +19,14 @@
 #include "optimization/optimizers/LBFGSOptimizer.hpp"
 #include "optimization/objectives/SquaredDeviation.hpp"
 #include "optimization/objectives/SquaredOverdose.hpp"
-#include "dose/DoseInfluenceMatrix.hpp"
+#include "dose/IDoseOperator.hpp"
+#include "../DenseDoseOperator.hpp"
 #include "geometry/Structure.hpp"
 #include "geometry/Grid.hpp"
 #include "utils/Logger.hpp"
 #include <memory>
 
+#include <algorithm>
 #include <iostream>
 #include <vector>
 #include <cstdlib>
@@ -78,9 +79,9 @@ int main() {
     
     std::cout << "Problem size: " << grid.getNumVoxels() << " voxels, " << numBixels << " bixels\n\n";
     
-    // Create dose influence matrix
-    DoseInfluenceMatrix dij(grid.getNumVoxels(), numBixels);
-    
+    // Create a dense test dose operator (the optimizer is under test, not the dose engine)
+    DenseDoseOperator dij(grid.getNumVoxels(), numBixels);
+
     // Fill with valid data (small random values)
     std::srand(42);
     for (size_t v = 0; v < grid.getNumVoxels(); ++v) {
@@ -89,8 +90,7 @@ int main() {
             dij.setValue(v, b, value);
         }
     }
-    dij.finalize();
-    
+
     // Create objectives (use raw pointers for API compatibility)
     std::vector<ObjectiveFunction*> objectives;
     

@@ -4,7 +4,7 @@
 #include "optimization/ObjectiveProtocol.hpp"
 #include "optimization/IOptimizer.hpp"
 #include "core/workflow/FinalDose.hpp"
-#include "dose/DoseInfluenceMatrix.hpp"
+#include "dose/IDoseOperator.hpp"
 #include "dose/DoseMatrix.hpp"
 #include "core/workflow/PlanAnalysis.hpp"
 #include "core/PatientData.hpp"

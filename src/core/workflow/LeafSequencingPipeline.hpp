@@ -5,7 +5,7 @@
 #include "core/Plan.hpp"
 #include "core/Stf.hpp"
 #include "core/PatientData.hpp"
-#include "dose/DoseInfluenceMatrix.hpp"
+#include "dose/IDoseOperator.hpp"
 #include "dose/DoseMatrix.hpp"
 #include "core/workflow/PlanAnalysis.hpp"
 #include "core/workflow/FinalDose.hpp"
@@ -50,7 +50,7 @@ public:
     /// Run the leaf sequencing pipeline.
     /// @param weights       Optimized bixel weights from the optimizer
     /// @param stf           Steering file with beam geometry
-    /// @param dij           Dose influence matrix
+    /// @param dij           Dose operator (matrix-free)
     /// @param plan          Treatment plan (for machine geometry)
     /// @param patientData   Patient data (for structure-based stats)
     /// @param doseGrid      Dose calculation grid

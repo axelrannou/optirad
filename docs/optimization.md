@@ -36,7 +36,7 @@ class IOptimizer {
     virtual std::string getName() const = 0;
 
     virtual OptimizationResult optimize(
-        const DoseInfluenceMatrix& dij,
+        const IDoseOperator& doseOp,
         const std::vector<ObjectiveFunction*>& objectives,
         const std::vector<Constraint>& constraints) = 0;
 
@@ -198,7 +198,7 @@ Limited-memory BFGS with bound constraints.
 ```cpp
 class LBFGSOptimizer : public IOptimizer {
     OptimizationResult optimize(
-        const DoseInfluenceMatrix& dij,
+        const IDoseOperator& doseOp,
         const std::vector<ObjectiveFunction*>& objectives,
         const std::vector<Constraint>& constraints) override;
 
@@ -312,7 +312,7 @@ The L-BFGS-B optimizer uses the following approach:
 
 ```
 for iter = 1 to maxIterations:
-    dose = Dij × weights
+    dose = doseOp.computeDose(weights)
     
     // Compute total objective and gradient
     f = 0, ∇f = zeros(numVoxels)
@@ -321,7 +321,7 @@ for iter = 1 to maxIterations:
         ∇f += objective.gradient(dose)
     
     // Transform gradient to weight space
-    ∇w = Dij^T × ∇f
+    ∇w = doseOp^T × ∇f   (accumulateTransposeProduct)
     
     // L-BFGS two-loop recursion → search direction
     d = -H_k × ∇w
@@ -417,11 +417,11 @@ std::vector<ObjectiveFunction*> objectives = {sqDev.get(), sqOver.get()};
 std::vector<Constraint> constraints;
 
 // Optimize
-auto result = optimizer->optimize(dij, objectives, constraints);
+auto result = optimizer->optimize(doseOp, objectives, constraints);
 // result.weights, result.finalObjective, result.iterations, result.converged
 ```
 
 ## Related Documentation
 
-- [Dose Module](dose.md) — DoseInfluenceMatrix used for forward/gradient computation
+- [Dose Module](dose.md) — `IDoseOperator` used for forward/gradient computation
 - [Architecture](architecture.md) — Optimization loop diagram

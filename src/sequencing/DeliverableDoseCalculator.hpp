@@ -4,7 +4,7 @@
 #include "core/FluenceMap.hpp"
 #include "core/Stf.hpp"
 #include "core/Machine.hpp"
-#include "dose/DoseInfluenceMatrix.hpp"
+#include "dose/IDoseOperator.hpp"
 #include "dose/DoseMatrix.hpp"
 #include "geometry/Grid.hpp"
 #include <vector>
@@ -22,12 +22,12 @@ struct DeliverableDoseResult {
 };
 
 /// Converts leaf sequence apertures back into effective bixel weights
-/// and computes the resulting deliverable dose via the Dij matrix.
+/// and computes the resulting deliverable dose via the matrix-free dose operator.
 class DeliverableDoseCalculator {
 public:
     /// Compute deliverable dose from leaf sequences.
     /// For each beam, determines which bixels are open in each segment,
-    /// builds effective weights, and computes dose = Dij x weights.
+    /// builds effective weights, and computes dose = A x weights.
     static DeliverableDoseResult compute(
         const std::vector<LeafSequenceResult>& beamSequences,
         const Stf& stf,

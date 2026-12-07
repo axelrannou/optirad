@@ -646,7 +646,7 @@ void Application::run() {
             setTopRightMode(true);
             suggestWorkspace(Workspace::Optimization, "Plan created.");
         }
-        if (m_appState.dijJustComputed.exchange(false)) {
+        if (m_appState.doseModelJustComputed.exchange(false)) {
             suggestWorkspace(Workspace::Optimization, "Dose model ready.");
         }
         renderWorkspaceSuggestion();

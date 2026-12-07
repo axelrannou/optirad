@@ -4,7 +4,8 @@
 #include "core/workflow/PlanBuilder.hpp"
 #include "core/Beam.hpp"
 #include "core/Ray.hpp"
-#include "dose/DoseEngineFactory.hpp"
+#include "dose/FluenceDoseOperator.hpp"
+#include "dose/engines/PencilBeamEngine.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -12,6 +13,19 @@
 #include <stdexcept>
 
 namespace optirad {
+
+namespace {
+
+/// Places an operator's per-voxel dose vector into a DoseMatrix on `grid` (flat index order).
+DoseMatrix toDoseMatrix(const std::vector<double>& dose, const Grid& grid) {
+    DoseMatrix out;
+    out.setGrid(grid);
+    out.allocate();
+    std::copy_n(dose.begin(), std::min(dose.size(), out.size()), out.data());
+    return out;
+}
+
+} // namespace
 
 WaterPhantomResult WaterPhantom::compute(const WaterPhantomConfig& cfg) {
     const double res = cfg.resolutionMm;
@@ -77,18 +91,22 @@ WaterPhantomResult WaterPhantom::compute(const WaterPhantomConfig& cfg) {
 
     DoseCalcPipelineOptions opts;
     opts.resolution = {res, res, res};
-    opts.useCache = false;
-    opts.relativeThreshold = cfg.relativeThreshold;
-    opts.absoluteThreshold = 0.0;
     opts.excludeExternal = cfg.excludeExternal;
+    opts.fluencePixelMm = cfg.fluencePixelMm;
     const auto t0 = std::chrono::steady_clock::now();
-    auto dijRes = DoseCalculationPipeline::run(*built.plan, *built.stf, *patient, opts);
+    auto result = DoseCalculationPipeline::run(*built.plan, *built.stf, *patient, opts);
     const auto t1 = std::chrono::steady_clock::now();
+    const auto* doseOp = dynamic_cast<const FluenceDoseOperator*>(result.doseOp.get());
+    if (!doseOp) throw std::runtime_error("WaterPhantom: matrix-free dose operator missing");
 
-    auto engine = DoseEngineFactory::create("PencilBeam");
-    const size_t nBixels = dijRes.dij->getNumBixels();
+    const size_t nBixels = result.doseOp->getNumBixels();
     const Beam* beam = built.stf->getBeam(0);
     if (beam->getNumOfRays() != nBixels) throw std::runtime_error("WaterPhantom: expected one bixel per ray");
+
+    PencilBeamEngine engine;
+    DoseCalcOptions eo;
+    eo.excludeExternal = cfg.excludeExternal;
+    engine.setOptions(eo);
 
     WaterPhantomResult out;
     const size_t nDoses = std::max<size_t>(1, cfg.fluences.size());
@@ -101,15 +119,15 @@ WaterPhantomResult WaterPhantom::compute(const WaterPhantomConfig& cfg) {
             }
         }
         out.doses.push_back(std::make_shared<DoseMatrix>(
-            engine->calculateDose(*dijRes.dij, weights, *dijRes.doseGrid)));
+            toDoseMatrix(result.doseOp->computeDose(weights), *result.doseGrid)));
         if (cfg.computeDirect)
             out.directDoses.push_back(std::make_shared<DoseMatrix>(
-                engine->calculateDoseDirect(*built.plan, *built.stf, *patient, *dijRes.doseGrid, weights)));
+                engine.calculateDoseDirect(*built.plan, *built.stf, *patient, *result.doseGrid, weights)));
     }
     out.dose = out.doses.front();
-    out.dijNonZeros = dijRes.dij->getNumNonZeros();
-    out.dijHasAllRows = dijRes.dij->hasAllRows();
-    out.dijSeconds = std::chrono::duration<double>(t1 - t0).count();
+    out.doseHasAllRows = result.doseOp->hasAllRows();
+    out.modelMemoryBytes = doseOp->model().memoryBytes();
+    out.modelSeconds = std::chrono::duration<double>(t1 - t0).count();
     out.surfaceY = origin[1];
     return out;
 }

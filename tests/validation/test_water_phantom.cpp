@@ -15,14 +15,17 @@ namespace {
 #define PDD_GOLDEN_200 36.6492
 #define PDD_GOLDEN_300 20.9101
 
-// Computed once for all tests (about 15 s). No Dij thresholding, as in matRad.
+// Computed once for all tests (matrix-free model at the default 1.5 mm fluence pixel).
+// The harness runs the production pipeline (Auto backend), which is CUDA-required; every test
+// skips cleanly when the build has no CUDA backend.
 class WaterPhantomBenchmark : public ::testing::Test {
 protected:
     static void SetUpTestSuite() {
+#ifdef OPTIRAD_HAS_CUDA
         WaterPhantomConfig cfg;
-        cfg.relativeThreshold = 0.0;
         cfg.computeDirect = true;  // also exercise the CUDA direct path (golden anchor below)
         result = new WaterPhantomResult(WaterPhantom::compute(cfg));
+#endif
     }
     static void TearDownTestSuite() { delete result; result = nullptr; }
 
@@ -44,6 +47,10 @@ double rightEdge(const DoseMatrix& dose, double y) {
 // Published 6 MV, 10x10 cm2 values (BJR Suppl. 25; TRS-398 tables): PDD(10 cm) ~ 66-67 %, PDD(20 cm) ~ 38-39 %
 // at SSD 100 cm. The phantom uses SSD 90 cm, which lowers the PDDs by about 1 point; tolerances are generous.
 TEST_F(WaterPhantomBenchmark, DepthDoseMatchesPublished6MVRange) {
+#ifndef OPTIRAD_HAS_CUDA
+        GTEST_SKIP() << "CUDA backend not compiled (the phantom harness runs the production "
+                        "matrix-free pipeline, which requires CUDA)";
+#endif
     const auto c = sampleDepthDose(*result->dose, 0, 0, result->surfaceY, result->surfaceY + 300.0, 1.0);
     const auto it = std::max_element(c.dose.begin(), c.dose.end());
     const double dmaxDepth = c.position[it - c.dose.begin()] - result->surfaceY;
@@ -59,6 +66,10 @@ TEST_F(WaterPhantomBenchmark, DepthDoseMatchesPublished6MVRange) {
 // from the validated CUDA output at b75a8d1+M5 (100 mm square field, SSD 90 cm, 5 mm grid,
 // uniform fluence, CudaDirectDose gather). Re-baseline ONLY with physics sign-off.
 TEST_F(WaterPhantomBenchmark, DirectDoseCentralAxisPddGoldenAnchor) {
+#ifndef OPTIRAD_HAS_CUDA
+        GTEST_SKIP() << "CUDA backend not compiled (the phantom harness runs the production "
+                        "matrix-free pipeline, which requires CUDA)";
+#endif
     ASSERT_EQ(result->directDoses.size(), 1u);
     const auto c = sampleDepthDose(*result->directDoses[0], 0, 0, result->surfaceY,
                                    result->surfaceY + 300.0, 1.0);
@@ -77,6 +88,10 @@ TEST_F(WaterPhantomBenchmark, DirectDoseCentralAxisPddGoldenAnchor) {
 
 // The bixel grid extends the 10 cm target by the STF margin, so the 50 % edge sits slightly outside +-50 mm.
 TEST_F(WaterPhantomBenchmark, ProfileEdgesAreSymmetricAndNearFieldBorder) {
+#ifndef OPTIRAD_HAS_CUDA
+        GTEST_SKIP() << "CUDA backend not compiled (the phantom harness runs the production "
+                        "matrix-free pipeline, which requires CUDA)";
+#endif
     const auto p = sampleProfileX(*result->dose, 0.0, 0, -100, 100, 0.5);
     const double central = p.dose[p.dose.size() / 2];
 
@@ -93,6 +108,10 @@ TEST_F(WaterPhantomBenchmark, ProfileEdgesAreSymmetricAndNearFieldBorder) {
 
 // Regression: off-axis bixels once stayed parallel to the beam axis instead of diverging from the source.
 TEST_F(WaterPhantomBenchmark, FieldDivergesWithDepth) {
+#ifndef OPTIRAD_HAS_CUDA
+        GTEST_SKIP() << "CUDA backend not compiled (the phantom harness runs the production "
+                        "matrix-free pipeline, which requires CUDA)";
+#endif
     const double shallow = rightEdge(*result->dose, -50.0);  // 50 mm deep, beam magnification (1000-50)/1000
     const double deep    = rightEdge(*result->dose, 100.0);  // 200 mm deep, magnification 1.10
     EXPECT_NEAR(deep / shallow, 1.10 / 0.95, 0.05);
@@ -111,44 +130,55 @@ WaterPhantomConfig smallConfig() {
     c.fieldSizeMm = 40.0;
     c.lateralHalfSizeMm = 60.0;
     c.depthMm = 150.0;
-    c.relativeThreshold = 0.0;
     c.computeDirect = true;
     return c;
 }
 
 } // namespace
 
-// The direct dose must equal Dij x weights (up to the float storage of the Dij).
-TEST(DirectDoseTest, MatchesDijDose) {
-    const auto r = WaterPhantom::compute(smallConfig());
-    ASSERT_TRUE(r.dijHasAllRows);
+// The matrix-free gather dose must match the direct ray re-trace of the same weights; the
+// residual is the pixel discretisation of the fluence image (0.5 mm pixel: sub-percent).
+TEST(DirectDoseTest, MatchesMatrixFreeDose) {
+#ifndef OPTIRAD_HAS_CUDA
+        GTEST_SKIP() << "CUDA backend not compiled (the phantom harness runs the production "
+                        "matrix-free pipeline, which requires CUDA)";
+#endif
+    auto cfg = smallConfig();
+    cfg.fluencePixelMm = 0.5;
+    const auto r = WaterPhantom::compute(cfg);
+    ASSERT_TRUE(r.doseHasAllRows);
     ASSERT_EQ(r.directDoses.size(), 1u);
     const auto& a = *r.doses[0];
     const auto& b = *r.directDoses[0];
     ASSERT_EQ(a.size(), b.size());
     const double max = a.getMax();
     ASSERT_GT(max, 0.0);
-    for (size_t i = 0; i < a.size(); ++i) EXPECT_NEAR(a.data()[i], b.data()[i], 1e-5 * max);
+    for (size_t i = 0; i < a.size(); ++i) EXPECT_NEAR(a.data()[i], b.data()[i], 1e-2 * max);
 }
 
-// Skipping the body drops Dij rows, but the direct dose still covers the whole phantom.
-TEST(DirectDoseTest, ExternalSkippedInDijButNotInDirectDose) {
+// Skipping the body drops model rows, but the direct dose still covers the whole phantom.
+TEST(DirectDoseTest, ExternalSkippedInModelButNotInDirectDose) {
+#ifndef OPTIRAD_HAS_CUDA
+        GTEST_SKIP() << "CUDA backend not compiled (the phantom harness runs the production "
+                        "matrix-free pipeline, which requires CUDA)";
+#endif
     auto cfg = smallConfig();
+    cfg.fluencePixelMm = 0.5;  // direct-vs-gather comparison is limited by the pixel discretisation
     cfg.excludeExternal = true;
     const auto restricted = WaterPhantom::compute(cfg);
     cfg.excludeExternal = false;
     const auto full = WaterPhantom::compute(cfg);
 
-    EXPECT_FALSE(restricted.dijHasAllRows);
-    EXPECT_LT(restricted.dijNonZeros, full.dijNonZeros);
+    EXPECT_FALSE(restricted.doseHasAllRows);
+    EXPECT_LT(restricted.modelMemoryBytes, full.modelMemoryBytes);
 
-    // Direct dose does not depend on the Dij restriction.
+    // Direct dose does not depend on the model's row restriction.
     const auto& d = *restricted.directDoses[0];
     const auto& f = *full.doses[0];
     const double max = f.getMax();
-    for (size_t i = 0; i < f.size(); ++i) EXPECT_NEAR(d.data()[i], f.data()[i], 1e-5 * max);
+    for (size_t i = 0; i < f.size(); ++i) EXPECT_NEAR(d.data()[i], f.data()[i], 1e-2 * max);
 
-    // Where the restricted Dij has rows, it agrees with the full one.
+    // Where the restricted model has rows, it agrees with the full one (same discretisation: exact).
     const auto& r = *restricted.doses[0];
     size_t covered = 0;
     for (size_t i = 0; i < r.size(); ++i)

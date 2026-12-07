@@ -9,14 +9,13 @@
 using namespace optirad;
 
 int main(int argc, char** argv) {
-    if (argc < 2 || argc > 3) {
-        std::cerr << "Usage: " << argv[0] << " <output.odose> [relative_threshold]\n";
+    if (argc != 2) {
+        std::cerr << "Usage: " << argv[0] << " <output.odose>\n";
         return 2;
     }
 
     try {
         WaterPhantomConfig cfg;
-        if (argc == 3) cfg.relativeThreshold = std::atof(argv[2]);
         const auto r = WaterPhantom::compute(cfg);
         DoseRawIO::write(argv[1], *r.dose);
 

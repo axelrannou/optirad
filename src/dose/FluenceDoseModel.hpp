@@ -15,8 +15,9 @@ class CudaFluenceBackend;
 
 enum class DoseComputeBackend {
     CPU,  ///< Test-only: builds the host-side model as the CPU-vs-CUDA reference. Production
-          ///< surfaces reject it (CLI, GUI, FluenceDoseOperator); the legacy stored-Dij path may
-          ///< still record it but FinalDose maps it to Auto. Removed with the Dij engine (M4).
+          ///< surfaces reject it (CLI, GUI, FluenceDoseOperator, FinalDose maps it to Auto);
+          ///< only FluenceModelOptions::allowCpuModelForTests accepts it. The legacy stored-Dij
+          ///< engine that once recorded this backend was removed with M4.
     Auto,
     CUDA
 };

@@ -23,7 +23,7 @@ The GUI module provides a modern Dear ImGui-based graphical interface for intera
 |------|-------------|
 | `IPanel.hpp` | Abstract panel interface |
 | `PatientPanel.hpp/cpp` | DICOM import, patient info, structure list |
-| `PlanningPanel.hpp/cpp` | Plan configuration, STF, Dij calculation |
+| `PlanningPanel.hpp/cpp` | Plan configuration, STF, matrix-free dose model |
 | `StfPanel.hpp/cpp` | STF details, per-beam visibility |
 | `PhaseSpacePanel.hpp/cpp` | Phase-space beam loading and statistics |
 | `OptimizationPanel.hpp/cpp` | Objective config, optimizer settings |
@@ -88,7 +88,7 @@ struct GuiAppState {
   std::shared_ptr<StfProperties> stfProps;
   std::shared_ptr<Stf> stf;
   std::vector<std::shared_ptr<PhaseSpaceBeamSource>> phaseSpaceSources;
-  std::shared_ptr<DoseInfluenceMatrix> dij;
+  std::shared_ptr<IDoseOperator> doseOp;   // matrix-free operator
   std::shared_ptr<Grid> doseGrid;
   std::shared_ptr<Grid> computeGrid;
 
@@ -117,7 +117,7 @@ struct GuiAppState {
   bool planCreated() const;
   bool stfGenerated() const;
   bool phaseSpaceLoaded() const;
-  bool dijComputed() const;
+  bool doseOperatorReady() const;
   bool optimizationDone() const;
   bool leafSequenceDone() const;
   bool doseAvailable() const;
@@ -126,7 +126,7 @@ struct GuiAppState {
   void resetPlan();
   void resetStf();
   void resetPhaseSpace();
-  void resetDij();
+  void resetDoseOperator();
   void resetLeafSequence();
   void resetOptimization();
   void resetAllDoses();
@@ -135,7 +135,7 @@ struct GuiAppState {
 
 **Cascade resets:** When upstream data changes, downstream pipeline state is invalidated while the selected display dose can remain available through `DoseManager`.
 
-**VMAT (DAO only):** a VMAT plan is always optimized by direct aperture optimization. The Planning panel's Dose Calculation section is replaced by a few dose settings (grid, backend, threads); no Dij, fluence optimization or sequencing step is needed. The Optimization panel holds the objectives, the NTO, the DAO settings, the *Run DAO* button and the live DAO progress; the Leaf Sequencing panel only shows the resulting apertures and control points.
+**VMAT (DAO only):** a VMAT plan is always optimized by direct aperture optimization. The Planning panel's Dose Calculation section is replaced by a few dose settings (grid, backend, threads); no fluence-model build, fluence optimization or sequencing step is needed. The Optimization panel holds the objectives, the NTO, the DAO settings, the *Run DAO* button and the live DAO progress; the Leaf Sequencing panel only shows the resulting apertures and control points.
 
 **Multi-dose support:** The GUI can keep multiple dose maps alive at once, including imported dose, optimization results, and deliverable dose after leaf sequencing. Panels use `DoseManager` versioning and cached per-dose statistics so switching views does not force recomputation every time.
 
@@ -191,9 +191,9 @@ class IPanel {
 - Number of fractions input
 - **Create Plan** button → creates `Plan` with `StfProperties`
 - **Generate STF** button → runs `PhotonIMRTStfGenerator::generateStf()` (async)
-- **Calculate Dij** button → runs `PencilBeamEngine::calculateDij()` (async with progress)
+- **Build matrix-free model** button → runs `DoseCalculationPipeline::run()` (async with per-beam progress)
 - Dose resolution input
-- Dij cache toggle
+- Advanced (memory / speed): compute backend, GPU budget, fluence pixel size, external-voxel skip, thread count
 
 ### StfPanel
 
@@ -469,27 +469,37 @@ Text labels at the ends of coordinate axes (L/R, A/P, S/I) for patient orientati
 Long-running computations (STF generation, dose calculation, optimization, leaf sequencing) run in background threads:
 
 ```cpp
-// Example: async dose calculation
-state.taskRunning = true;
-state.taskStatus = "Calculating Dij...";
-state.cancelFlag = false;
+// Example: async dose model build (PlanningPanel pattern)
+m_isCalculatingDose = true;
+m_state.taskRunning = true;
+m_state.cancelFlag = false;
 
-std::thread([&state]() {
-    auto engine = DoseEngineFactory::create("PencilBeam");
-    engine->setCancelFlag(&state.cancelFlag);
-    engine->setProgressCallback([&](int beam, int total, const std::string& msg) {
-        state.taskProgress = float(beam) / total;
-        state.taskStatus = msg;
-    });
-    
-    state.dij = std::make_shared<DoseInfluenceMatrix>(
-        engine->calculateDij(*state.plan, *state.stf, *state.patientData, *state.doseGrid));
-    
-    state.taskRunning = false;
-}).detach();
+m_doseThread = std::thread([this]() {
+    try {
+        DoseCalcPipelineOptions opts;      // resolution, backend, fluence pixel, threads, ...
+        auto result = DoseCalculationPipeline::run(
+            *m_state.plan, *m_state.stf, *m_state.patientData, opts,
+            [this](int current, int total) {   // per-beam progress
+                m_doseCurrentBeam = current;
+                m_doseTotalBeams = total;
+            },
+            &m_state.cancelFlag);
+
+        m_state.computeGrid = result.doseGrid;
+        m_state.doseOp = result.doseOp;
+        m_doseStatusMessage = "Matrix-free model ready";
+        m_state.doseModelJustComputed = true;
+    } catch (const std::exception& e) {
+        m_doseStatusMessage = "Error: " + std::string(e.what());
+    }
+    m_doseCalcDone = true;
+});
 ```
 
-**Cancellation:** Panels check `state.taskRunning` to show progress and disable buttons. The cancel flag propagates to the engine via `IDoseEngine::setCancelFlag()`.
+The render thread polls `m_doseCalcDone`, joins `m_doseThread`, and clears `m_state.taskRunning`
+when the worker finishes; results are only read on the render thread.
+
+**Cancellation:** Panels check `state.taskRunning` to show progress and disable buttons. The cancel flag propagates to the pipeline and from there to the engine.
 
 ## Related Documentation
 

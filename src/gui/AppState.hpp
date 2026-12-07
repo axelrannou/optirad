@@ -8,7 +8,6 @@
 #include "core/Machine.hpp"
 #include "steering/StfProperties.hpp"
 #include "phsp/PhaseSpaceBeamSource.hpp"
-#include "dose/DoseInfluenceMatrix.hpp"
 #include "dose/IDoseOperator.hpp"
 #include "dose/DoseMatrix.hpp"
 #include "dose/DoseStore.hpp"
@@ -55,15 +54,14 @@ struct GuiAppState {
     std::vector<std::shared_ptr<PhaseSpaceBeamSource>> phaseSpaceSources;
 
     // ── Dose calculation state ──
-    std::shared_ptr<DoseInfluenceMatrix> dij;       // stored-Dij engine only
-    std::shared_ptr<IDoseOperator> doseOp;          // dij or matrix-free operator
+    std::shared_ptr<IDoseOperator> doseOp;          // the matrix-free operator
     DoseComputeBackend computeBackend = DoseComputeBackend::Auto;
     size_t gpuMemoryBudgetMiB = 0;
     double fluencePixelMm = DoseCalcPipelineOptions{}.fluencePixelMm;  // for the final dose gather
     std::shared_ptr<Grid> displayGrid;      // Grid synced with doseResult for rendering
-    std::shared_ptr<Grid> computeGrid;      // Computation grid for Dij / optimization
+    std::shared_ptr<Grid> computeGrid;      // Computation grid for the dose operator / optimization
 
-    /// Dose settings of a DAO plan, which needs no Dij or fluence model: only the dose grid and the engine settings.
+    /// Dose settings of a DAO plan, which needs no fluence model up front: only the dose grid and the engine settings.
     struct DaoDoseSettings {
         std::array<double, 3> resolution = DoseCalcPipelineOptions{}.resolution;
         int numThreads = 0;
@@ -121,8 +119,7 @@ struct GuiAppState {
         std::shared_ptr<Stf> stf;
         std::vector<std::shared_ptr<PhaseSpaceBeamSource>> phaseSpaceSources;
         std::vector<ObjectiveSpec> optimizationSpecs;
-        std::shared_ptr<DoseInfluenceMatrix> dij;   // kept for the working plan only
-        std::shared_ptr<IDoseOperator> doseOp;
+        std::shared_ptr<IDoseOperator> doseOp;     // kept for the working plan only
         std::shared_ptr<Grid> computeGrid;
     };
     std::unordered_map<int, std::shared_ptr<Plan>> dosePlans;     // dose entry ID -> plan that delivers it
@@ -143,7 +140,7 @@ struct GuiAppState {
 
     // ── Async task state ──
     std::atomic<bool> cancelFlag{false};
-    std::string taskStatus;   // e.g. "Calculating Dij..."
+    std::string taskStatus;   // e.g. "Building matrix-free model..."
     float taskProgress = 0.f; // 0..1
     bool taskRunning = false;
 
@@ -153,7 +150,7 @@ struct GuiAppState {
     /// them to suggest switching to the next workspace.
     std::atomic<bool> dicomImportJustFinished{false};
     std::atomic<bool> planJustCreated{false};
-    std::atomic<bool> dijJustComputed{false};
+    std::atomic<bool> doseModelJustComputed{false};
 
     // Workflow state
     bool dicomLoaded() const { return patientData != nullptr; }
@@ -169,8 +166,8 @@ struct GuiAppState {
     bool phaseSpaceLoaded() const {
         return !phaseSpaceSources.empty() && phaseSpaceSources[0]->isBuilt();
     }
-    bool dijComputed() const { return doseOp != nullptr && (!dij || dij->getNumNonZeros() > 0); }
-    /// DAO on a VMAT plan skips the Dij / fluence optimization stages.
+    bool doseOperatorReady() const { return doseOp != nullptr; }
+    /// DAO on a VMAT plan skips the fluence optimization stage.
     bool directDao() const {
         return plan && plan->isVmat();
     }
@@ -351,12 +348,12 @@ struct GuiAppState {
     }
 
     /// Make `target` the current plan: the current plan is parked (if a dose or the working plan uses it) and
-    /// the target's parked state (beams, objectives, Dij of the working plan) restored.
+    /// the target's parked state (beams, objectives, dose operator of the working plan) restored.
     void switchToPlan(const std::shared_ptr<Plan>& target) {
         if (target == plan) return;
         if (plan && (plan == workingPlan || plan == importedPlan || planHasDose(plan.get()))) {
-            PlanContext ctx{plan, stfProps, stf, phaseSpaceSources, optimizationSpecs, nullptr, nullptr, nullptr};
-            if (plan == workingPlan) { ctx.dij = dij; ctx.doseOp = doseOp; ctx.computeGrid = computeGrid; }
+            PlanContext ctx{plan, stfProps, stf, phaseSpaceSources, optimizationSpecs, nullptr, nullptr};
+            if (plan == workingPlan) { ctx.doseOp = doseOp; ctx.computeGrid = computeGrid; }
             parkedPlans[plan.get()] = std::move(ctx);
         }
         PlanContext next;
@@ -370,7 +367,6 @@ struct GuiAppState {
         stf = next.stf;
         phaseSpaceSources = std::move(next.phaseSpaceSources);
         optimizationSpecs = std::move(next.optimizationSpecs);
-        dij = next.dij;
         doseOp = next.doseOp;
         computeGrid = next.computeGrid;
         optimizedWeights.clear();
@@ -392,13 +388,12 @@ struct GuiAppState {
     void resetPlan() {
         plan.reset(); stfProps.reset(); stf.reset(); phaseSpaceSources.clear(); optimizationSpecs.clear();
         clearDaoStage();
-        resetDij();
+        resetDoseOperator();
     }
-    void resetStf() { stfProps.reset(); stf.reset(); clearDaoStage(); resetDij(); }
+    void resetStf() { stfProps.reset(); stf.reset(); clearDaoStage(); resetDoseOperator(); }
     void clearDaoStage() { daoStageStf.reset(); daoStage = daoStages = 0; daoStageSpacingDeg = 0.0; }
     void resetPhaseSpace() { phaseSpaceSources.clear(); }
-    void resetDij() {
-        dij.reset();
+    void resetDoseOperator() {
         doseOp.reset();
         computeGrid.reset();
         optimizedWeights.clear();

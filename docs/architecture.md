@@ -20,7 +20,7 @@ optirad_core            ← Patient, Plan, Beam, Machine, Stf, Aperture, Fluence
 ├── optirad_io          ← DICOM import/export, machine loading
 ├── optirad_phsp        ← IAEA phase-space beam sources
 ├── optirad_steering    ← STF generation (header-only INTERFACE library)
-└── optirad_dose        ← Dose engines, Dij, ray tracing, plan analysis, dose manager
+└── optirad_dose        ← Dose engines, matrix-free fluence model, ray tracing, plan analysis, dose manager
     ↑
     ├── optirad_optimization ← L-BFGS-B optimizer, objectives, constraints
     └── optirad_sequencing   ← Leaf sequencing and deliverable dose
@@ -38,13 +38,13 @@ The end-to-end treatment planning workflow follows a linear pipeline:
 
 ```
  ┌─────────────┐    ┌─────────────┐    ┌─────────────┐    ┌─────────────┐    ┌──────────┐    ┌────────────┐    ┌─────────┐
- │ Load DICOM  │───▶│ Create Plan │───▶│ Generate STF│───▶│ Calculate   │───▶│ Optimize │───▶│ Sequence   │───▶│ Analyze │
- │ (io)        │    │ (core)      │    │ (steering)  │    │ Dij (dose)  │    │ (optim.) │    │ Leaves     │    │ (dose)  │
+ │ Load DICOM  │───▶│ Create Plan │───▶│ Generate STF│───▶│ Build       │───▶│ Optimize │───▶│ Sequence   │───▶│ Analyze │
+ │ (io)        │    │ (core)      │    │ (steering)  │    │ dose model  │    │ (optim.) │    │ Leaves     │    │ (dose)  │
  └─────────────┘    └─────────────┘    └─────────────┘    └─────────────┘    └──────────┘    └────────────┘    └─────────┘
      │                  │                  │                   │                 │                  │                │
- PatientData         Plan +             Stf / PSF           DoseInfluence     Optimized        Apertures +      PlanAnalysis
- (CT, ED,            Machine            beams               Matrix (Dij)      weights          deliverable      (DVH, Dx%,
- structures,                                                                                     dose             CI, HI)
+ PatientData         Plan +             Stf / PSF           FluenceDoseModel  Optimized        Apertures +      PlanAnalysis
+ (CT, ED,            Machine            beams               + Operator        weights          deliverable      (DVH, Dx%,
+ structures,                                                                   (matrix-free)    dose             CI, HI)
  optional BODY)
 ```
 
@@ -53,7 +53,7 @@ The end-to-end treatment planning workflow follows a linear pipeline:
 1. **Load DICOM** — `DicomImporter::importAll()` reads CT series, RT-STRUCT, RT-Plan, RT-Dose. HU values are converted to electron density, and `BodyContourGenerator` can create a BODY structure when no external contour is present.
 2. **Create Plan** — `PlanBuilder` configures `Plan` with machine, gantry angles, bixel width, fractions, and isocenter.
 3. **Generate STF / Build PSF** — `PhotonIMRTStfGenerator::generateStf()` creates beams with target-aware ray positions for generic machines, while `PhaseSpaceBuilder` creates one `PhaseSpaceBeamSource` per beam for phase-space machines.
-4. **Calculate Dij** — `DoseCalculationPipeline` creates the dose grid, checks cache state, and calls `PencilBeamEngine::calculateDij()`. Results are cached via `DijSerializer`.
+4. **Build dose model** — `DoseCalculationPipeline` creates the dose grid and calls `PencilBeamEngine::buildFluenceModel()`, wrapping the result in a `FluenceDoseOperator`. The dose is matrix-free: nothing proportional to a dose-influence matrix is stored, and CUDA is a hard requirement.
 5. **Optimize** — `OptimizationPipeline` builds objectives, runs `LBFGSOptimizer`, computes forward dose, and stores statistics.
 6. **Sequence Leaves** — `LeafSequencingPipeline` converts optimized weights into `FluenceMap`s, sequences apertures, and recomputes deliverable dose.
 7. **Analyze** — `PlanAnalysis::computeStats()` and `computeDVHCurves()` generate per-structure statistics and DVH data for both optimized and deliverable dose maps.
@@ -87,12 +87,16 @@ auto optimizer = OptimizerFactory::create("LBFGS");
 
 `ObjectiveFunction` defines the abstract `compute()` and `gradient()` methods, with shared logic for weight, structure binding, and voxel index mapping. Four concrete implementations specialize the computation.
 
-### COO → CSR Builder (DoseInfluenceMatrix)
+### Matrix-Free Dose Operator (FluenceDoseModel / FluenceDoseOperator)
 
-The dose influence matrix uses a two-phase construction:
-1. **Build phase (COO):** Threads call `appendBatch()` with (row, col, value) triplets — lock-free accumulation.
-2. **Per-beam blocks (CSR):** `endBlock()` converts each beam's triplets to a compressed sparse row block (uint32 columns, float values) and frees the COO memory.
-3. **Finalize:** `finalize()` makes the matrix read-only; matrix-vector products run over the blocks.
+The stored dose-influence matrix (Dij) engine was removed; the matrix-free pencil beam path is the only
+dose representation:
+1. **Build phase:** `PencilBeamEngine::buildFluenceModel()` traces radiological depths on the GPU and stores
+   per-beam voxel geometry only (about 24 B per voxel and beam).
+2. **Evaluation:** bixel weights are rasterized into fluence images and convolved with the lateral kernels via
+   FFT (`FluenceDoseOperator::computeDose`); the adjoint gathers the gradient back to bixels.
+3. **CUDA is required:** the operator refuses a model without its CUDA backend; the CPU rasterize/gather/FFT
+   paths stay compiled only as the test reference (explicit test opt-in).
 
 ### Pipeline Pattern
 
@@ -100,7 +104,7 @@ Both CLI and GUI orchestrate the planning workflow as a sequential pipeline, wit
 
 ### Shared State
 
-- **Workflow layer:** `WorkflowState` holds the shared planning data (`PatientData`, `Plan`, `Stf`, `Dij`, optimized weights, deliverable dose, `DoseManager`).
+- **Workflow layer:** `WorkflowState` holds the shared planning data (`PatientData`, `Plan`, `Stf`, matrix-free dose operator, optimized weights, deliverable dose, `DoseManager`).
 - **GUI:** `GuiAppState` extends that model with async task state, dose-selection caches, and view-refresh bookkeeping.
 
 ### PIMPL (Pointer to Implementation)
@@ -152,7 +156,7 @@ OptiRad uses three parallelism strategies:
    - Dose calculation (per-beam, per-ray parallel iteration)
    - STF generation (parallel beam construction)
    - Voxel dilation (parallel neighbor search)
-   - Dij matrix-vector products
+   - Matrix-free fluence model preparation (per-beam record build)
 
 2. **TBB** — Used for task-parallel RT-STRUCT parsing (when available):
    - `RTStructParser` parallelizes structure extraction across ROIs
@@ -178,14 +182,15 @@ PatientData
 
 `PatientData` is created by `DicomImporter` and shared (via `std::shared_ptr`) across all pipeline stages.
 
-### Dose Influence Matrix: `DoseInfluenceMatrix`
+### Dose Operator: `IDoseOperator` (matrix-free)
 
-The Dij matrix maps bixel weights to voxel doses: $d = D_{ij} \cdot w$
+The linear map from bixel weights to voxel doses, $d = A \cdot w$, is implemented by `FluenceDoseOperator`
+over a `FluenceDoseModel` — no matrix proportional to voxels × bixels is ever stored.
 
 - **Dimensions:** `numVoxels × numBixels` (typically millions × thousands)
-- **Storage:** Sparse CSR after finalization
+- **Storage:** per-beam voxel geometry (about 24 B per voxel and beam) plus fluence-image FFT spectra
 - **Key operations:**
-  - `computeDose(weights)` → dose vector
+  - `computeDose(weights)` → dose vector (rasterize + FFT convolution, on GPU)
   - `accumulateTransposeProduct(gradient, output)` → transpose for optimization gradient
 
 ### Optimization Loop
@@ -197,7 +202,7 @@ The Dij matrix maps bixel weights to voxel doses: $d = D_{ij} \cdot w$
                     └─────────┬───────────┘
                               │
                     ┌─────────▼───────────┐
-                    │  dose = Dij × w      │
+                    │  dose = A · w        │
                     └─────────┬───────────┘
                               │
                     ┌─────────▼───────────┐
@@ -207,7 +212,7 @@ The Dij matrix maps bixel weights to voxel doses: $d = D_{ij} \cdot w$
                               │
                     ┌─────────▼───────────┐
                     │  Gradient w.r.t. w   │
-                    │  ∇w = Dij^T × ∇f    │
+                    │  ∇w = Aᵀ × ∇f       │
                     └─────────┬───────────┘
                               │
                     ┌─────────▼───────────┐
@@ -232,7 +237,7 @@ For detailed documentation of each module, see:
 - [Core Module](core.md) — Patient, Plan, Beam, Machine, Stf
 - [Geometry Module](geometry.md) — Grid, Volume, Structure, coordinate systems
 - [I/O Module](io.md) — DICOM import/export, machine loading
-- [Dose Module](dose.md) — Dose engines, Dij matrix, ray tracing, plan analysis
+- [Dose Module](dose.md) — Dose engines, matrix-free dose operator, ray tracing, plan analysis
 - [Optimization Module](optimization.md) — L-BFGS-B optimizer, objective functions, constraints
 - [Phase-Space Module](phsp.md) — IAEA format, beam sources
 - [Segmentation Module](segmentation.md) — Automatic BODY contour generation from CT

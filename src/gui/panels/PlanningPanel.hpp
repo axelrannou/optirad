@@ -12,7 +12,7 @@
 
 namespace optirad {
 
-/// Treatment planning panel: creates plans, generates STF, computes Dij.
+/// Treatment planning panel: creates plans, generates STF, builds the matrix-free dose model.
 ///
 /// Provides controls for:
 ///  - Radiation mode and machine selection
@@ -81,25 +81,22 @@ private:
     std::thread m_stfThread;
     std::string m_stfStatusMessage;
 
-    // Dij calculation
-    bool m_isCalculatingDij = false;
-    std::atomic<bool> m_dijCalcDone{false};
-    std::thread m_dijThread;
-    std::string m_dijStatusMessage;
-    int m_dijCurrentBeam = 0;
-    int m_dijTotalBeams = 0;
+    // Matrix-free dose model build
+    bool m_isCalculatingDose = false;
+    std::atomic<bool> m_doseCalcDone{false};
+    std::thread m_doseThread;
+    std::string m_doseStatusMessage;
+    int m_doseCurrentBeam = 0;
+    int m_doseTotalBeams = 0;
 
     // Dose calc options
     float m_doseResolution[3] = {static_cast<float>(DoseCalcPipelineOptions{}.resolution[0]),
                                  static_cast<float>(DoseCalcPipelineOptions{}.resolution[1]),
                                  static_cast<float>(DoseCalcPipelineOptions{}.resolution[2])};
-    int   m_engineIdx = 1;              // 0 = stored Dij, 1 = matrix-free
     float m_fluencePixelMm = static_cast<float>(DoseCalcPipelineOptions{}.fluencePixelMm);
     int m_computeBackendIdx = 0;  // index into {"Auto","CUDA"}; maps to DoseComputeBackend via +1
     int m_gpuMemoryBudgetMiB = 0;
-    float m_relativeThreshold = static_cast<float>(100.0 * DoseCalcPipelineOptions{}.relativeThreshold);   // %
     bool  m_excludeExternal = DoseCalcPipelineOptions{}.excludeExternal;
-    float m_absoluteThreshold = static_cast<float>(DoseCalcPipelineOptions{}.absoluteThreshold);
     int m_numThreads = 0;
 
     /// Imported RTPLAN section: summary, "Apply RTPLAN settings" and the dose of its leaves.

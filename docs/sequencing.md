@@ -59,15 +59,18 @@ The result stores both the deliverable aperture sequence and the quantized fluen
 Computes effective bixel weights and dose from the sequenced representation.
 
 ```cpp
+struct DeliverableDoseResult {
+    std::vector<double> deliverableWeights;
+    std::shared_ptr<DoseMatrix> dose;
+};
+
 class DeliverableDoseCalculator {
 public:
-    static std::vector<double> computeDeliverableWeights(
-        const std::vector<LeafSequenceResult>& sequences,
-        const Stf& stf);
-
-    static std::shared_ptr<DoseMatrix> computeDeliverableDose(
-        const DoseInfluenceMatrix& dij,
-        const std::vector<double>& deliverableWeights,
+    static DeliverableDoseResult compute(
+        const std::vector<LeafSequenceResult>& beamSequences,
+        const Stf& stf,
+        const IDoseOperator& doseOp,
+        const MachineGeometry& mlc,
         const Grid& doseGrid);
 };
 ```
@@ -103,7 +106,7 @@ That workflow is orchestrated in the shared pipeline layer by `core/workflow/Lea
 
 Delivery mode is chosen at planning time (`SMLC` or `VMAT`, `Plan::setDeliveryMode`). For VMAT the arc is defined by start angle, stop angle, direction and couch angle (`ArcSpec`), plus a control-point spacing (`VmatSettings`). The GUI exposes only the control-point spacing; the arc sector width (`optimizationSpacingDeg`, one STF beam per sector, used for geometry only) is derived from it as the smallest multiple of the control-point spacing at or near 10 degrees (`VmatSettings::deriveOptimizationSpacingDeg`), and can still be set explicitly via the CLI `--opt-spacing`.
 
-VMAT plans are always optimized with progressive-resolution DAO, the approach of Eclipse's VMAT optimizer (progressive resolution sampling, Otto 2008). No Dij and no fluence optimization are needed: DAO runs straight after planning.
+VMAT plans are always optimized with progressive-resolution DAO, the approach of Eclipse's VMAT optimizer (progressive resolution sampling, Otto 2008). No fluence model build and no fluence optimization are needed: DAO runs straight after planning.
 
 1. **Conformal seed** (`ArcSequencer::conformalSeed`): every leaf pair is opened over the target projection at widely spaced control points (`coarsestSpacingDeg`, default 16 deg) with 1 MU each; the MU scale is then calibrated against the objectives.
 2. **Leaf positions and MU are optimized directly** against the dose objectives and the NTO with a bounded L-BFGS (`refineLeaves`), using an exact-gradient matrix-free dose model with integrated leaf motion (`integrateLeafMotion`, `--no-icm` to disable).

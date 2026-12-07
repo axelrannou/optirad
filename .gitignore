@@ -46,7 +46,6 @@ build/
 #data files
 data/dicom/*/
 data/nrrd/*/
-data/dij_cache/
 data/export/*   
 
 # machine data (too large to be stored in git)

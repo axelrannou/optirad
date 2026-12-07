@@ -1,6 +1,6 @@
 # Dose Calculation Module (`optirad_dose`)
 
-The dose module provides the dose calculation engine, sparse dose influence matrix, ray tracing algorithms, plan analysis, dose storage, multi-dose management, and supporting mathematical tools.
+The dose module provides the matrix-free dose calculation engine, ray tracing algorithms, plan analysis, dose storage, multi-dose management, and supporting mathematical tools.
 
 **Library:** `optirad_dose`  
 **Dependencies:** `optirad_core`, `optirad_geometry`  
@@ -13,13 +13,11 @@ The dose module provides the dose calculation engine, sparse dose influence matr
 | `IDoseEngine.hpp` | Abstract dose engine interface |
 | `DoseEngineFactory.hpp/cpp` | Factory for creating engines |
 | `engines/PencilBeamEngine.hpp/cpp` | Bortfeld SVD pencil beam engine |
-| `DoseInfluenceMatrix.hpp/cpp` | Sparse Dij matrix (COO → CSR) |
 | `FluenceDoseModel.hpp/cpp` | Matrix-free pencil beam model (per-beam voxel geometry, FFT dose) |
 | `FluenceDoseOperator.hpp/cpp` | `IDoseOperator` adapter over a `FluenceDoseModel` |
-| `IDoseOperator.hpp` | Linear weight→dose map interface (Dij or matrix-free) |
+| `IDoseOperator.hpp` | Linear weight→dose map interface |
 | `DoseMatrix.hpp/cpp` | 3D dose result grid |
 | `DoseManager.hpp` | Multi-dose selection, comparison, and stats cache |
-| `DijSerializer.hpp/cpp` | Binary serialization + caching |
 | `SiddonRayTracer.hpp/cpp` | Siddon 1985 ray-voxel tracing |
 | `CudaRayTracer.hpp/cu` | GPU Siddon radiological-depth trace (persistent per-thread buffers) |
 | `SSDCalculator.hpp/cpp` | Source-to-surface distance |
@@ -42,14 +40,10 @@ using DoseCalcProgressCallback = std::function<void(int, int, const std::string&
 class IDoseEngine {
     virtual std::string getName() const = 0;
 
-    virtual DoseInfluenceMatrix calculateDij(
+    virtual DoseMatrix calculateDoseDirect(
         const Plan& plan, const Stf& stf,
-        const PatientData& patientData, const Grid& doseGrid) = 0;
-
-    virtual DoseMatrix calculateDose(
-        const DoseInfluenceMatrix& dij,
-        const std::vector<double>& weights,
-        const Grid& grid) = 0;
+        const PatientData& patientData, const Grid& doseGrid,
+        const std::vector<double>& weights);   // CUDA-only; throws without a device
 
     void setProgressCallback(DoseCalcProgressCallback cb);
     void setCancelFlag(std::atomic<bool>* flag);
@@ -61,10 +55,9 @@ class IDoseEngine {
 
 ```cpp
 struct DoseCalcOptions {
-    double absoluteThreshold = 1e-6;    // Minimum absolute dose to store (Gy)
-    double relativeThreshold = 1e-4;   // Minimum relative dose fraction per bixel
-    bool excludeExternal = true;        // no Dij rows for body-only voxels (coarse lattice kept)
+    bool excludeExternal = true;        // no dose rows for body-only voxels (coarse lattice kept)
     int externalSampleStep = 3;         // keep every n-th body voxel per axis
+    bool divergentBixels = true;        // required by the matrix-free model
     int numThreads = 0;                 // 0 = use all available threads
 };
 ```
@@ -81,14 +74,15 @@ Implements the Bortfeld (1993) SVD pencil beam algorithm with FFT-convolved late
 class PencilBeamEngine : public IDoseEngine {
     std::string getName() const override;   // "PencilBeam"
 
-    DoseInfluenceMatrix calculateDij(
+    DoseMatrix calculateDoseDirect(
         const Plan& plan, const Stf& stf,
-        const PatientData& patientData, const Grid& doseGrid) override;
+        const PatientData& patientData, const Grid& doseGrid,
+        const std::vector<double>& weights) override;   // CUDA ray deposition
 
-    DoseMatrix calculateDose(
-        const DoseInfluenceMatrix& dij,
-        const std::vector<double>& weights,
-        const Grid& grid) override;
+    FluenceDoseModel buildFluenceModel(
+        const Plan& plan, const Stf& stf,
+        const PatientData& patientData, const Grid& doseGrid,
+        const FluenceModelOptions& options = {});
 };
 ```
 
@@ -110,7 +104,7 @@ Where the three kernel components are:
 3. **Radiological depth** — Use `RadDepthCalculator` to compute water-equivalent depths through electron density
 4. **Depth dose** — Apply Bortfeld analytical depth-dose model with SVD decomposition
 5. **Lateral convolution** — Convolve fluence with lateral spread kernels using `FFT2D`
-6. **Assembly** — Populate `DoseInfluenceMatrix` with (voxel, bixel, dose) triplets
+6. **Assembly** — Emit per-beam voxel records for the `FluenceDoseModel` (or deposit directly for `calculateDoseDirect()`)
 
 #### Machine Parameters Used
 
@@ -152,9 +146,8 @@ compiles (CI, GPU-less dev boxes) but dose calculation throws at runtime. The CP
 FFT paths stay compiled as the reference implementation for the CPU-vs-CUDA comparison tests, which
 opt in explicitly twice: `FluenceModelOptions::allowCpuModelForTests` to build the host-only model
 and `FluenceDoseOperator::RequireCuda::No` to wrap it in an operator; production callers never pass
-either. The legacy stored-Dij path still records `CPU` as its compute backend; `computeDomainCovered-
-FinalDose()` maps it to Auto (the final-dose model is matrix-free and CUDA-required regardless of
-which engine produced the Dij) — removed with the Dij engine (M4).
+either. `computeDomainCoveredFinalDose()` additionally maps a `DoseComputeBackend::CPU` request to
+Auto, so the test-only reference backend can never reach a production final dose.
 `calculateDoseDirect()` is CUDA-only as well (it forces GPU radiological-depth tracing internally
 and restores the caller's options afterwards).
 
@@ -181,7 +174,7 @@ sequential calls are bitwise identical (`CudaRayTracerTest.ConcurrentDepthCallsA
 `FluenceModelOptions::coverFullDomain` selects the voxel set:
 
 - **false (default, optimize loop):** the structures plus a coarse lattice of body voxels
-  (`externalSampleStep`), matching `calculateDij()`. The model reports `hasAllRows() == false`;
+  (`externalSampleStep`), matching the direct-dose voxel selection. The model reports `hasAllRows() == false`;
   the normal tissue objective still reads `isRowComputed()` and sees the same voxels.
 - **true (final dose):** every voxel of the external body — the exact domain `calculateDoseDirect()`
   deposits into — so `hasAllRows() == true`. The pipelines use such a model to produce the plan's
@@ -238,105 +231,6 @@ phase and ~6 % on a 36-beam arc stage's adjoint phase (gather cost unchanged), w
 ~+8-10 % on a full DAO run — the price of reproducibility on the primary GPU path.
 `test_fluence_dose_model` (`CudaFluenceTest.RepeatedEvaluationIsBitwiseIdentical`) asserts repeated
 `computeDose`/`computeGradient` calls return identical bits.
-
-## Dose Influence Matrix
-
-### DoseInfluenceMatrix
-
-Sparse matrix mapping bixel weights to voxel doses: $\vec{d} = D_{ij} \cdot \vec{w}$
-
-Uses a two-phase construction pattern:
-
-```cpp
-class DoseInfluenceMatrix {
-    DoseInfluenceMatrix(size_t numVoxels, size_t numBixels);
-
-    // Phase 1: COO construction
-    void setValue(size_t voxel, size_t bixel, double value);
-    void reserveNonZeros(size_t nnz);
-    void appendBatch(const std::vector<uint32_t>& rows,
-                     const std::vector<uint32_t>& cols,
-                     const std::vector<float>& vals);
-    void endBlock();                   // close pending COO into one CSR block (one per beam)
-
-    // Phase transition
-    void finalize();                   // closes any pending block, makes read-only
-    bool isFinalized() const;
-
-    // Phase 2: CSR access
-    double getValue(size_t voxel, size_t bixel) const;
-    double operator()(size_t voxel, size_t bixel) const;
-
-    // Key operations
-    std::vector<double> computeDose(const std::vector<double>& weights) const;
-    void accumulateTransposeProduct(const std::vector<double>& voxelGrad,
-                                    std::vector<double>& grad) const;
-
-    // Dimensions
-    size_t getNumVoxels() const;
-    size_t getNumBixels() const;
-    size_t getNumNonZeros() const;
-
-    // Block access (for serialization)
-    const std::vector<Block>& getBlocks() const;   // Block = {rowPtrs, colIndices (uint32), values (float)}
-    void addBlock(Block block);
-    void loadCSR(std::vector<size_t> rowPtrs,
-                 std::vector<size_t> colIndices,
-                 std::vector<double>  values);
-};
-```
-
-#### COO → CSR Storage
-
-**COO (Coordinate) format** — Used during construction:
-- Triplets `(row, col, value)` appended in arbitrary order
-- Thread-safe batch append via `appendBatch()`
-
-**CSR (Compressed Sparse Row) blocks** — Used for computation:
-- The engine closes one block per beam (`endBlock()`), so only one beam's COO entries are in memory at a time
-- `rowPtrs[i]` = start of row `i` in `colIndices`/`values`; columns are global bixel indices
-- 8 bytes per non-zero (uint32 column + float value); sums are accumulated in double
-- `computeDose()` and the transpose product loop over the blocks
-
-#### Key Operations
-
-**Forward:** Compute dose from weights (used in optimization loop):
-```cpp
-std::vector<double> dose = dij.computeDose(weights);
-// dose[v] = Σ_b dij(v,b) × weights[b]
-```
-
-**Transpose:** Compute gradient w.r.t. weights (used for L-BFGS-B):
-```cpp
-dij.accumulateTransposeProduct(voxelGradient, weightGradient);
-// weightGradient[b] += Σ_v dij(v,b) × voxelGradient[v]
-```
-
-### DijSerializer
-
-Binary serialization with deterministic caching.
-
-```cpp
-class DijSerializer {
-    static bool save(const DoseInfluenceMatrix& dij, const std::string& filePath);
-    static DoseInfluenceMatrix load(const std::string& filePath);
-    static bool exists(const std::string& filePath);
-
-    static std::string buildCacheKey(const std::string& patientName,
-                                      int numBeams, double bixelWidth, double doseResX);
-    static std::string getCacheDir();
-};
-```
-
-**Binary format (v3):**
-- Magic: `"ODIJ"` (4 bytes)
-- Version: `3` (uint32)
-- Dimensions: numVoxels, numBixels, numBlocks (uint64 each)
-- Per block: nnz (uint64), rowPtrs (uint32), colIndices (uint32), values (float)
-
-**Cache key format:** `<PatientName>_<numBeams>beams_bw<bixelWidth>_res<resolution>mm_thr<relativeThreshold>_e<engineVersion>.dij`
-
-Example: `DOE^JOHN_90beams_bw7.0_res2.5mm.dij`
 
 ### DoseMatrix
 
@@ -575,23 +469,20 @@ Used by the pencil beam engine for interpolating depth-dependent kernel values a
 ## Usage Example
 
 ```cpp
-// Create engine
+// Build the matrix-free dose operator (CUDA required)
 auto engine = DoseEngineFactory::create("PencilBeam");
-engine->setOptions({.absoluteThreshold = 1e-6, .relativeThreshold = 1e-4});
+engine->setOptions({.excludeExternal = true});
 engine->setProgressCallback([](int beam, int total, const std::string& msg) {
     std::cout << "Beam " << beam << "/" << total << ": " << msg << "\n";
 });
 
-// Calculate Dij
 auto doseGrid = Grid::createDoseGrid(patientData->getGrid(), {2.5, 2.5, 2.5});
-auto dij = engine->calculateDij(*plan, *stf, *patientData, doseGrid);
-
-// Check cache
-std::string cacheKey = DijSerializer::buildCacheKey("DOE^JOHN", 9, 7.0, 2.5);
-DijSerializer::save(dij, cacheKey);
+auto model = std::make_shared<FluenceDoseModel>(
+    engine->buildFluenceModel(*plan, *stf, *patientData, doseGrid));
+FluenceDoseOperator op(model, stf);
 
 // Compute dose from optimized weights
-auto doseMatrix = engine->calculateDose(dij, weights, doseGrid);
+std::vector<double> dose = op.computeDose(weights);
 
 // Analyze
 auto stats = PlanAnalysis::computeStats(doseMatrix, *patientData, doseGrid, 60.0);
@@ -602,5 +493,5 @@ auto dvhCurves = PlanAnalysis::computeDVHCurves(stats, doseMatrix.getMax());
 ## Related Documentation
 
 - [Architecture](architecture.md) — Pipeline overview and module dependencies
-- [Optimization Module](optimization.md) — Uses Dij for fluence optimization
+- [Optimization Module](optimization.md) — Uses the dose operator for fluence optimization
 - [Geometry Module](geometry.md) — Grid and Volume used for dose calculation

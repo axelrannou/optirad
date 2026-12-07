@@ -10,7 +10,7 @@ A modern, modular C++17 treatment planning system (TPS) for radiotherapy optimiz
 - **Structure Management**: Import and visualize ROIs (targets, OARs, external) with contour rasterization
 - **Automatic BODY Contouring**: Generate an EXTERNAL/BODY structure from CT when no external contour is available
 - **Dose Calculation**: Bortfeld SVD pencil beam engine with Siddon ray tracing, FFT lateral convolution, and electron density conversion
-- **Dose Influence Matrix**: Sparse Dij (COO → CSR) with binary caching and deterministic filenames
+- **Matrix-free dose operator**: per-beam voxel geometry + FFT fluence convolution on GPU; nothing proportional to a dose matrix is stored
 - **Optimization**: L-BFGS-B optimizer with squared deviation/overdose/underdose and DVH-based objectives, Eclipse-style normal tissue objective (NTO); VMAT by progressive-resolution direct aperture optimization
 - **Optimization Diagnostics**: Terminal objective/penalty cost breakdowns and DAO stage, iteration, machine-limit and stopping logs ([details](docs/optimization.md#terminal-diagnostics))
 - **Live DAO Progress**: Per-resolution objective/MU charts and weighted penalty bars in the Leaf Sequencing panel, with histories retained per arc dose
@@ -91,7 +91,7 @@ cd build
 | `plan [options]` | Create a treatment plan |
 | `generateStf` | Generate steering file (Generic machines) |
 | `loadPhaseSpace [options]` | Load phase-space beam source (PhaseSpace machines) |
-| `doseCalc [options]` | Calculate dose influence matrix (Dij) |
+| `doseCalc [options]` | Build the matrix-free dose model |
 | `optimize [options]` | Run fluence optimization |
 | `info` | Display current state information |
 | `phsp-info` | Display phase-space source details |
@@ -118,7 +118,10 @@ cd build
 
 ```
 --dose-resolution <mm>       Dose grid resolution (default: 2.5)
---no-cache                   Disable Dij cache
+--fluence-pixel <mm>         Fluence pixel size (default: 1.5)
+--backend <auto|cuda>        Compute backend (default: auto; CUDA is required)
+--gpu-memory-mb <MiB>        GPU residency budget (0 = auto)
+--threads <n>                Model-build threads (0 = all)
 ```
 
 #### Optimization Options
@@ -164,7 +167,7 @@ cd build
 | Panel | Description |
 |-------|-------------|
 | **Patient Panel** | DICOM import dialog, file browser, patient demographics, structure list with visibility toggles |
-| **Planning Panel** | Plan configuration (radiation mode, machine, gantry angles, bixel width, fractions), create plan / generate STF / calculate Dij |
+| **Planning Panel** | Plan configuration (radiation mode, machine, gantry angles, bixel width, fractions), create plan / generate STF / build matrix-free dose model |
 | **STF Panel** | STF generation details, per-beam visibility toggles, progress tracking |
 | **Phase-Space Panel** | Phase-space beam loading, per-beam visibility, particle statistics, energy histograms |
 | **Optimization Panel** | Per-structure objective configuration (5 types), optimizer settings, NTO, VMAT DAO settings and live progress, async optimization |
@@ -225,10 +228,6 @@ Two machine types are supported:
   An imported RTPLAN selects `TrueBeamSTx_6X` or `TrueBeamSTx_6FFF` from its beams' energy and fluence mode (DICOM Primary Fluence Mode STANDARD / NON_STANDARD FFF).
 - **Varian TrueBeam 6MV** — Phase-space machine defined by a folder (`data/machines/Varian_TrueBeam6MV/`): JSON config + multiple IAEA phase-space file pairs (`.IAEAheader` + `.IAEAphsp`)
 
-### Dij Cache
-
-Computed dose influence matrices are cached in `data/dij_cache/` with deterministic filenames based on patient name, beam count, bixel width, and resolution (e.g., `DOE^JOHN_90beams_bw7.0_res2.5mm.dij`).
-
 ### Sample Data
 
 ```
@@ -237,7 +236,6 @@ data/
 │   ├── JOHN_DOE/           # Sample DICOM dataset
 │   ├── JANE_DOE/           # Sample DICOM dataset
 │   └── JOHN_DOE_LUNG/      # Sample lung DICOM dataset
-├── dij_cache/              # Cached Dij matrices (.dij binary)
 ├── machines/
 │   ├── machine_photons_Generic.json
 │   ├── machine_photons_TrueBeamSTx_6X.json
@@ -318,10 +316,8 @@ optirad/
 │   ├── dose/                           # Dose calculation
 │   │   ├── IDoseEngine.hpp             # Abstract dose engine interface
 │   │   ├── DoseEngineFactory.hpp/cpp   # Factory: create engines by name
-│   │   ├── DoseInfluenceMatrix.hpp/cpp # Sparse Dij matrix (COO → CSR)
 │   │   ├── DoseMatrix.hpp/cpp          # 3D dose grid result
 │   │   ├── DoseManager.hpp             # Multi-dose selection, comparison, and stats cache
-│   │   ├── DijSerializer.hpp/cpp       # Binary Dij serialization + caching
 │   │   ├── SiddonRayTracer.hpp/cpp     # Siddon 1985 ray-voxel intersection
 │   │   ├── SSDCalculator.hpp/cpp       # Source-to-surface distance
 │   │   ├── RadDepthCalculator.hpp/cpp  # Radiological depth via ray tracing
@@ -368,7 +364,7 @@ optirad/
 │   │   ├── panels/
 │   │   │   ├── IPanel.hpp              # Abstract panel interface
 │   │   │   ├── PatientPanel.hpp/cpp    # DICOM import, patient info, structures
-│   │   │   ├── PlanningPanel.hpp/cpp   # Plan config, STF, Dij calculation
+│   │   │   ├── PlanningPanel.hpp/cpp   # Plan config, STF, dose model build
 │   │   │   ├── StfPanel.hpp/cpp        # STF details, per-beam visibility
 │   │   │   ├── PhaseSpacePanel.hpp/cpp # Phase-space loading, statistics
 │   │   │   ├── OptimizationPanel.hpp/cpp # Objective config, optimizer settings
@@ -405,13 +401,12 @@ optirad/
 │   └── optirad_gui/
 │       └── main.cpp                    # GUI application entry point
 │
-├── tests/                              # GoogleTest unit tests (30 executables)
+├── tests/                              # GoogleTest unit tests (44 executables)
 │   ├── core/                           # test_patient, test_plan, test_beam, test_ray
 │   ├── geometry/                       # test_grid, test_volume, test_coordinate_system, test_indexing, test_voxel_dilation
 │   ├── io/                             # test_dicom_importer, test_machine_loader
-│   ├── dose/                           # test_dose_engine, test_dose_influence_matrix, test_dij_serializer, test_fft2d,
-│   │                                   # test_grid_interpolant2d, test_siddon_ray_tracer, test_ssd_calculator,
-│   │                                   # test_rad_depth_calculator, test_dij_matrad_comparison
+│   ├── dose/                           # test_dose_engine, test_fft2d, test_grid_interpolant2d,
+│   │                                   # test_siddon_ray_tracer, test_ssd_calculator, test_rad_depth_calculator
 │   ├── optimization/                   # test_lbfgs_optimizer
 │   ├── phsp/                           # test_iaea_header_parser, test_iaea_phsp_reader, test_phase_space_data,
 │   │                                   # test_phase_space_beam_source
@@ -427,7 +422,6 @@ optirad/
 └── data/                               # Runtime data
     ├── machines/                       # Machine definitions
     ├── dicom/                          # Sample DICOM datasets
-    ├── dij_cache/                      # Cached Dij matrices
     └── nrrd/                           # NRRD format data
 ```
 
@@ -449,7 +443,7 @@ optirad/
 ### 3. Pipeline Pattern
 
 Full treatment planning pipeline:
-`Load DICOM → Create Plan → Generate STF → Calculate Dij → Optimize → Sequence Leaves → Analyze`
+`Load DICOM → Create Plan → Generate STF → Build dose model → Optimize → Sequence Leaves → Analyze`
 
 ### 4. Modern C++17
 
@@ -487,7 +481,7 @@ See the [docs/](docs/) folder for detailed technical documentation:
 - [Core Module](docs/core.md) — Patient, Plan, Beam, Machine, Stf
 - [Geometry Module](docs/geometry.md) — Grid, Volume, Structure, coordinate systems
 - [I/O Module](docs/io.md) — DICOM import/export, machine loading
-- [Dose Module](docs/dose.md) — Dose engines, Dij matrix, ray tracing, plan analysis
+- [Dose Module](docs/dose.md) — Dose engines, matrix-free dose operator, ray tracing, plan analysis
 - [Optimization Module](docs/optimization.md) — L-BFGS-B optimizer, objective functions, constraints
 - [Phase-Space Module](docs/phsp.md) — IAEA format, beam sources
 - [Segmentation Module](docs/segmentation.md) — BODY contour generation from CT

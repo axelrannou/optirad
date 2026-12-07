@@ -126,7 +126,7 @@ void PlanningPanel::applyImportedPlan() {
 
 PlanningPanel::~PlanningPanel() {
     if (m_stfThread.joinable()) m_stfThread.join();
-    if (m_dijThread.joinable()) m_dijThread.join();
+    if (m_doseThread.joinable()) m_doseThread.join();
 }
 
 void PlanningPanel::update() {
@@ -137,12 +137,12 @@ void PlanningPanel::update() {
         m_state.workingPlan = m_state.plan;
     }
 
-    if (m_isCalculatingDij && m_dijCalcDone.exchange(false)) {
-        if (m_dijThread.joinable()) m_dijThread.join();
-        m_isCalculatingDij = false;
+    if (m_isCalculatingDose && m_doseCalcDone.exchange(false)) {
+        if (m_doseThread.joinable()) m_doseThread.join();
+        m_isCalculatingDose = false;
         m_state.cancelFlag = false;
         m_state.taskRunning = false;
-        Logger::info("Dij calculation complete");
+        Logger::info("Matrix-free dose model calculation complete");
     }
 }
 
@@ -615,7 +615,7 @@ void PlanningPanel::render() {
         }
 
         // Dose grid resolution
-        if (canCalcDose && !m_isCalculatingDij) {
+        if (canCalcDose && !m_isCalculatingDose) {
             ImGui::SeparatorText("Dose Grid Resolution");
             ImGui::SetNextItemWidth(95.0f);
             ImGui::InputFloat("##doseRes0", &m_doseResolution[0], 0.0f, 0.0f, "%.2f");
@@ -630,58 +630,30 @@ void PlanningPanel::render() {
 
             ImGui::Spacing();
             ImGui::Separator();
-            static const char* kEngines[] = { "Stored Dij (sparse matrix)", "Matrix-free (fluence convolution)" };
-            layout::combo("Dose engine", &m_engineIdx, kEngines, IM_ARRAYSIZE(kEngines));
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Stored Dij: fastest optimization, memory grows with beams x bixels.\n"
-                                  "Matrix-free: nothing proportional to the Dij is stored (about 24 B per voxel\n"
-                                  "and beam); every iteration convolves the fluence of each beam instead.\n"
-                                  "Use it for many beams (VMAT). Bixels diverge from the source in this mode.");
-            const bool matrixFree = (m_engineIdx == 1);
-            // Engine tuning is rarely touched; keep it behind a disclosure so
-            // the panel shows mainly the grid resolution and the run button.
+            // The matrix-free fluence model is the only dose representation (the stored-Dij
+            // engine was removed); its tuning is rarely touched, so it stays behind a
+            // disclosure and the panel shows mainly the grid resolution and the run button.
             if (ImGui::CollapsingHeader("Advanced (memory / speed)")) {
                 ImGui::Indent();
-                if (matrixFree) {
-                    static const char* kBackends[] = { "Auto", "CUDA" };
-                    layout::combo("Compute backend", &m_computeBackendIdx, kBackends, IM_ARRAYSIZE(kBackends));
-                    ImGui::SetNextItemWidth(120);
-                    ImGui::InputInt("GPU budget (MiB, 0=auto)", &m_gpuMemoryBudgetMiB);
-                    if (m_gpuMemoryBudgetMiB < 0) m_gpuMemoryBudgetMiB = 0;
-                    ImGui::SetNextItemWidth(120);
-                    ImGui::InputFloat("Fluence pixel (mm)", &m_fluencePixelMm, 0.0f, 0.0f, "%.1f");
-                    if (ImGui::IsItemHovered())
-                        ImGui::SetTooltip("1.5 mm: about 1%% mean difference to the stored Dij.\n"
-                                          "0.5 mm: about 0.1%%, but 9x the FFT cost.\nSnapped to an odd multiple of 0.5 mm.");
-                    if (m_fluencePixelMm < 0.5f) m_fluencePixelMm = 0.5f;
-                }
-
-                if (!matrixFree) {
+                static const char* kBackends[] = { "Auto", "CUDA" };
+                layout::combo("Compute backend", &m_computeBackendIdx, kBackends, IM_ARRAYSIZE(kBackends));
                 ImGui::SetNextItemWidth(120);
-                ImGui::InputFloat("Relative Threshold (%%)", &m_relativeThreshold, 0.0f, 0.0f, "%.4f");
+                ImGui::InputInt("GPU budget (MiB, 0=auto)", &m_gpuMemoryBudgetMiB);
+                if (m_gpuMemoryBudgetMiB < 0) m_gpuMemoryBudgetMiB = 0;
+                ImGui::SetNextItemWidth(120);
+                ImGui::InputFloat("Fluence pixel (mm)", &m_fluencePixelMm, 0.0f, 0.0f, "%.1f");
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Discard entries below this %% of each bixel's max dose.\n"
-                                      "Higher = less RAM, less accurate at depth.\n"
-                                      "1%% is too coarse (about -15%% dose at 10 cm).\n"
-                                      "Recommended: 0.01%%. Set 0 to disable.");
+                    ImGui::SetTooltip("1.5 mm: about 1%% mean difference to the direct dose.\n"
+                                      "0.5 mm: about 0.1%%, but 9x the FFT cost.\nSnapped to an odd multiple of 0.5 mm.");
+                if (m_fluencePixelMm < 0.5f) m_fluencePixelMm = 0.5f;
 
                 ImGui::Checkbox("Skip external/body voxels", &m_excludeExternal);
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("No Dij rows for voxels that are only in the body outline.\n"
-                                      "Saves a lot of RAM; the final dose cube is recomputed\n"
-                                      "directly after optimization. Objectives on the body\n"
-                                      "structure will not work with this option.");
-
-                ImGui::SetNextItemWidth(120);
-                ImGui::InputFloat("Absolute Threshold", &m_absoluteThreshold, 0.0f, 0.0f, "%.1f");
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Discard dose entries below this value (Gy).\n"
-                                      "Removes noise from far-field kernel tails.\n"
-                                      "Recommended: 1e-6.");
-                if (m_absoluteThreshold < 0.0f) m_absoluteThreshold = 0.0f;
-                } else {
-                    ImGui::Checkbox("Skip external/body voxels", &m_excludeExternal);
-                }
+                    ImGui::SetTooltip("No dose rows for voxels that are only in the body outline.\n"
+                                      "Saves GPU memory; the final dose cube is recomputed\n"
+                                      "with a domain-covered model after optimization.\n"
+                                      "Objectives on the body structure will not work with\n"
+                                      "this option.");
 
                 ImGui::SetNextItemWidth(120);
                 ImGui::InputInt("Threads (0=all)", &m_numThreads);
@@ -693,12 +665,12 @@ void PlanningPanel::render() {
             }
         }
 
-        if (m_isCalculatingDij) {
-            ImGui::TextColored(getThemeColors().progressText, "Calculating Dij...");
-            if (m_dijTotalBeams > 0) {
-                float progress = static_cast<float>(m_dijCurrentBeam) / static_cast<float>(m_dijTotalBeams);
+        if (m_isCalculatingDose) {
+            ImGui::TextColored(getThemeColors().progressText, "Building matrix-free model...");
+            if (m_doseTotalBeams > 0) {
+                float progress = static_cast<float>(m_doseCurrentBeam) / static_cast<float>(m_doseTotalBeams);
                 ImGui::ProgressBar(progress, ImVec2(-1, 0),
-                    (std::to_string(m_dijCurrentBeam) + "/" + std::to_string(m_dijTotalBeams) + " beams").c_str());
+                    (std::to_string(m_doseCurrentBeam) + "/" + std::to_string(m_doseTotalBeams) + " beams").c_str());
             } else {
                 ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), ImVec2(-1, 0));
             }
@@ -710,17 +682,17 @@ void PlanningPanel::render() {
         } else {
             if (!canCalcDose) ImGui::BeginDisabled();
 
-            const char* calculateLabel = m_engineIdx == 1 ? "Build matrix-free model" : "Calculate Dij";
+            const char* calculateLabel = "Build matrix-free model";
             if (layout::primaryButton(calculateLabel, layout::fullWidthButtonSize(calculateLabel, 30))) {
-                m_state.resetDij();
-                m_isCalculatingDij = true;
-                m_dijCalcDone = false;
+                m_state.resetDoseOperator();
+                m_isCalculatingDose = true;
+                m_doseCalcDone = false;
                 m_state.cancelFlag = false;
                 m_state.taskRunning = true;
-                m_dijCurrentBeam = 0;
-                m_dijTotalBeams = 0;
+                m_doseCurrentBeam = 0;
+                m_doseTotalBeams = 0;
 
-                m_dijThread = std::thread([this]() {
+                m_doseThread = std::thread([this]() {
                     try {
                         m_state.plan->setDoseGridResolution({
                             static_cast<double>(m_doseResolution[0]),
@@ -732,11 +704,8 @@ void PlanningPanel::render() {
                             static_cast<double>(m_doseResolution[0]),
                             static_cast<double>(m_doseResolution[1]),
                             static_cast<double>(m_doseResolution[2])};
-                        opts.absoluteThreshold = static_cast<double>(m_absoluteThreshold);
-                        opts.relativeThreshold = static_cast<double>(m_relativeThreshold) / 100.0;
                         opts.excludeExternal = m_excludeExternal;
                         opts.numThreads = m_numThreads;
-                        opts.matrixFree = (m_engineIdx == 1);
                         opts.fluencePixelMm = static_cast<double>(m_fluencePixelMm);
                         opts.computeBackend = static_cast<DoseComputeBackend>(m_computeBackendIdx + 1);
                         opts.gpuMemoryBudgetMiB = static_cast<size_t>(m_gpuMemoryBudgetMiB);
@@ -744,56 +713,44 @@ void PlanningPanel::render() {
                         auto result = DoseCalculationPipeline::run(
                             *m_state.plan, *m_state.stf, *m_state.patientData, opts,
                             [this](int current, int total) {
-                                m_dijCurrentBeam = current;
-                                m_dijTotalBeams = total;
+                                m_doseCurrentBeam = current;
+                                m_doseTotalBeams = total;
                             },
                             &m_state.cancelFlag);
 
                         m_state.computeGrid = result.doseGrid;
-                        m_state.dij = result.dij;
                         m_state.doseOp = result.doseOp;
-                        // Legacy dij only: records CPU as the backend, which FinalDose maps to
-                        // Auto (final dose is always CUDA per M5 policy). Removed with M4.
-                        m_state.computeBackend = opts.matrixFree ? opts.computeBackend : DoseComputeBackend::CPU;
+                        m_state.computeBackend = opts.computeBackend;
                         m_state.gpuMemoryBudgetMiB = opts.gpuMemoryBudgetMiB;
                         m_state.fluencePixelMm = opts.fluencePixelMm;
-                        m_dijStatusMessage = !result.dij ? "Matrix-free model ready" :
-                            result.cacheHit ? "Loaded from cache" :
-                            "Computed (nnz=" + std::to_string(result.dij->getNumNonZeros()) + ")";
-                        m_state.dijJustComputed = true;
+                        m_doseStatusMessage = "Matrix-free model ready";
+                        m_state.doseModelJustComputed = true;
                     } catch (const std::exception& e) {
-                        Logger::error("Dij calculation failed: " + std::string(e.what()));
-                        m_dijStatusMessage = "Error: " + std::string(e.what());
+                        Logger::error("Dose model calculation failed: " + std::string(e.what()));
+                        m_doseStatusMessage = "Error: " + std::string(e.what());
                     }
 
-                    m_dijCalcDone = true;
+                    m_doseCalcDone = true;
                 });
             }
 
             if (!canCalcDose) ImGui::EndDisabled();
         }
 
-        // Show Dij status
-        if (!m_state.dijComputed() && !m_isCalculatingDij && !m_dijStatusMessage.empty())
-            ImGui::TextColored(getThemeColors().failText, "%s", m_dijStatusMessage.c_str());
-        if (m_state.dijComputed()) {
-            if (!m_dijStatusMessage.empty()) {
-                ImGui::TextColored(getThemeColors().passText, "%s", m_dijStatusMessage.c_str());
+        // Show dose model status
+        if (!m_state.doseOperatorReady() && !m_isCalculatingDose && !m_doseStatusMessage.empty())
+            ImGui::TextColored(getThemeColors().failText, "%s", m_doseStatusMessage.c_str());
+        if (m_state.doseOperatorReady()) {
+            if (!m_doseStatusMessage.empty()) {
+                ImGui::TextColored(getThemeColors().passText, "%s", m_doseStatusMessage.c_str());
             }
-            if (m_state.dij) {
-                ImGui::Text("Dij: %zu voxels x %zu bixels (nnz: %zu)",
-                            m_state.dij->getNumVoxels(),
-                            m_state.dij->getNumBixels(),
-                            m_state.dij->getNumNonZeros());
-            } else {
-                ImGui::Text("Matrix-free: %zu voxels x %zu bixels",
-                            m_state.doseOp->getNumVoxels(), m_state.doseOp->getNumBixels());
-                if (const auto* doseOperator = dynamic_cast<const FluenceDoseOperator*>(m_state.doseOp.get())) {
-                    const auto& model = doseOperator->model();
-                    ImGui::Text("Backend: %s", model.usesCuda() ? "CUDA" : "CPU");
-                    if (model.usesCuda()) ImGui::Text("GPU: %zu MiB | geometry %s",
-                        model.cudaMemoryBytes() / (1024 * 1024), model.cudaGeometryResident() ? "resident" : "streamed");
-                }
+            ImGui::Text("Matrix-free: %zu voxels x %zu bixels",
+                        m_state.doseOp->getNumVoxels(), m_state.doseOp->getNumBixels());
+            if (const auto* doseOperator = dynamic_cast<const FluenceDoseOperator*>(m_state.doseOp.get())) {
+                const auto& model = doseOperator->model();
+                ImGui::Text("Backend: %s", model.usesCuda() ? "CUDA" : "CPU");
+                if (model.usesCuda()) ImGui::Text("GPU: %zu MiB | geometry %s",
+                    model.cudaMemoryBytes() / (1024 * 1024), model.cudaGeometryResident() ? "resident" : "streamed");
             }
         }
     }

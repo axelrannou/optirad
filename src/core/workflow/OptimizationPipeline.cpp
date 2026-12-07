@@ -109,8 +109,8 @@ static OptimizationPipelineResult runImpl(
             if (missing > 0)
                 Logger::warn("OptimizationPipeline: objective '" + obj->getName() + "' has " +
                              std::to_string(missing) + "/" + std::to_string(idx.size()) +
-                             " voxels without Dij rows (external/body skipped); recompute the Dij "
-                             "with the external structure included.");
+                             " voxels without dose rows (external/body skipped); rebuild the dose "
+                             "model with the external structure included (--full-body).");
         }
     }
 

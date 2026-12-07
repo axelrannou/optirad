@@ -52,8 +52,6 @@ struct ModelFixture {
         grid = std::make_unique<Grid>(Grid::createDoseGrid(patient->getGrid(), {5.0, 5.0, 5.0}));
 
         DoseCalcOptions o;
-        o.relativeThreshold = 0.0;
-        o.absoluteThreshold = 0.0;
         o.excludeExternal = false;
         o.divergentBixels = true;
         engine.setOptions(o);
@@ -157,8 +155,6 @@ struct HeterogeneousSsdFixture {
         beam->computePhotonRayCorners();
 
         DoseCalcOptions o;
-        o.relativeThreshold = 0.0;
-        o.absoluteThreshold = 0.0;
         o.excludeExternal = false;
         o.divergentBixels = true;
         engine.setOptions(o);
@@ -167,12 +163,12 @@ struct HeterogeneousSsdFixture {
 
 } // namespace
 
-// The matrix-free dose must reproduce the stored-Dij dose of the same bixel weights; the residual is the
-// pixel discretisation of the fluence image.
-TEST(FluenceDoseModelTest, MatchesTheDijDose) {
+// The matrix-free dose must reproduce the direct ray re-trace of the same bixel weights; the
+// residual is the pixel discretisation of the fluence image.
+TEST(FluenceDoseModelTest, MatchesTheDirectDose) {
     ModelFixture f;
-    const auto dij = f.engine.calculateDij(*f.built.plan, *f.built.stf, *f.patient, *f.grid);
-    const auto ref = dij.computeDose(f.weights);
+    const auto direct = f.engine.calculateDoseDirect(*f.built.plan, *f.built.stf, *f.patient, *f.grid, f.weights);
+    const std::vector<double> ref(direct.data(), direct.data() + direct.size());
     const double maxRef = *std::max_element(ref.begin(), ref.end());
     ASSERT_GT(maxRef, 0.0);
 
@@ -254,34 +250,30 @@ TEST(FluenceDoseOperatorTest, TransposeIsTheAdjointOfTheBixelDose) {
     EXPECT_TRUE(op.engineOptions().divergentBixels);
 }
 
-// The FFF machine's off-axis fluence and depth correction must be applied identically by the Dij, the direct
+// The FFF machine's off-axis fluence and depth correction must be applied identically by the direct
 // dose and the matrix-free operator, and must change the dose relative to the flattened beam.
 TEST(FluenceDoseOperatorTest, FffBeamModelIsConsistentAcrossDosePaths) {
     ModelFixture f("TrueBeamSTx_6FFF");
     ModelFixture flat("TrueBeamSTx_6X");
-    const auto ref = f.engine.calculateDij(*f.built.plan, *f.built.stf, *f.patient, *f.grid).computeDose(f.weights);
-    const auto flatRef =
-        flat.engine.calculateDij(*flat.built.plan, *flat.built.stf, *flat.patient, *flat.grid).computeDose(flat.weights);
+    const auto direct = f.engine.calculateDoseDirect(*f.built.plan, *f.built.stf, *f.patient, *f.grid, f.weights);
+    const auto flatDirect =
+        flat.engine.calculateDoseDirect(*flat.built.plan, *flat.built.stf, *flat.patient, *flat.grid, flat.weights);
+    const std::vector<double> ref(direct.data(), direct.data() + direct.size());
     const double maxRef = *std::max_element(ref.begin(), ref.end());
     ASSERT_GT(maxRef, 0.0);
-    ASSERT_EQ(flatRef.size(), ref.size());
+    ASSERT_EQ(flatDirect.size(), ref.size());
 
     double maxRatio = 0.0, minRatio = 1e9;
     for (size_t v = 0; v < ref.size(); ++v)
-        if (flatRef[v] > 0.2 * maxRef) {
-            maxRatio = std::max(maxRatio, ref[v] / flatRef[v]);
-            minRatio = std::min(minRatio, ref[v] / flatRef[v]);
+        if (flatDirect.data()[v] > 0.2 * maxRef) {
+            maxRatio = std::max(maxRatio, ref[v] / flatDirect.data()[v]);
+            minRatio = std::min(minRatio, ref[v] / flatDirect.data()[v]);
         }
     EXPECT_LT(minRatio, 0.97);
     EXPECT_LT(maxRatio, 1.06);
-
-    const auto direct = f.engine.calculateDoseDirect(*f.built.plan, *f.built.stf, *f.patient, *f.grid, f.weights);
-    ASSERT_EQ(direct.size(), ref.size());
-    double directErr = 0.0;
-    for (size_t v = 0; v < ref.size(); ++v) directErr = std::max(directErr, std::abs(direct.data()[v] - ref[v]));
-    EXPECT_LT(directErr / maxRef, 1e-3);
 #ifdef OPTIRAD_HAS_CUDA
     {
+        // The direct path is CUDA-only; a second engine instance must reproduce it bitwise-ish.
         PencilBeamEngine gpu;
         DoseCalcOptions o = f.engine.getOptions();
         o.gpuRayTracing = true;
@@ -325,8 +317,6 @@ TEST(RecordBuildDeterminism, HashIsStableAcrossCallsAndThreadCounts) {
 
     auto buildWithThreads = [&](int threads) {
         DoseCalcOptions o;
-        o.relativeThreshold = 0.0;
-        o.absoluteThreshold = 0.0;
         o.excludeExternal = false;
         o.divergentBixels = true;
         o.numThreads = threads;
@@ -350,8 +340,6 @@ TEST(RecordBuildDeterminism, HashIsStableAcrossCallsAndThreadCounts) {
     // The CUDA backend builds the same host records before uploading them.
     {
         DoseCalcOptions o;
-        o.relativeThreshold = 0.0;
-        o.absoluteThreshold = 0.0;
         o.excludeExternal = false;
         o.divergentBixels = true;
         o.numThreads = 4;
@@ -375,8 +363,6 @@ TEST(RecordBuildDeterminism, HeterogeneousKernelSlotsOrderStably) {
 
     auto build = [&](int threads) {
         DoseCalcOptions o;
-        o.relativeThreshold = 0.0;
-        o.absoluteThreshold = 0.0;
         o.excludeExternal = false;
         o.divergentBixels = true;
         o.numThreads = threads;
@@ -799,75 +785,12 @@ TEST(CudaDirectDoseTest, DirectDepositionIsDeterministicOnCuda) {
 #endif
 }
 
-TEST(ApertureDoseOperatorTest, MatchesExpandedDoseTransposeAndCudaObjectives) {
-    ModelFixture fixture;
-    FluenceModelOptions options;
-    options.backend = DoseComputeBackend::CPU;
-    options.allowCpuModelForTests = true;  // explicit test-only opt-in (SF-3)
-    auto model = std::make_shared<FluenceDoseModel>(fixture.engine.buildFluenceModel(
-        *fixture.built.plan, *fixture.built.stf, *fixture.patient, *fixture.grid, options));
-    auto bixels = std::make_shared<FluenceDoseOperator>(model, fixture.built.stf,
-        FluenceDoseOperator::RequireCuda::No);  // CPU reference model, test-only opt-in
-    ApertureDoseOperator apertures(bixels, *fixture.built.stf, fixture.weights);
-    const std::vector<double> weights{0.7, 0.0, 1.4};
-    auto expanded = fixture.weights;
-    for (size_t beam = 0; beam < weights.size(); ++beam)
-        for (size_t bixel = fixture.offsets[beam]; bixel < fixture.offsets[beam + 1]; ++bixel)
-            expanded[bixel] *= weights[beam];
-    const auto expected = bixels->computeDose(expanded);
-    const auto actual = apertures.computeDose(weights);
-    ASSERT_EQ(expected.size(), actual.size());
-    for (size_t voxel = 0; voxel < actual.size(); ++voxel) EXPECT_DOUBLE_EQ(actual[voxel], expected[voxel]);
-    std::vector<double> voxelGradient(actual.size());
-    for (size_t voxel = 0; voxel < actual.size(); ++voxel) voxelGradient[voxel] = std::sin(0.013 * voxel);
-    std::vector<double> gradient(weights.size(), 0.0);
-    apertures.accumulateTransposeProduct(voxelGradient, gradient);
-    double lhs = 0.0, rhs = 0.0;
-    for (size_t voxel = 0; voxel < actual.size(); ++voxel) lhs += actual[voxel] * voxelGradient[voxel];
-    for (size_t aperture = 0; aperture < weights.size(); ++aperture) rhs += weights[aperture] * gradient[aperture];
-    EXPECT_NEAR(lhs, rhs, 1e-4 * std::max(1.0, std::abs(lhs)));
-    auto accumulated = gradient;
-    apertures.accumulateTransposeProduct(voxelGradient, accumulated);
-    for (size_t aperture = 0; aperture < weights.size(); ++aperture)
-        EXPECT_NEAR(accumulated[aperture], 2.0 * gradient[aperture], 1e-8);
-    EXPECT_THROW(apertures.computeDose({1.0}), std::invalid_argument);
-
-#ifdef OPTIRAD_HAS_CUDA
-    auto gpuModel = std::make_shared<FluenceDoseModel>(*model);
-    gpuModel->enableCuda(0);
-    auto gpuBixels = std::make_shared<FluenceDoseOperator>(gpuModel, fixture.built.stf);
-    ApertureDoseOperator gpu(gpuBixels, *fixture.built.stf, fixture.weights);
-    DoseObjectiveSpec objective;
-    objective.type = 0;
-    objective.threshold = 2.0;
-    objective.weight = 3.0;
-    for (size_t voxel = 0; voxel < actual.size(); voxel += 17) objective.indices.push_back(voxel);
-    double expectedValue = 0.0, gpuValue = 0.0;
-    std::vector<double> derivative(actual.size(), 0.0), expectedGradient(weights.size(), 0.0), gpuGradient;
-    for (size_t voxel : objective.indices) {
-        const double difference = actual[voxel] - objective.threshold;
-        expectedValue += objective.weight * difference * difference / objective.indices.size();
-        derivative[voxel] = 2.0 * objective.weight * difference / objective.indices.size();
-    }
-    apertures.accumulateTransposeProduct(derivative, expectedGradient);
-    ASSERT_TRUE(gpu.evaluateObjectives(weights, {objective}, gpuValue, gpuGradient));
-    EXPECT_NEAR(gpuValue, expectedValue, 1e-5 * std::max(1.0, std::abs(expectedValue)));
-    ASSERT_EQ(gpuGradient.size(), weights.size());
-    for (size_t aperture = 0; aperture < weights.size(); ++aperture)
-        EXPECT_NEAR(gpuGradient[aperture], expectedGradient[aperture], 1e-5 * std::max(1.0, std::abs(expectedGradient[aperture])));
-    ASSERT_TRUE(gpu.evaluateObjectives(weights, {objective}, gpuValue, gpuGradient, false));
-    EXPECT_TRUE(gpuGradient.empty());
-#endif
-}
-
 // A domain-covered model reports hasAllRows() and its gather reproduces the direct dose of the
 // same weights; the residual is the fluence pixel discretisation.
 TEST(FluenceDoseModelTest, DomainCoveredModelReplacesTheDirectDose) {
     ModelFixture f;
     // Masked (optimize-loop style) selection: structures plus a coarse body lattice, external-only voxels skipped.
     DoseCalcOptions o;
-    o.relativeThreshold = 0.0;
-    o.absoluteThreshold = 0.0;
     o.divergentBixels = true;
     PencilBeamEngine engine;
     engine.setOptions(o);
@@ -925,7 +848,6 @@ TEST(FluenceDosePatientValidation, GatherFinalDoseMatchesDirectOnJohnDoe) {
 
     DoseCalcPipelineOptions dco;
     dco.resolution = {2.5, 2.5, 2.5};
-    dco.matrixFree = true;
     auto doseRes = DoseCalculationPipeline::run(*built.plan, *built.stf, *patient, dco);
     const Grid& grid = *doseRes.doseGrid;
 

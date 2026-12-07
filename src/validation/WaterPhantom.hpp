@@ -19,14 +19,14 @@ struct WaterPhantomConfig {
     double lateralHalfSizeMm  = 200.0;
     double depthMm            = 400.0;
     std::string machineName   = "Generic";
-    double relativeThreshold  = 0.0;    // Dij relative threshold (0 = keep everything, as matRad)
 
     /// Bixel weight as a function of the bixel centre (x, z) at the isocenter plane [mm].
-    /// One dose is computed per entry from the same Dij. Empty = uniform weights of 1.
+    /// One dose is computed per entry from the same matrix-free model. Empty = uniform weights of 1.
     std::vector<std::function<double(double, double)>> fluences;
 
-    bool excludeExternal = false;   // Dij rows only for the target (body skipped), as in the planning default
+    bool excludeExternal = false;   // model rows only for the target (body skipped), as in the planning default
     bool computeDirect   = false;   // also compute each fluence with calculateDoseDirect()
+    double fluencePixelMm = 1.5;    // matrix-free fluence pixel size
 };
 
 struct WaterPhantomResult {
@@ -34,9 +34,9 @@ struct WaterPhantomResult {
     std::vector<std::shared_ptr<DoseMatrix>> doses;    // one per configured fluence
     double surfaceY = 0.0;                             // y of the water surface [mm]
     std::vector<std::shared_ptr<DoseMatrix>> directDoses;  // empty unless computeDirect
-    bool dijHasAllRows = true;
-    size_t dijNonZeros = 0;
-    double dijSeconds = 0.0;
+    bool doseHasAllRows = true;                        // the matrix-free model covers every voxel
+    size_t modelMemoryBytes = 0;                       // host-side size of the fluence model
+    double modelSeconds = 0.0;                         // model build time
 };
 
 class WaterPhantom {

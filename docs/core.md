@@ -339,7 +339,7 @@ struct WorkflowState {
     std::shared_ptr<StfProperties> stfProps;
     std::shared_ptr<Stf> stf;
     std::vector<std::shared_ptr<PhaseSpaceBeamSource>> phaseSpaceSources;
-    std::shared_ptr<DoseInfluenceMatrix> dij;
+    std::shared_ptr<IDoseOperator> doseOp;   // matrix-free operator
     std::shared_ptr<Grid> doseGrid;
     std::shared_ptr<Grid> computeGrid;
     std::vector<double> optimizedWeights;
@@ -354,7 +354,7 @@ struct WorkflowState {
     bool planCreated() const;
     bool stfGenerated() const;
     bool phaseSpaceLoaded() const;
-    bool dijComputed() const;
+    bool doseOperatorReady() const;
     bool optimizationDone() const;
     bool leafSequenceDone() const;
     bool doseAvailable() const;
@@ -363,7 +363,7 @@ struct WorkflowState {
     void resetPlan();
     void resetStf();
     void resetPhaseSpace();
-    void resetDij();
+    void resetDoseOperator();
     void resetLeafSequence();
     void resetOptimization();
     void resetAllDoses();
@@ -377,7 +377,7 @@ The workflow layer groups the main shared execution paths:
 | Type | Purpose |
 |------|---------|
 | `PlanBuilder` | Build a `Plan`, `StfProperties`, and generic-machine `Stf` from a `PlanConfig` |
-| `DoseCalculationPipeline` | Create dose grid, check cache, compute Dij, and save cache output |
+| `DoseCalculationPipeline` | Create the dose grid and build the matrix-free fluence model and operator |
 | `OptimizationPipeline` | Build objectives, run the optimizer, compute forward dose, and generate statistics |
 | `PhaseSpaceBuilder` | Build one `PhaseSpaceBeamSource` per beam for phase-space machines |
 | `LeafSequencingPipeline` | Convert optimized weights into fluence maps, sequence apertures, compute deliverable dose, and report statistics |
@@ -396,10 +396,11 @@ struct PlanConfig {
 
 struct DoseCalcPipelineOptions {
     std::array<double, 3> resolution = {2.5, 2.5, 2.5};
-    bool useCache = true;
-    double absoluteThreshold = 1e-6;
-    double relativeThreshold = 0.01;
     int numThreads = 0;
+    bool excludeExternal = true;
+    double fluencePixelMm = 1.5;
+    DoseComputeBackend computeBackend = DoseComputeBackend::Auto;
+    size_t gpuMemoryBudgetMiB = 0;
 };
 
 struct OptimizationConfig {
@@ -437,7 +438,7 @@ plan->setStfProperties(stfProps);
 ## Related Documentation
 
 - [Geometry Module](geometry.md) — Grid, Volume, coordinate systems used by core
-- [Dose Module](dose.md) — Dij, dose storage, and `DoseManager` used by workflow state
+- [Dose Module](dose.md) — Matrix-free dose operator, dose storage, and `DoseManager` used by workflow state
 - [Sequencing Module](sequencing.md) — Uses `Aperture`, `LeafSequenceResult`, and `FluenceMap`
 - [Steering Module](steering.md) — STF generation from plan configuration
 - [I/O Module](io.md) — Machine loading from JSON files

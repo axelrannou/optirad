@@ -1,6 +1,6 @@
 #pragma once
 
-#include "DoseInfluenceMatrix.hpp"
+#include "IDoseOperator.hpp"
 #include "ObjectiveFunction.hpp"
 #include "Constraint.hpp"
 #include <vector>

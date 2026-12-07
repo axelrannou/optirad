@@ -230,26 +230,6 @@ add_test(NAME PhaseSpaceBeamSourceTest COMMAND test_phase_space_beam_source)
 # UNIT TESTS (GoogleTest) - Dose Module
 # ============================================================================
 
-add_executable(test_dose_influence_matrix
-    dose/test_dose_influence_matrix.cpp
-)
-target_include_directories(test_dose_influence_matrix PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_dose_influence_matrix PRIVATE optirad_dose GTest::gtest GTest::gtest_main)
-if(OpenMP_CXX_FOUND)
-    target_link_libraries(test_dose_influence_matrix PRIVATE OpenMP::OpenMP_CXX)
-endif()
-add_test(NAME DoseInfluenceMatrixTest COMMAND test_dose_influence_matrix)
-
-add_executable(test_dij_serializer
-    dose/test_dij_serializer.cpp
-)
-target_include_directories(test_dij_serializer PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_dij_serializer PRIVATE optirad_dose GTest::gtest GTest::gtest_main)
-if(OpenMP_CXX_FOUND)
-    target_link_libraries(test_dij_serializer PRIVATE OpenMP::OpenMP_CXX)
-endif()
-add_test(NAME DijSerializerTest COMMAND test_dij_serializer)
-
 add_executable(test_fft2d
     dose/test_fft2d.cpp
 )

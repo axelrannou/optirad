@@ -76,14 +76,11 @@ void printUsage(const char* progName) {
               << "  --from-rtplan                    Take fractions, arcs/beams, isocenter and prescription from the imported\n"
               << "                                   RTPLAN (later options override them)\n\n"
               << "Dose calc options:\n"
-              << "  --engine <matrix-free|dij>       Dose representation (default: matrix-free)\n"
-              << "  --backend <auto|cuda>            Matrix-free compute backend (default: auto; CUDA is required;\n"
-              << "                                   'cpu' is accepted only with --engine dij until the Dij engine is removed)\n"
+              << "  --backend <auto|cuda>            Matrix-free compute backend (default: auto; CUDA is required)\n"
               << "  --gpu-memory-mb <MiB>            GPU memory budget (0 = automatic)\n"
               << "  --fluence-pixel <mm>             Matrix-free fluence pixel size (default: " << DoseCalcPipelineOptions{}.fluencePixelMm << ")\n"
               << "  --dose-resolution <mm>           Dose grid resolution (default: " << DoseCalcPipelineOptions{}.resolution[0] << ")\n"
-              << "  --no-cache                       Disable Dij cache\n"
-              << "  --full-body                      Keep external/body voxels in the Dij (default: skipped to save memory)\n\n"
+              << "  --full-body                      Keep external/body voxels in the dose model (default: skipped to save memory)\n\n"
               << "Optimize options:\n"
               << "  --max-iter <n>                   Max iterations (default: " << optDefaults.maxIterations << ")\n"
               << "  --tolerance <val>                Convergence tolerance (default: " << optDefaults.tolerance << ")\n"
@@ -327,7 +324,7 @@ int createPlan(const std::vector<std::string>& args, WorkflowState& state) {
         state.plan = result.plan;
         state.stfProps = result.stfProps;
         state.stf = result.stf;
-        state.resetDij();
+        state.resetDoseOperator();
 
         state.plan->printSummary();
         if (fromRtPlan) {
@@ -468,8 +465,7 @@ int runInteractive(WorkflowState& state) {
                           << "\n";
             }
             std::cout << "STF:            " << (state.stf ? "generated" : "not generated") << "\n";
-            std::cout << "Dij:            " << (state.dij ? "computed (nnz=" + std::to_string(state.dij->getNumNonZeros()) + ")" : "not computed") << "\n";
-            if (state.doseOp && !state.dij) std::cout << "Dose operator:  matrix-free\n";
+            std::cout << "Dose operator:  " << (state.doseOp ? "matrix-free" : "not computed") << "\n";
             std::cout << "Optimization:   " << (!state.optimizedWeights.empty() ? "done" : "not done") << "\n";
             std::cout << "Leaf Sequencing: " << (state.leafSequenceDone() ?
                 std::to_string(state.leafSequences.size()) + " beams sequenced" : "not done") << "\n";
@@ -747,7 +743,7 @@ int arcSeq(const std::vector<std::string>& args, WorkflowState& state) {
         std::cerr << "Error: no prescription. Pass --target-dose <Gy> (the plan has none).\n";
         return 1;
     }
-    // DAO needs no Dij and no fluence optimization: only a dose grid and the engine settings.
+    // DAO needs no fluence model up front: only a dose grid and the engine settings.
     if (!state.displayGrid) {
         state.displayGrid = std::make_shared<Grid>(Grid::createDoseGrid(
             state.patientData->getGrid(), {doseResolution, doseResolution, doseResolution}));
@@ -794,7 +790,7 @@ int arcSeq(const std::vector<std::string>& args, WorkflowState& state) {
     return 0;
 }
 
-// ── doseCalc command: compute Dij with optional caching ──
+// ── doseCalc command: build the matrix-free dose model ──
 int doseCalc(const std::vector<std::string>& args, WorkflowState& state) {
     if (!state.stf || state.stf->isEmpty()) {
         std::cerr << "Error: No STF generated. Use 'plan' first.\n";
@@ -803,12 +799,7 @@ int doseCalc(const std::vector<std::string>& args, WorkflowState& state) {
 
     const DoseCalcPipelineOptions defaults;
     double doseResolution = defaults.resolution[0];
-    bool useCache = defaults.useCache;
-    double absoluteThreshold = defaults.absoluteThreshold;
-    double relativeThreshold = defaults.relativeThreshold;
     bool excludeExternal = defaults.excludeExternal;
-    bool matrixFree = true;   // the front ends default to the matrix-free engine
-    bool backendCpu = false;  // --backend cpu seen; legal only with --engine dij until M4
     double fluencePixelMm = defaults.fluencePixelMm;
     DoseComputeBackend computeBackend = DoseComputeBackend::Auto;
     size_t gpuMemoryBudgetMiB = 0;
@@ -819,11 +810,10 @@ int doseCalc(const std::vector<std::string>& args, WorkflowState& state) {
             doseResolution = std::stod(args[++i]);
         } else if (args[i] == "--engine" && i + 1 < args.size()) {
             const std::string engine = args[++i];
-            if (engine != "matrix-free" && engine != "dij") {
-                std::cerr << "Error: --engine must be matrix-free or dij\n";
+            if (engine != "matrix-free") {
+                std::cerr << "Error: --engine must be matrix-free (the stored dose-matrix engine was removed)\n";
                 return 1;
             }
-            matrixFree = (engine == "matrix-free");
         } else if (args[i] == "--fluence-pixel" && i + 1 < args.size()) {
             fluencePixelMm = std::stod(args[++i]);
             if (!std::isfinite(fluencePixelMm) || fluencePixelMm < 0.5) {
@@ -832,9 +822,7 @@ int doseCalc(const std::vector<std::string>& args, WorkflowState& state) {
             }
         } else if (args[i] == "--backend" && i + 1 < args.size()) {
             const std::string backend = args[++i];
-            // The cpu value is validated after the loop: it stays legitimate with --engine dij
-            // until the stored-Dij path is removed (M4); matrix-free rejects it politely.
-            if (backend == "cpu") backendCpu = true;
+            if (backend == "cpu") { std::cerr << "Error: --backend cpu was removed; OptiRad requires CUDA for dose calculation (use auto or cuda)\n"; return 1; }
             else if (backend == "cuda") computeBackend = DoseComputeBackend::CUDA;
             else if (backend == "auto") computeBackend = DoseComputeBackend::Auto;
             else { std::cerr << "Error: --backend must be auto or cuda\n"; return 1; }
@@ -845,35 +833,20 @@ int doseCalc(const std::vector<std::string>& args, WorkflowState& state) {
                 return 1;
             }
             gpuMemoryBudgetMiB = static_cast<size_t>(budget);
-        } else if (args[i] == "--no-cache") {
-            useCache = false;
         } else if (args[i] == "--full-body") {
             excludeExternal = false;
-        } else if (args[i] == "--abs-threshold" && i + 1 < args.size()) {
-            absoluteThreshold = std::stod(args[++i]);
-        } else if (args[i] == "--rel-threshold" && i + 1 < args.size()) {
-            relativeThreshold = std::stod(args[++i]);
         } else if (args[i] == "--threads" && i + 1 < args.size()) {
             numThreads = std::stoi(args[++i]);
         }
     }
-    if (backendCpu && matrixFree) {
-        std::cerr << "Error: --backend cpu was removed; OptiRad requires CUDA for dose calculation (use auto or cuda)\n";
-        return 1;
-    }
 
     std::cout << "\n=== Dose Calculation ===\n";
-    std::cout << "Resolution: " << doseResolution << " mm | Engine: " << (matrixFree ? "matrix-free" : "dij")
-              << " | Cache: " << (matrixFree ? "not used" : useCache ? "on" : "off") << "\n";
+    std::cout << "Resolution: " << doseResolution << " mm | Engine: matrix-free\n";
 
     DoseCalcPipelineOptions opts;
     opts.resolution = {doseResolution, doseResolution, doseResolution};
-    opts.useCache = useCache;
-    opts.absoluteThreshold = absoluteThreshold;
-    opts.relativeThreshold = relativeThreshold;
     opts.excludeExternal = excludeExternal;
     opts.numThreads = numThreads;
-    opts.matrixFree = matrixFree;
     opts.fluencePixelMm = fluencePixelMm;
     opts.computeBackend = computeBackend;
     opts.gpuMemoryBudgetMiB = gpuMemoryBudgetMiB;
@@ -885,20 +858,17 @@ int doseCalc(const std::vector<std::string>& args, WorkflowState& state) {
     try {
         auto result = DoseCalculationPipeline::run(
             *state.plan, *state.stf, *state.patientData, opts, progressCb);
-        state.resetDij();
+        state.resetDoseOperator();
         state.resetLeafSequence();
-        state.dij = result.dij;
         state.doseOp = result.doseOp;
-        state.computeBackend = matrixFree ? computeBackend : DoseComputeBackend::CPU;
+        state.computeBackend = computeBackend;
         state.gpuMemoryBudgetMiB = gpuMemoryBudgetMiB;
         state.fluencePixelMm = fluencePixelMm;
         state.displayGrid = result.doseGrid;
         state.computeGrid = result.doseGrid;
 
-        std::cout << (state.dij ? "\nDij: " : "\nMatrix-free: ") << state.doseOp->getNumVoxels()
-              << " x " << state.doseOp->getNumBixels();
-        if (state.dij) std::cout << " (nnz: " << state.dij->getNumNonZeros() << ")"
-                     << (result.cacheHit ? " [cached]" : "");
+        std::cout << "\nMatrix-free: " << state.doseOp->getNumVoxels()
+              << " x " << state.doseOp->getNumBixels() << "\n";
         std::cout << "\n";
     } catch (const std::exception& e) {
         std::cerr << "\nError: " << e.what() << "\n";
@@ -911,7 +881,7 @@ int doseCalc(const std::vector<std::string>& args, WorkflowState& state) {
 
 // ── optimize command: run L-BFGS-B fluence optimization ──
 int optimize(const std::vector<std::string>& args, WorkflowState& state) {
-    if (!state.dijComputed()) {
+    if (!state.doseOperatorReady()) {
         std::cerr << "Error: No dose operator computed. Use 'doseCalc' first.\n";
         return 1;
     }

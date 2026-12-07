@@ -196,7 +196,8 @@ PhotonIMRTStfGenerator::generateStf()
 Stf (beams with rays)
     │
     ▼
-PencilBeamEngine::calculateDij(plan, stf, ...)
+DoseCalculationPipeline::run(plan, stf, ...)
+  └─ PencilBeamEngine::buildFluenceModel() → FluenceDoseOperator
 ```
 
 For phase-space machines, the steering module is bypassed — `PhaseSpaceBeamSource` directly provides beam geometry.

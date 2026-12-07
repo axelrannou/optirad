@@ -50,26 +50,4 @@ private:
     mutable double m_maxValue = 0.0;
 };
 
-class ApertureDoseOperator : public IDoseOperator {
-public:
-    ApertureDoseOperator(std::shared_ptr<const IDoseOperator> bixelOperator, const Stf& stf,
-                        std::vector<double> baseWeights);
-    size_t getNumVoxels() const override { return m_bixelOperator->getNumVoxels(); }
-    size_t getNumBixels() const override { return m_offsets.size() - 1; }
-    std::vector<double> computeDose(const std::vector<double>& weights) const override;
-    void accumulateTransposeProduct(const std::vector<double>& voxelGradient, std::vector<double>& gradient) const override;
-    double getMaxValue() const override;
-    bool hasAllRows() const override { return m_bixelOperator->hasAllRows(); }
-    bool isRowComputed(size_t voxel) const override { return m_bixelOperator->isRowComputed(voxel); }
-    DoseCalcOptions engineOptions() const override { return m_bixelOperator->engineOptions(); }
-    bool evaluateObjectives(const std::vector<double>& weights, const std::vector<DoseObjectiveSpec>& objectives,
-        double& value, std::vector<double>& gradient, bool needGradient = true) const override;
-private:
-    std::vector<double> expand(const std::vector<double>& weights) const;
-    void collapse(const std::vector<double>& bixelGradient, std::vector<double>& gradient) const;
-    std::shared_ptr<const IDoseOperator> m_bixelOperator;
-    std::vector<double> m_baseWeights;
-    std::vector<size_t> m_offsets;
-};
-
 } // namespace optirad

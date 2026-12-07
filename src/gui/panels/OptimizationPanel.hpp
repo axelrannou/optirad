@@ -15,7 +15,7 @@
 namespace optirad {
 
 /// Optimization panel: configure objectives per structure, run L-BFGS-B optimizer.
-/// Activates once Dij is computed.
+/// Activates once the matrix-free dose model is built.
 class OptimizationPanel : public IPanel {
 public:
     OptimizationPanel(GuiAppState& state);
@@ -88,7 +88,7 @@ private:
     std::unordered_map<int, OptDisplayCache> m_displayCache;
     int m_doseVersion = -1;
 
-    /// VMAT plans: direct aperture optimization (no Dij, no fluence optimization, no separate sequencing).
+    /// VMAT plans: direct aperture optimization (no fluence model up front, no separate sequencing).
     DaoOptimizationView m_dao;
 
     std::vector<ObjectiveSpec> buildSpecs(double& prescriptionDose) const;

@@ -15,7 +15,7 @@ struct DoseObjectiveSpec {
 };
 
 /// Linear map from bixel weights to dose, d = A w, as the optimizers and sequencers need it.
-/// Implemented by the stored sparse DoseInfluenceMatrix and by the matrix-free FluenceDoseOperator.
+/// Implemented by the matrix-free FluenceDoseOperator (and by test-local fakes).
 class IDoseOperator {
 public:
     virtual ~IDoseOperator() = default;
