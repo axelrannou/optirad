@@ -166,6 +166,9 @@ struct HeterogeneousSsdFixture {
 // The matrix-free dose must reproduce the direct ray re-trace of the same bixel weights; the
 // residual is the pixel discretisation of the fluence image.
 TEST(FluenceDoseModelTest, MatchesTheDirectDose) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (the direct dose and matrix-free model require CUDA)";
+#endif
     ModelFixture f;
     const auto direct = f.engine.calculateDoseDirect(*f.built.plan, *f.built.stf, *f.patient, *f.grid, f.weights);
     const std::vector<double> ref(direct.data(), direct.data() + direct.size());
@@ -198,6 +201,9 @@ TEST(FluenceDoseModelTest, MatchesTheDirectDose) {
 
 // <A f, g> == <f, A^T g> for the forward dose and its gradient.
 TEST(FluenceDoseModelTest, GradientIsTheAdjointOfTheDose) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (the direct dose and matrix-free model require CUDA)";
+#endif
     ModelFixture f;
     const auto model = f.engine.buildFluenceModel(*f.built.plan, *f.built.stf, *f.patient, *f.grid);
     const auto fluence = f.images(model);
@@ -215,6 +221,9 @@ TEST(FluenceDoseModelTest, GradientIsTheAdjointOfTheDose) {
 }
 
 TEST(FluenceDoseModelTest, ZeroFluenceGivesZeroDoseAndTimingIsReported) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (the direct dose and matrix-free model require CUDA)";
+#endif
     ModelFixture f;
     const auto model = f.engine.buildFluenceModel(*f.built.plan, *f.built.stf, *f.patient, *f.grid);
     std::vector<std::vector<float>> empty(model.numBeams());
@@ -230,6 +239,9 @@ TEST(FluenceDoseModelTest, ZeroFluenceGivesZeroDoseAndTimingIsReported) {
 
 // The operator maps bixel weights to dose and back: <A w, g> == <w, A^T g>.
 TEST(FluenceDoseOperatorTest, TransposeIsTheAdjointOfTheBixelDose) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (the direct dose and matrix-free model require CUDA)";
+#endif
     ModelFixture f;
     auto model = std::make_shared<FluenceDoseModel>(
         f.engine.buildFluenceModel(*f.built.plan, *f.built.stf, *f.patient, *f.grid));
@@ -253,6 +265,9 @@ TEST(FluenceDoseOperatorTest, TransposeIsTheAdjointOfTheBixelDose) {
 // The FFF machine's off-axis fluence and depth correction must be applied identically by the direct
 // dose and the matrix-free operator, and must change the dose relative to the flattened beam.
 TEST(FluenceDoseOperatorTest, FffBeamModelIsConsistentAcrossDosePaths) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (the direct dose and matrix-free model require CUDA)";
+#endif
     ModelFixture f("TrueBeamSTx_6FFF");
     ModelFixture flat("TrueBeamSTx_6X");
     const auto direct = f.engine.calculateDoseDirect(*f.built.plan, *f.built.stf, *f.patient, *f.grid, f.weights);
@@ -313,6 +328,9 @@ TEST(FluenceDoseOperatorTest, FffBeamModelIsConsistentAcrossDosePaths) {
 // kernel entry, so the kernel-slot ordering is exercised by
 // RecordBuildDeterminism.HeterogeneousKernelSlotsOrderStably below.
 TEST(RecordBuildDeterminism, HashIsStableAcrossCallsAndThreadCounts) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (the direct dose and matrix-free model require CUDA)";
+#endif
     ModelFixture fixture;
 
     auto buildWithThreads = [&](int threads) {
@@ -359,6 +377,9 @@ TEST(RecordBuildDeterminism, HashIsStableAcrossCallsAndThreadCounts) {
 // first-seen beam order and the recordHash (which mixes each beam's kernel slot) must be
 // identical across thread counts; a thread-dependent assembly order would change it.
 TEST(RecordBuildDeterminism, HeterogeneousKernelSlotsOrderStably) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (the direct dose and matrix-free model require CUDA)";
+#endif
     HeterogeneousSsdFixture fixture;
 
     auto build = [&](int threads) {
@@ -383,6 +404,9 @@ TEST(RecordBuildDeterminism, HeterogeneousKernelSlotsOrderStably) {
 // A cancel flag that is already set must yield an empty model: every beam is skipped in the
 // parallel phase and the assembly loop stops at the first unbuilt beam.
 TEST(RecordBuildCancellation, PreSetCancelFlagYieldsEmptyModel) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (the direct dose and matrix-free model require CUDA)";
+#endif
     ModelFixture fixture;
     std::atomic<bool> cancelled{true};
     fixture.engine.setCancelFlag(&cancelled);
@@ -788,6 +812,9 @@ TEST(CudaDirectDoseTest, DirectDepositionIsDeterministicOnCuda) {
 // A domain-covered model reports hasAllRows() and its gather reproduces the direct dose of the
 // same weights; the residual is the fluence pixel discretisation.
 TEST(FluenceDoseModelTest, DomainCoveredModelReplacesTheDirectDose) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (the direct dose and matrix-free model require CUDA)";
+#endif
     ModelFixture f;
     // Masked (optimize-loop style) selection: structures plus a coarse body lattice, external-only voxels skipped.
     DoseCalcOptions o;
@@ -829,6 +856,9 @@ TEST(FluenceDoseModelTest, DomainCoveredModelReplacesTheDirectDose) {
 // 4-field JOHN_DOE IMRT case. Measured on CUDA: 100 % pass at 3 %/2 mm and 99.98 % at 1 %/1 mm
 // (max gamma ~1.4, max deviation 2.22 % of peak); the gate here is the 3 %/2 mm criterion.
 TEST(FluenceDosePatientValidation, GatherFinalDoseMatchesDirectOnJohnDoe) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (the direct dose and matrix-free model require CUDA)";
+#endif
 #ifdef OPTIRAD_HAS_DCMTK
     const std::filesystem::path dir = std::filesystem::path(OPTIRAD_DATA_DIR) / "dicom" / "JOHN_DOE";
     if (!std::filesystem::exists(dir)) GTEST_SKIP() << "JOHN_DOE test data not available";

@@ -66,6 +66,38 @@ ctest --output-on-failure
 | `OPTIRAD_BUILD_TESTS` | `ON` | Build GoogleTest unit tests |
 | `OPTIRAD_BUILD_GUI` | `ON` | Build GUI application (requires OpenGL, GLFW, GLEW) |
 
+## Continuous Integration
+
+GitHub Actions (`.github/workflows/ci.yml`) runs two jobs on every push and pull request:
+
+1. **Build & test (CUDA off)** — the gate. Configures with `-DOPTIRAD_ENABLE_CUDA=OFF`
+   and runs the full `ctest` suite on `ubuntu-24.04`. Tests that require a CUDA device
+   skip themselves via `GTEST_SKIP()` guards, so the remaining ~370 test cases
+   (geometry, segmentation, I/O, optimization math, leaf sequencing, validation, GUI
+   logic) get real coverage (~369 executed / ~49 skipped on a headless runner; the
+   9 OpenGL BEV cases run when a display is available). The job prints an
+   executed/skipped/failed summary and
+   fails if too few cases actually execute, so a broken guard set can never turn CI
+   into a silent no-op. `DicomImporterTest` is excluded because it needs the
+   untracked `data/dicom` patient corpus. GUI tests run headless; the OpenGL BEV
+   renderer test skips itself when no GL context is available.
+2. **Compile check (CUDA on)** — builds every target, including the tests, with
+   `-DOPTIRAD_ENABLE_CUDA=ON` inside the `nvidia/cuda:12.6.3-devel-ubuntu24.04`
+   container so all `.cu` code compiles and links on every push. The GPU tests are
+   **not executed** — hosted runners have no CUDA device.
+
+**What CI does NOT cover:** execution of any CUDA dose-computation path (dose
+engines, matrix-free fluence model, VMAT pipelines, water-phantom benchmarks). Those
+~49 skipped cases are the numerical core of the codebase, and they only run on a
+developer machine with a GPU (`ctest` in a CUDA-enabled build). Treat a CUDA-ON local
+test run as required validation before merging changes that touch dose or
+optimization numerics. A self-hosted runner with a GPU would close this gap and is a
+planned follow-up.
+
+Note: Dear ImGui is not tracked in the repository; CI clones it pinned to the commit
+developers use (see `IMGUI_REF` in the workflow). If you migrate `src/gui/Theme.cpp`
+to a newer ImGui API, move the pin in the same change.
+
 ## Usage
 
 ### Command-Line Interface (CLI)

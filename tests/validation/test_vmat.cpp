@@ -405,6 +405,9 @@ double ptvMeanDose(const ArcPipelineResult& r) {
 } // namespace
 
 TEST(ArcPipelineTest, DaoDecreasesTheObjectiveAndRespectsTheMachineLimits) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (ArcPipeline runs the production matrix-free dose path, which requires CUDA)";
+#endif
     ArcFixture fixture;
     const Grid grid = Grid::createDoseGrid(fixture.patient->getGrid(), {5.0, 5.0, 5.0});
     ArcOptimizationConfig config;
@@ -467,6 +470,9 @@ TEST(ArcPipelineTest, DaoDecreasesTheObjectiveAndRespectsTheMachineLimits) {
 
 
 TEST(ArcPipelineTest, MuPenaltyLowersTheTotalMuWhileTheTargetStaysCovered) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (ArcPipeline runs the production matrix-free dose path, which requires CUDA)";
+#endif
     ArcFixture f;
     const Grid doseGrid = Grid::createDoseGrid(f.patient->getGrid(), {5.0, 5.0, 5.0});
     ArcOptimizationConfig cfg;
@@ -496,6 +502,9 @@ TEST(ArcPipelineTest, ResolutionSpacingsDoubleUpToTheCoarsestSpacing) {
 }
 
 TEST(ArcPipelineTest, ProgressiveDaoRefinesThroughSeveralResolutionsAndRespectsTheLimits) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (ArcPipeline runs the production matrix-free dose path, which requires CUDA)";
+#endif
     ArcFixture f;
     const Grid doseGrid = Grid::createDoseGrid(f.patient->getGrid(), {5.0, 5.0, 5.0});
     ArcOptimizationConfig cfg;
@@ -539,6 +548,9 @@ TEST(ArcPipelineTest, ProgressiveDaoRefinesThroughSeveralResolutionsAndRespectsT
 }
 
 TEST(ArcPipelineTest, ProgressiveDaoReportsProgressAndCalibratesItsOwnMu) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (ArcPipeline runs the production matrix-free dose path, which requires CUDA)";
+#endif
     ArcFixture f;
     const Grid doseGrid = Grid::createDoseGrid(f.patient->getGrid(), {5.0, 5.0, 5.0});
     ArcOptimizationConfig cfg;
@@ -672,6 +684,9 @@ TEST(ArcPipelineTest, APrescriptionIsRequiredAndNeverAssumed) {
 }
 
 TEST(ArcPipelineTest, DaoAddsTheNormalTissueObjectiveToTheCostBreakdown) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (ArcPipeline runs the production matrix-free dose path, which requires CUDA)";
+#endif
     ArcFixture f;
     const Grid doseGrid = Grid::createDoseGrid(f.patient->getGrid(), {5.0, 5.0, 5.0});
     ArcOptimizationConfig cfg;
@@ -723,6 +738,9 @@ TEST(ArcPipelineTest, CoverAperturesAddsRaysWhereAnApertureOpensOutsideTheTarget
 }
 
 TEST(ArcPipelineTest, SequenceDoseDeliversAGivenSequenceWithoutOptimization) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (ArcPipeline runs the production matrix-free dose path, which requires CUDA)";
+#endif
     ArcFixture f;
     const auto& plan = *f.built.plan;
     const Grid grid = Grid::createDoseGrid(f.patient->getGrid(), {5.0, 5.0, 5.0});
@@ -921,6 +939,9 @@ TEST(ArcPipelineTest, BixelWeightsRejectLeafTransmissionOutsideTheUnitRange) {
 // End to end: the delivered dose of a fixed sequence must actually carry the transmission term (the
 // plumbing from the machine JSON to computeDeliveredDose), stay non-negative, and grow with T.
 TEST(ArcPipelineTest, DeliveredDoseCarriesTheMachineLeafTransmission) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (ArcPipeline runs the production matrix-free dose path, which requires CUDA)";
+#endif
     ArcFixture f;
     const Grid grid = Grid::createDoseGrid(f.patient->getGrid(), {5.0, 5.0, 5.0});
     ArcOptimizationConfig config;

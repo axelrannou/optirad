@@ -1,0 +1,206 @@
+# OptiRad CI
+#
+# Two jobs, both on GitHub-hosted ubuntu runners (no GPU available there):
+#
+#   1. tests (CUDA-OFF)  — the PR gate. Builds with -DOPTIRAD_ENABLE_CUDA=OFF and
+#      runs the full ctest suite. Dose-engine tests are guarded with
+#      #ifdef OPTIRAD_HAS_CUDA -> GTEST_SKIP, so they skip honestly and everything
+#      else (geometry, segmentation, io, optimization math, sequencing, validation,
+#      GUI logic) gets real coverage.
+#
+#   2. build-cuda-on — compile-only. Builds every target, including the tests,
+#      with -DOPTIRAD_ENABLE_CUDA=ON inside an NVIDIA CUDA container so the GPU
+#      code path is at least type-checked and compiled on every push. The GPU
+#      tests are deliberately NOT run: these runners have no CUDA device, and
+#      the dose engine throws at runtime without one (a "red" run would say
+#      nothing about code quality).
+#
+# WHAT CI DOES NOT COVER: execution of any CUDA dose-computation path. The real
+# GPU test run remains a developer/local step on a machine with a CUDA device.
+# See "Continuous integration" in README.md.
+#
+# Follow-up (not assumed here): a self-hosted runner with a GPU would let job 2
+# actually run the CUDA tests.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Least privilege: the workflow only reads the repository.
+permissions:
+  contents: read
+
+# Do not stack runs on the same branch.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Dear ImGui is NOT tracked in this repo (scripts/setup_gui.sh clones it into
+  # external/imgui/). The docking branch HEAD (1.93.x WIP) removed
+  # ImGuiCol_TabActive/TabUnfocused/TabUnfocusedActive and breaks src/gui/Theme.cpp,
+  # so CI pins the same commit the developers are on. If Theme.cpp is migrated to
+  # the 1.93 style API, move this pin forward together with that change.
+  IMGUI_REF: 60d7fb207eeb46d6363dd4bde10b35991bae0ce7
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1: CUDA-OFF build + full test suite (the gate)
+  # ---------------------------------------------------------------------------
+  tests:
+    name: Build & test (CUDA off)
+    runs-on: ubuntu-24.04
+    # Current LTS runner image: its libgtest-dev ships prebuilt
+    # libgtest.a/libgtest_main.a + GTestConfig.cmake, so find_package(GTest
+    # REQUIRED) works with no extra build step.
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake git \
+            libgl1-mesa-dev libglu1-mesa-dev libglfw3-dev libglew-dev \
+            libglm-dev libgtest-dev libomp-dev \
+            libdcmtk-dev libtbb-dev
+          # libdcmtk-dev: without it the DCMTK-gated tests (DicomExporterTest,
+          #   RTPlanImportTest, RTStruct*) are silently not built -> coverage loss.
+          # libtbb-dev: enables the parallel body-contour path in optirad_segmentation.
+
+      - name: Restore Dear ImGui cache
+        id: imgui-cache
+        uses: actions/cache@v4
+        with:
+          path: external/imgui
+          key: imgui-${{ env.IMGUI_REF }}
+
+      - name: Fetch Dear ImGui (pinned)
+        if: steps.imgui-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/ocornut/imgui.git external/imgui
+          git -C external/imgui fetch --depth 1 origin "$IMGUI_REF"
+          git -C external/imgui checkout FETCH_HEAD
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DOPTIRAD_ENABLE_CUDA=OFF
+
+      - name: Build
+        run: cmake --build build -j "$(nproc)"
+
+      - name: Test
+        # DicomImporterTest is excluded: it is a legacy manual-main() smoke test
+        # that takes ${CMAKE_SOURCE_DIR}/data/dicom as an argument, and the DICOM
+        # data is not tracked in the repository (patient data stays local). It
+        # exits 1 when the directory is absent. Every other data-dependent test
+        # GTEST_SKIPs honestly on missing files.
+        # FOLLOW-UP: this exclusion list must not accrete. Port DicomImporterTest
+        # to gtest with a data-availability GTEST_SKIP() so the list reaches zero.
+        #
+        # GUI tests run headless: the OpenGL-dependent BEV renderer test skips
+        # itself when no GL 4.0 context can be created (verified: 9/9 skipped,
+        # exit 0, no DISPLAY), the remaining GUI tests pass without a display.
+        # No xvfb needed.
+        #
+        # --verbose is used (not just --output-on-failure) so the per-case gtest
+        # lines are available for the honest summary below; ctest's junit.xml
+        # only has one entry per ctest test, not per gtest case.
+        run: |
+          set -o pipefail
+          ctest --test-dir build --verbose \
+            --exclude-regex 'DicomImporterTest' \
+            --output-junit junit.xml 2>&1 | tee ctest.log
+
+      - name: Test summary
+        if: always()
+        run: |
+          if [ ! -f ctest.log ]; then
+            echo "::error::ctest produced no log"
+            exit 1
+          fi
+          # Count gtest case lines: per-case results carry a "(N ms)" timing
+          # suffix, the aggregate summary lines ("[  SKIPPED ] X tests, listed
+          # below:") do not, so the pattern counts cases exactly.
+          ok=$(grep -cE '\[ +OK +\].*\([0-9]+ ms\)' ctest.log || true)
+          sk=$(grep -cE '\[  SKIPPED \].*\([0-9]+ ms\)' ctest.log || true)
+          fa=$(grep -cE '\[  FAILED  \].*\([0-9]+ ms\)' ctest.log || true)
+          ran=$((ok + fa))
+          echo "gtest cases: $((ok + sk + fa)) total | $ran executed | $sk skipped | $fa failed"
+          # Honesty floor: if the CUDA guards (or a broken build) ever turn the
+          # suite into a near no-op, fail loudly instead of showing a green
+          # tick. ~370 cases execute today (headless: ~369 executed / ~49
+          # skipped; with a display the 9 BEV cases run instead of skipping);
+          # the floor leaves headroom for churn but catches mass-skipping.
+          MIN_EXECUTED=300
+          if [ "$ran" -lt "$MIN_EXECUTED" ]; then
+            echo "::error::only $ran gtest cases executed (floor $MIN_EXECUTED) - suite is silently skipping too much"
+            exit 1
+          fi
+
+      - name: Upload test results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-results
+          path: |
+            junit.xml
+            ctest.log
+
+  # ---------------------------------------------------------------------------
+  # Job 2: CUDA-ON compile-only (no GPU on hosted runners -> tests are NOT run)
+  # ---------------------------------------------------------------------------
+  build-cuda-on:
+    name: Compile check (CUDA on, no GPU execution)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # GitHub-hosted runner images ship no CUDA toolkit. Rather than installing
+    # the toolkit piecemeal from the NVIDIA apt repo, the build runs inside the
+    # official NVIDIA devel image (ubuntu 24.04 base, so the apt dependency set
+    # is identical to job 1). Docker is preinstalled on hosted runners; we stay
+    # on the host for checkout so the action runtime is untouched.
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore Dear ImGui cache
+        id: imgui-cache
+        uses: actions/cache@v4
+        with:
+          path: external/imgui
+          key: imgui-${{ env.IMGUI_REF }}
+
+      - name: Fetch Dear ImGui (pinned)
+        if: steps.imgui-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/ocornut/imgui.git external/imgui
+          git -C external/imgui fetch --depth 1 origin "$IMGUI_REF"
+          git -C external/imgui checkout FETCH_HEAD
+
+      - name: Configure and build every target with nvcc
+        run: |
+          docker pull nvidia/cuda:12.6.3-devel-ubuntu24.04
+          docker run --rm \
+            -v "$PWD:/src" -w /src \
+            nvidia/cuda:12.6.3-devel-ubuntu24.04 \
+            bash -euo pipefail -c '
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                build-essential cmake git ca-certificates \
+                libgl1-mesa-dev libglu1-mesa-dev libglfw3-dev libglew-dev \
+                libglm-dev libgtest-dev libomp-dev \
+                libdcmtk-dev libtbb-dev
+              cmake -S . -B build-cuda -DCMAKE_BUILD_TYPE=Release \
+                -DOPTIRAD_ENABLE_CUDA=ON -DOPTIRAD_BUILD_TESTS=ON
+              cmake --build build-cuda -j "$(nproc)"
+            '
+        # This is the point of the job: nvcc must compile every .cu and the
+        # CUDA-enabled test binaries must link and type-check. We deliberately
+        # stop here — executing them on a GPU-less runner would fail for the
+        # wrong reason (the dose engine requires a CUDA device at runtime).
