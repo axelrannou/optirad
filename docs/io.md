@@ -129,17 +129,88 @@ When DCMTK is not available (`OPTIRAD_HAS_DCMTK` not defined), the importer prov
 Exports treatment plan and dose data to DICOM-RT format.
 
 ```cpp
-class DicomExporter {
-    bool exportRTPlan(const Plan& plan, const std::string& outputPath);
-    bool exportRTDose(const DoseMatrix& dose, const std::string& outputPath);
+class DicomExporter : public IDataExporter {
+    bool exportRTPlan(const Plan& plan, const Stf& stf,
+                      const std::vector<LeafSequenceResult>& sequences,
+                      const DicomContext& context, const std::string& outputDir,
+                      std::string* outSOPInstanceUID = nullptr) override;
+    bool exportVmatPlan(const Plan& plan, const ArcSequenceResult& sequence,
+                        const DicomContext& context, const std::string& outputDir,
+                        std::string* outSOPInstanceUID = nullptr);
+    bool exportRTDose(const DoseMatrix& dose, const DicomContext& context,
+                      const std::string& outputDir, const std::string& label = "",
+                      const std::string& referencedRTPlanSOPInstanceUID = "");
+    static std::string generateUID();
 };
 ```
+
+Both RT Plan exports run a presence check over the mandatory type 1/2 attributes
+they intend to write (dataset level, per beam, per control point) before saving and
+refuse the file if any is missing — `putAndInsert*` return codes are not checked at
+the call sites.
+
+Both exports write `RTPlanGeometry` = `PATIENT`, for which `ReferencedStructureSetSequence`
+is type 1C. It is written from `DicomContext::rtStructSOPInstanceUID`; when the context
+carries none (a standalone export with no import to reference), the file is still written
+but a warning is logged, because conformance checkers will flag the missing reference.
 
 RT Plan export (IMRT step-and-shoot) writes `BeamMeterset` in machine MU per fraction:
 segment weights deliver the whole course and are multiplied by `Plan::machineMuPerWeight()`
 = 100 × (SAD / 1000 mm)² / fractions (matRad photon calibration). Control point
 `CumulativeMetersetWeight` values stay relative to `FinalCumulativeMetersetWeight`.
-VMAT RT Plan export is not implemented yet.
+
+VMAT RT Plan export (`exportVmatPlan`) writes one `BeamType DYNAMIC` beam per arc,
+referenced from a single FractionGroup. Conventions — do not drift them without
+checking `DicomImporter::importRTPlan` and `ImportedPlanConverter` (the round-trip
+test `VmatExportTest` enforces them):
+
+* **Meterset**: `FinalCumulativeMetersetWeight` = 1 and every CP
+  `CumulativeMetersetWeight` is the normalized cumulative weight in [0, 1]
+  (first CP 0, last CP 1 — normative PS3.3 C.8.8.14.1). Delivered MU at a CP is
+  `BeamMeterset × weight`, so the FractionGroup `ReferencedBeamSequence`
+  `BeamMeterset` carries each arc's machine MU per fraction (arc MU in weight
+  units × `machineMuPerWeight()`), the same calibration as the static export.
+* **Control points** use a paired-boundary layout: `2 × slices` CPs. CP 0 sits at
+  the arc start angle (weight 0, first slice's aperture). For slice *k*, CP 2k+1
+  sits at the slice's end angle with its cumulative weight and its own aperture;
+  CP 2k+2 repeats that angle and weight with slice k+1's aperture. The gantry
+  holds at each boundary while the MLC moves at zero dose, so a reader that
+  samples apertures at midpoints between consecutive CPs reconstructs every
+  slice within DICOM DS field rounding (≤ 0.005 mm on leaf positions, ~1e-6 on
+  normalized weights). **This layout is OptiRad-specific and intentionally not
+  Eclipse-compatible**: `ImportedPlanConverter::midpoint` samples the aperture
+  halfway between CPs, which would blur Eclipse's N+2 centre-angle layout to the
+  average of neighbouring slices. The root-cause fix is a Voronoi-style aperture
+  sampler (assign each delivered slice the aperture of the nearest CP rather than
+  the midpoint of a pair), which would let us emit the Eclipse layout directly —
+  tracked as a follow-up.
+* **MLCX** `LeafJawPositions` = `[bankA…, bankB…]` in mm at isocenter, ordered
+  like `LeafPositionBoundaries` (Leaf 1 first), 0.01 mm precision — identical to
+  the static export and to what the importer reads. `ASYMX`/`ASYMY` positions are
+  an **OptiRad artifact**: we do not model jaws, so they are synthesized to bound
+  each aperture (ASYMX from the leaf tips, ASYMY from the leaf-stack boundaries),
+  widened outward to the 0.01 mm grid so rounding can never clip the aperture.
+* **Multi-arc** plans are multiple DYNAMIC beams in one FractionGroup, which is
+  what the Eclipse plans in `data/dicom` do. There is no session representation to
+  choose: the RT Plan IOD (PS3.3 A.20.3) has no session module — session
+  structures belong to the Treatment Record IODs (C.8.8.19/C.8.8.21) — and
+  `TreatmentSessionsSequence`, `SessionFractionSequence`,
+  `ImagingMachineMetersetToleranceSequence` and `DeliveryType` are not keywords in
+  the standard at all (absent from PS3.6 and pydicom's dictionary); DCMTK 3.6.6
+  has no `DRTTreatmentSessionSequence` class outside ion beam. Tolerances use
+  `ToleranceTableSequence` (gantry/collimator 0.1°, couch 1°, MLC 2 mm, jaws 1 mm
+  — Eclipse's values). `TreatmentDeliveryType` (300A,00CE, type 3) is written as
+  `TREATMENT`.
+* Geometry (energy, dose rate, collimator angle, couch, isocenter) is written in
+  CP 0 only; `GantryAngle` and `GantryRotationDirection` (CW/CC) are on every CP.
+  FFF machines get `PrimaryFluenceModeSequence` NON_STANDARD/"FFF".
+* The dose reference is a `COORDINATES`/`TARGET` point at the isocenter carrying
+  `TargetPrescriptionDose`. `PlanningOrganDoseType` is not written: no such
+  attribute exists in the current standard's group 300A dictionary (the only
+  `*DoseType` attributes there are Beam, AlternateBeam, HighDoseTechnique and
+  Reference), and the Eclipse plans in `data/dicom` do not carry it either.
+* An arc whose slices carry zero MU is exported with all control points at weight
+  1 (there is no dose to distribute); the exporter warns at export time.
 
 ### RTStructParser
 

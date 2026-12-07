@@ -187,6 +187,11 @@ if(DCMTK_FOUND)
     target_compile_definitions(test_rtplan_import PRIVATE OPTIRAD_DATA_DIR="${CMAKE_SOURCE_DIR}/data")
     add_test(NAME RTPlanImportTest COMMAND test_rtplan_import)
 
+    add_executable(test_vmat_export io/test_vmat_export.cpp)
+    target_include_directories(test_vmat_export PRIVATE ${CMAKE_SOURCE_DIR}/src ${DCMTK_INCLUDE_DIRS})
+    target_link_libraries(test_vmat_export PRIVATE optirad_workflow ${DCMTK_LIBRARIES} GTest::gtest_main)
+    add_test(NAME VmatExportTest COMMAND test_vmat_export)
+
     add_executable(test_rtstruct_determinism io/test_rtstruct_determinism.cpp)
     target_include_directories(test_rtstruct_determinism PRIVATE ${CMAKE_SOURCE_DIR}/src)
     target_link_libraries(test_rtstruct_determinism PRIVATE optirad_io GTest::gtest_main)

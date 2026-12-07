@@ -1,6 +1,7 @@
 #pragma once
 
 #include "IDataExporter.hpp"
+#include "core/ArcSequence.hpp"
 #include "dose/DoseMatrix.hpp"
 #include <string>
 #include <vector>
@@ -29,6 +30,31 @@ public:
                       const DicomContext& context,
                       const std::string& outputDir,
                       std::string* outSOPInstanceUID = nullptr) override;
+
+    /// Export a VMAT (dynamic arc) plan as a DICOM RT Plan file.
+    ///
+    /// One BeamSequence item (BeamType DYNAMIC) per arc. Each slice boundary
+    /// appears as a pair of control points at the same gantry angle and the same
+    /// cumulative weight, carrying the apertures of the slices before and after
+    /// it: the MLC moves between slices at zero dose, so every slice is delivered
+    /// with exactly the aperture the dose was computed with, and
+    /// ImportedPlanConverter::toArcSequence reconstructs the sequence within
+    /// DICOM DS field rounding. The layout is OptiRad-specific and intentionally
+    /// NOT Eclipse-compatible: our importer samples apertures at the midpoint
+    /// between control points, which Eclipse's centre-angle layout would blur.
+    /// Conventions (see docs/io.md — do not drift them):
+    ///   - FinalCumulativeMetersetWeight = 1.0; control point CumulativeMetersetWeight
+    ///     is the normalized cumulative weight in [0,1] (first CP 0, last CP 1).
+    ///   - Fraction group BeamMeterset is machine MU per fraction: arc MU (weight
+    ///     units) x Plan::machineMuPerWeight().
+    ///   - MLCX LeafJawPositions are [bankA..., bankB...] in mm at isocenter,
+    ///     matching the LeafPositionBoundaries ordering read by DicomImporter.
+    ///   - Multi-arc plans are multiple DYNAMIC beams in one fraction group.
+    bool exportVmatPlan(const Plan& plan,
+                        const ArcSequenceResult& sequence,
+                        const DicomContext& context,
+                        const std::string& outputDir,
+                        std::string* outSOPInstanceUID = nullptr);
 
     /// Export a dose volume as a DICOM RT Dose file.
     /// @param dose       Dose matrix (values in Gy).

@@ -26,6 +26,18 @@ double arcTravel(const ImportedBeam& beam) {
     return sum;
 }
 
+/// Number of gantry-moving intervals between consecutive control points.
+/// Layouts that park the gantry at slice boundaries (zero-travel pairs, e.g.
+/// OptiRad's paired-boundary export) must not count those gaps when deriving
+/// the control point spacing, or the spacing comes out too small.
+size_t movingIntervals(const ImportedBeam& beam) {
+    size_t n = 0;
+    for (size_t k = 0; k + 1 < beam.controlPoints.size(); ++k)
+        if (travel(beam.controlPoints[k].gantryAngle, beam.controlPoints[k + 1].gantryAngle, beam.clockwise) > 1e-6)
+            ++n;
+    return n;
+}
+
 ImportedControlPoint midpoint(const ImportedControlPoint& a, const ImportedControlPoint& b) {
     ImportedControlPoint m = a;
     if (a.bankA.size() == b.bankA.size() && a.bankB.size() == b.bankB.size()) {
@@ -74,7 +86,8 @@ VmatSettings ImportedPlanConverter::toVmatSettings(const ImportedPlan& imported)
         arc.couchAngle = beam.couchAngle;
         arc.collimatorAngle = beam.collimatorAngle;
         s.arcs.push_back(arc);
-        cpSpacing = std::min(cpSpacing, arcTravel(beam) / static_cast<double>(beam.controlPoints.size() - 1));
+        const size_t moving = std::max<size_t>(1, movingIntervals(beam));
+        cpSpacing = std::min(cpSpacing, arcTravel(beam) / static_cast<double>(moving));
     }
     if (s.arcs.empty() || !(cpSpacing > 1e-6)) return s;
     s.controlPointSpacingDeg = cpSpacing;

@@ -49,6 +49,13 @@ static std::string toDSMulti(const std::vector<double>& vals, int precision = 6)
     return out;
 }
 
+/// Wrap an angle to [0, 360), the range DICOM gantry/couch angles use.
+static double wrap360export(double a) {
+    double w = std::fmod(a, 360.0);
+    if (w < 0.0) w += 360.0;
+    return w;
+}
+
 /// YYYYMMDD from current local time.
 static std::string currentDate() {
     std::time_t t = std::time(nullptr);
@@ -66,6 +73,172 @@ static std::string currentTime() {
     std::strftime(buf, sizeof(buf), "%H%M%S", tm);
     return buf;
 }
+
+#ifdef OPTIRAD_HAS_DCMTK
+/// Write the modules shared by both RT Plan exports (step-and-shoot and VMAT):
+/// Patient, General Study, RT Series, General Equipment, Frame of Reference,
+/// SOP Common, RT General Plan, and the Referenced Structure Set Sequence.
+static void writeRtPlanHeader(DcmDataset* ds,
+                              const optirad::Plan& plan,
+                              const optirad::DicomContext& context,
+                              const std::string& sopInstanceUID,
+                              const std::string& seriesInstanceUID,
+                              const std::string& today,
+                              const std::string& now)
+{
+    std::string patientName, patientID;
+    if (plan.getPatientData() && plan.getPatientData()->getPatient()) {
+        patientName = plan.getPatientData()->getPatient()->getName();
+        patientID   = plan.getPatientData()->getPatient()->getID();
+    }
+
+    // ── Patient Module ──
+    ds->putAndInsertString(DCM_PatientName,      patientName.c_str());
+    ds->putAndInsertString(DCM_PatientID,        patientID.c_str());
+    ds->putAndInsertString(DCM_PatientBirthDate, context.patientBirthDate.c_str());
+    ds->putAndInsertString(DCM_PatientSex,       context.patientSex.c_str());
+
+    // ── General Study Module ──
+    std::string studyUID = context.studyInstanceUID.empty() ? optirad::DicomExporter::generateUID() : context.studyInstanceUID;
+    ds->putAndInsertString(DCM_StudyInstanceUID, studyUID.c_str());
+    ds->putAndInsertString(DCM_StudyDate,        context.studyDate.empty() ? today.c_str() : context.studyDate.c_str());
+    ds->putAndInsertString(DCM_StudyTime,        context.studyTime.empty() ? now.c_str()   : context.studyTime.c_str());
+    ds->putAndInsertString(DCM_AccessionNumber,  "");
+    ds->putAndInsertString(DCM_StudyID,          "1");
+
+    // ── RT Series Module ──
+    ds->putAndInsertString(DCM_SeriesInstanceUID, seriesInstanceUID.c_str());
+    ds->putAndInsertString(DCM_SeriesNumber,      "1");
+    ds->putAndInsertString(DCM_Modality,          "RTPLAN");
+
+    // ── General Equipment Module ──
+    ds->putAndInsertString(DCM_Manufacturer, "OptiRad");
+
+    // ── Frame of Reference Module ──
+    std::string forUID = context.frameOfReferenceUID.empty() ? optirad::DicomExporter::generateUID() : context.frameOfReferenceUID;
+    ds->putAndInsertString(DCM_FrameOfReferenceUID,       forUID.c_str());
+    ds->putAndInsertString(DCM_PositionReferenceIndicator, "");
+
+    // ── SOP Common Module ──
+    ds->putAndInsertString(DCM_SOPClassUID,           UID_RTPlanStorage);
+    ds->putAndInsertString(DCM_SOPInstanceUID,        sopInstanceUID.c_str());
+    ds->putAndInsertString(DCM_InstanceCreationDate,  today.c_str());
+    ds->putAndInsertString(DCM_InstanceCreationTime,  now.c_str());
+    ds->putAndInsertString(DCM_SpecificCharacterSet,  "ISO_IR 6");
+
+    // ── RT General Plan Module ──
+    // RTPlanLabel is type 1: never leave it empty.
+    const std::string planName = plan.getName().empty() ? std::string("OptiRad") : plan.getName();
+    ds->putAndInsertString(DCM_RTPlanLabel, planName.substr(0, 16).c_str()); // max 16 chars
+    ds->putAndInsertString(DCM_RTPlanName,     planName.c_str());
+    ds->putAndInsertString(DCM_RTPlanGeometry, "PATIENT");
+    ds->putAndInsertString(DCM_RTPlanDate,     today.c_str());
+    ds->putAndInsertString(DCM_RTPlanTime,     now.c_str());
+
+    // ── Referenced Structure Set Sequence ──
+    // Type 1C with RTPlanGeometry = PATIENT: a checker rejects a plan without
+    // it. We warn loudly rather than refuse so standalone exports (no import
+    // context available) still produce a file — see docs/io.md.
+    if (!context.rtStructSOPInstanceUID.empty()) {
+        auto* refSSSeq = new DcmSequenceOfItems(DCM_ReferencedStructureSetSequence);
+        auto* refSSItem = new DcmItem();
+        refSSItem->putAndInsertString(DCM_ReferencedSOPClassUID,    UID_RTStructureSetStorage);
+        refSSItem->putAndInsertString(DCM_ReferencedSOPInstanceUID, context.rtStructSOPInstanceUID.c_str());
+        refSSSeq->insert(refSSItem);
+        ds->insert(refSSSeq, OFTrue);
+    } else {
+        Logger::warn("DicomExporter: no RT Structure Set SOP Instance UID in the DICOM context — "
+                     "writing RTPlanGeometry PATIENT without ReferencedStructureSetSequence "
+                     "(type 1C); DICOM conformance checkers will flag this file");
+    }
+}
+/// Presence check for the mandatory attributes each export intends to write.
+///
+/// putAndInsert* return codes are ignored at the call sites (the pre-existing
+/// house style), so a silent failure would produce a non-conformant file. This
+/// pass runs over the finished dataset before saveFile and logs every expected
+/// tag that is missing. The lists are exactly what each export writes, so a
+/// pass here means the intended attributes are all present.
+static bool validateRtPlanTags(DcmDataset* ds,
+                               const std::vector<DcmTagKey>& topLevel,
+                               const std::vector<DcmTagKey>& perBeam,
+                               const std::vector<DcmTagKey>& perControlPoint,
+                               const char* what)
+{
+    bool ok = true;
+    DcmElement* elt = nullptr;
+    for (const auto& key : topLevel)
+        if (ds->findAndGetElement(key, elt).bad() || !elt) {
+            Logger::error(std::string("DicomExporter: ") + what +
+                          " is missing mandatory tag " + DcmTag(key).getTagName());
+            ok = false;
+        }
+
+    DcmSequenceOfItems* beamSeq = nullptr;
+    if (ds->findAndGetSequence(DCM_BeamSequence, beamSeq).bad() || !beamSeq) {
+        Logger::error(std::string("DicomExporter: ") + what + " has no BeamSequence");
+        return false;
+    }
+    const unsigned long nBeams = beamSeq->card();
+    for (unsigned long b = 0; b < nBeams; ++b) {
+        DcmItem* beamItem = OFstatic_cast(DcmItem*, beamSeq->getItem(b));
+        if (!beamItem) continue;
+        for (const auto& key : perBeam)
+            if (beamItem->findAndGetElement(key, elt).bad() || !elt) {
+                Logger::error(std::string("DicomExporter: ") + what + " beam " +
+                              std::to_string(b + 1) + " is missing mandatory tag " + DcmTag(key).getTagName());
+                ok = false;
+            }
+        DcmSequenceOfItems* cpSeq = nullptr;
+        if (beamItem->findAndGetSequence(DCM_ControlPointSequence, cpSeq).good() && cpSeq) {
+            const unsigned long nCP = cpSeq->card();
+            for (unsigned long c = 0; c < nCP; ++c) {
+                DcmItem* cp = OFstatic_cast(DcmItem*, cpSeq->getItem(c));
+                if (!cp) continue;
+                for (const auto& key : perControlPoint)
+                    if (cp->findAndGetElement(key, elt).bad() || !elt) {
+                        Logger::error(std::string("DicomExporter: ") + what + " beam " +
+                                      std::to_string(b + 1) + " CP " + std::to_string(c) +
+                                      " is missing mandatory tag " + DcmTag(key).getTagName());
+                        ok = false;
+                    }
+            }
+        }
+    }
+    return ok;
+}
+
+// Mandatory tags both RT Plan exports write at dataset level (type 1/2 of the
+// Patient, Study, Series, Equipment, Frame of Reference, SOP Common and RT
+// General Plan modules, plus the two module sequences).
+static const std::vector<DcmTagKey> kRtPlanTopLevelTags = {
+    DCM_PatientName, DCM_PatientID, DCM_PatientBirthDate, DCM_PatientSex,
+    DCM_StudyInstanceUID, DCM_StudyDate, DCM_StudyTime, DCM_AccessionNumber, DCM_StudyID,
+    DCM_SeriesInstanceUID, DCM_SeriesNumber, DCM_Modality,
+    DCM_Manufacturer,
+    DCM_FrameOfReferenceUID, DCM_PositionReferenceIndicator,
+    DCM_SOPClassUID, DCM_SOPInstanceUID, DCM_InstanceCreationDate, DCM_InstanceCreationTime,
+    DCM_SpecificCharacterSet,
+    DCM_RTPlanLabel, DCM_RTPlanName, DCM_RTPlanGeometry, DCM_RTPlanDate, DCM_RTPlanTime,
+    DCM_FractionGroupSequence, DCM_BeamSequence,
+};
+
+// Beam-level tags shared by the static and dynamic exports.
+static const std::vector<DcmTagKey> kRtPlanBeamTags = {
+    DCM_BeamNumber, DCM_BeamName, DCM_BeamDescription, DCM_BeamType,
+    DCM_RadiationType, DCM_TreatmentDeliveryType, DCM_TreatmentMachineName,
+    DCM_PrimaryDosimeterUnit, DCM_SourceAxisDistance,
+    DCM_NumberOfWedges, DCM_NumberOfCompensators, DCM_NumberOfBoli, DCM_NumberOfBlocks,
+    DCM_FinalCumulativeMetersetWeight, DCM_NumberOfControlPoints,
+    DCM_BeamLimitingDeviceSequence, DCM_ControlPointSequence,
+};
+
+static const std::vector<DcmTagKey> kRtPlanControlPointTags = {
+    DCM_ControlPointIndex, DCM_GantryAngle, DCM_CumulativeMetersetWeight,
+    DCM_BeamLimitingDevicePositionSequence,
+};
+
+#endif
 
 // ─────────────────────── public API ───────────────────────
 
@@ -124,67 +297,11 @@ bool DicomExporter::exportRTPlan(const Plan& plan,
     const std::string today = currentDate();
     const std::string now   = currentTime();
 
-    // ── Patient info ──
-    std::string patientName, patientID;
-    if (plan.getPatientData() && plan.getPatientData()->getPatient()) {
-        patientName = plan.getPatientData()->getPatient()->getName();
-        patientID   = plan.getPatientData()->getPatient()->getID();
-    }
-
     // ─────────────────────── DICOM dataset ───────────────────────
     DcmFileFormat fileFormat;
     DcmDataset* ds = fileFormat.getDataset();
 
-    // ── Patient Module ──
-    ds->putAndInsertString(DCM_PatientName,      patientName.c_str());
-    ds->putAndInsertString(DCM_PatientID,        patientID.c_str());
-    ds->putAndInsertString(DCM_PatientBirthDate, context.patientBirthDate.c_str());
-    ds->putAndInsertString(DCM_PatientSex,       context.patientSex.c_str());
-
-    // ── General Study Module ──
-    std::string studyUID = context.studyInstanceUID.empty() ? generateUID() : context.studyInstanceUID;
-    ds->putAndInsertString(DCM_StudyInstanceUID, studyUID.c_str());
-    ds->putAndInsertString(DCM_StudyDate,        context.studyDate.empty() ? today.c_str() : context.studyDate.c_str());
-    ds->putAndInsertString(DCM_StudyTime,        context.studyTime.empty() ? now.c_str()   : context.studyTime.c_str());
-    ds->putAndInsertString(DCM_AccessionNumber,  "");
-    ds->putAndInsertString(DCM_StudyID,          "1");
-
-    // ── RT Series Module ──
-    ds->putAndInsertString(DCM_SeriesInstanceUID, seriesInstanceUID.c_str());
-    ds->putAndInsertString(DCM_SeriesNumber,      "1");
-    ds->putAndInsertString(DCM_Modality,          "RTPLAN");
-
-    // ── General Equipment Module ──
-    ds->putAndInsertString(DCM_Manufacturer, "OptiRad");
-
-    // ── Frame of Reference Module ──
-    std::string forUID = context.frameOfReferenceUID.empty() ? generateUID() : context.frameOfReferenceUID;
-    ds->putAndInsertString(DCM_FrameOfReferenceUID,       forUID.c_str());
-    ds->putAndInsertString(DCM_PositionReferenceIndicator, "");
-
-    // ── SOP Common Module ──
-    ds->putAndInsertString(DCM_SOPClassUID,           UID_RTPlanStorage);
-    ds->putAndInsertString(DCM_SOPInstanceUID,        sopInstanceUID.c_str());
-    ds->putAndInsertString(DCM_InstanceCreationDate,  today.c_str());
-    ds->putAndInsertString(DCM_InstanceCreationTime,  now.c_str());
-    ds->putAndInsertString(DCM_SpecificCharacterSet,  "ISO_IR 6");
-
-    // ── RT General Plan Module ──
-    ds->putAndInsertString(DCM_RTPlanLabel,    plan.getName().substr(0, 16).c_str()); // max 16 chars
-    ds->putAndInsertString(DCM_RTPlanName,     plan.getName().c_str());
-    ds->putAndInsertString(DCM_RTPlanGeometry, "PATIENT");
-    ds->putAndInsertString(DCM_RTPlanDate,     today.c_str());
-    ds->putAndInsertString(DCM_RTPlanTime,     now.c_str());
-
-    // ── Referenced Structure Set Sequence ──
-    if (!context.rtStructSOPInstanceUID.empty()) {
-        auto* refSSSeq = new DcmSequenceOfItems(DCM_ReferencedStructureSetSequence);
-        auto* refSSItem = new DcmItem();
-        refSSItem->putAndInsertString(DCM_ReferencedSOPClassUID,    UID_RTStructureSetStorage);
-        refSSItem->putAndInsertString(DCM_ReferencedSOPInstanceUID, context.rtStructSOPInstanceUID.c_str());
-        refSSSeq->insert(refSSItem);
-        ds->insert(refSSSeq, OFTrue);
-    }
+    writeRtPlanHeader(ds, plan, context, sopInstanceUID, seriesInstanceUID, today, now);
 
     // ─────────────────────── Fraction Group Sequence ───────────────────────
     {
@@ -436,6 +553,14 @@ bool DicomExporter::exportRTPlan(const Plan& plan,
         ds->insert(beamSeq, OFTrue);
     }
 
+    // Static export: end-of-segment CPs carry only index, weight and device
+    // positions (the gantry does not move between them).
+    if (!validateRtPlanTags(ds, kRtPlanTopLevelTags, kRtPlanBeamTags,
+                            {DCM_ControlPointIndex, DCM_CumulativeMetersetWeight,
+                             DCM_BeamLimitingDevicePositionSequence},
+                            "RT Plan"))
+        return false;
+
     // ── Write the file ──
     std::string filename = (fs::path(outputDir) / ("RP." + sopInstanceUID + ".dcm")).string();
 
@@ -451,6 +576,422 @@ bool DicomExporter::exportRTPlan(const Plan& plan,
     }
 
     Logger::info("DicomExporter: RT Plan written to " + filename);
+    if (outSOPInstanceUID) *outSOPInstanceUID = sopInstanceUID;
+    return true;
+#endif
+}
+
+// ─────────────────────── VMAT (dynamic arc) export ───────────────────────
+//
+// Conventions (DICOM PS3.3 C.8.8.14; the control point layout is OptiRad-
+// specific and intentionally NOT Eclipse-compatible — see docs/io.md before
+// changing any of this):
+//   * One BeamSequence item (BeamType DYNAMIC) per arc, all referenced from a
+//     single FractionGroup; BeamNumbers are sequential. This is the same
+//     representation the Eclipse plans in data/dicom use (N DYNAMIC beams, no
+//     session attributes).
+//   * FinalCumulativeMetersetWeight = 1.0 and control point
+//     CumulativeMetersetWeight is the normalized cumulative weight in [0,1]:
+//     first CP 0, last CP 1 (normative). Delivered MU at a CP is
+//     BeamMeterset x weight, so FractionGroup BeamMeterset carries the arc's
+//     machine MU per fraction (arc MU in weight units x machineMuPerWeight()).
+//   * Control points use a paired-boundary layout: 2 x slices CPs. CP 0 sits at
+//     the arc start angle with weight 0 and the first slice's aperture. For
+//     slice k, CP 2k+1 sits at the slice's end (boundary) angle with its
+//     cumulative weight and its own aperture; CP 2k+2 repeats that angle and
+//     weight with the next slice's aperture. The gantry "holds" at each
+//     boundary while the MLC moves at zero dose, so a reader that samples the
+//     aperture at the midpoint between consecutive CPs (as DicomImporter +
+//     ImportedPlanConverter do) reconstructs every slice's aperture, width and
+//     MU exactly. The Eclipse N+2 layout (one CP per slice at its centre angle)
+//     would blur apertures to the average of neighbouring slices under that
+//     midpoint sampling; the root-cause fix would be a Voronoi-style aperture
+//     sampler in ImportedPlanConverter (documented follow-up, see docs/io.md).
+//   * Geometry attributes (energy, dose rate, collimator, couch, isocenter) are
+//     written in CP 0 only; readers carry them forward.
+//   * MLCX LeafJawPositions = [bankA..., bankB...] in mm at isocenter, ordered
+//     like LeafPositionBoundaries (Leaf 1 first). Jaws bound the aperture so
+//     that clamping leaves to jaws cannot change it (per-CP jaws are an
+//     OptiRad artifact — we do not model jaws; see docs/io.md).
+//   * Tolerances use ToleranceTableSequence (300A,0040). The RT Plan IOD has no
+//     session module (session structures live in the Treatment Record IODs,
+//     C.8.8.19/C.8.8.21), and DCMTK 3.6.6 has no DRTTreatmentSessionSequence
+//     class outside ion beam; N DYNAMIC beams in one FractionGroup is what
+//     Eclipse's own RTPLANs contain.
+bool DicomExporter::exportVmatPlan(const Plan& plan,
+                                   const ArcSequenceResult& sequence,
+                                   const DicomContext& context,
+                                   const std::string& outputDir,
+                                   std::string* outSOPInstanceUID)
+{
+#ifndef OPTIRAD_HAS_DCMTK
+    Logger::error("DicomExporter: DCMTK not available — cannot export RT Plan");
+    return false;
+#else
+    namespace fs = std::filesystem;
+
+    if (sequence.controlPoints.empty()) {
+        Logger::error("DicomExporter: arc sequence is empty");
+        return false;
+    }
+    if (!plan.isVmat())
+        Logger::warn("DicomExporter: exporting an arc sequence for a plan that is not in VMAT mode");
+
+    // ── Group control points into arcs: contiguous runs of arcIndex ──
+    struct ArcRun { size_t arcIndex; size_t first; size_t count; double mu; };
+    std::vector<ArcRun> runs;
+    for (const auto& cp : sequence.controlPoints) {
+        if (runs.empty() || runs.back().arcIndex != cp.geometry.arcIndex)
+            runs.push_back({cp.geometry.arcIndex, runs.empty() ? 0 : runs.back().first + runs.back().count, 0, 0.0});
+        runs.back().count++;
+        runs.back().mu += cp.mu;
+    }
+    for (const auto& run : runs)
+        if (!(run.mu > 0.0))
+            Logger::warn("DicomExporter: arc " + std::to_string(run.arcIndex + 1)
+                         + " carries zero MU; its control points will all share weight 1");
+
+    // Arc geometry: prefer the plan's VmatSettings (start/stop angles), fall
+    // back to the first/last slice centre of the run when unavailable.
+    auto arcSpecFor = [&plan, &sequence](const ArcRun& run) {
+        ArcSpec spec;
+        const auto& arcs = plan.getVmatSettings().arcs;
+        if (run.arcIndex < arcs.size()) {
+            spec = arcs[run.arcIndex];
+        } else {
+            const auto& cps = sequence.controlPoints;
+            const auto& first = cps[run.first].geometry;
+            const auto& last  = cps[run.first + run.count - 1].geometry;
+            spec.startAngle = first.gantryAngle - 0.5 * first.width;
+            spec.stopAngle  = last.gantryAngle + 0.5 * last.width;
+            spec.clockwise = true;
+            spec.couchAngle = first.couchAngle;
+            spec.collimatorAngle = first.collimatorAngle;
+            for (size_t k = run.first + 1; k < run.first + run.count; ++k)
+                if (cps[k].geometry.gantryAngle < cps[k - 1].geometry.gantryAngle) { spec.clockwise = false; break; }
+        }
+        return spec;
+    };
+
+    const double muPerWeight = plan.machineMuPerWeight();
+    const auto& machine = plan.getMachine();
+    const auto& geom = machine.getGeometry();
+
+    // Ensure output directory exists
+    if (!fs::exists(outputDir)) {
+        std::error_code ec;
+        if (!fs::create_directories(outputDir, ec)) {
+            Logger::error("DicomExporter: cannot create output directory: " + outputDir
+                          + " (" + ec.message() + ")");
+            return false;
+        }
+    }
+
+    const std::string sopInstanceUID = generateUID();
+    const std::string seriesInstanceUID = generateUID();
+    const std::string today = currentDate();
+    const std::string now   = currentTime();
+
+    DcmFileFormat fileFormat;
+    DcmDataset* ds = fileFormat.getDataset();
+    writeRtPlanHeader(ds, plan, context, sopInstanceUID, seriesInstanceUID, today, now);
+
+    // Isocenter (LPS mm) from the plan's STF properties.
+    std::string isoStr = "0\\0\\0";
+    const auto& isoCenters = plan.getStfProperties().isoCenters;
+    if (!isoCenters.empty()) {
+        const auto& p = isoCenters.front();
+        isoStr = toDS(p[0]) + "\\" + toDS(p[1]) + "\\" + toDS(p[2]);
+    }
+
+    // ── Tolerance Table Sequence (300A,0040) ──
+    // Values from the TrueBeam spec / Eclipse's VMAT tolerance table.
+    {
+        auto* tolSeq = new DcmSequenceOfItems(DCM_ToleranceTableSequence);
+        auto* tol = new DcmItem();
+        tol->putAndInsertString(DCM_ToleranceTableNumber, "1");
+        tol->putAndInsertString(DCM_ToleranceTableLabel, "OptiRad");
+        tol->putAndInsertString(DCM_GantryAngleTolerance, "0.1");
+        tol->putAndInsertString(DCM_BeamLimitingDeviceAngleTolerance, "0.1");
+        auto* bldTolSeq = new DcmSequenceOfItems(DCM_BeamLimitingDeviceToleranceSequence);
+        for (const char* dev : {"ASYMX", "ASYMY", "MLCX"}) {
+            auto* bldTol = new DcmItem();
+            bldTol->putAndInsertString(DCM_RTBeamLimitingDeviceType, dev);
+            bldTol->putAndInsertString(DCM_BeamLimitingDevicePositionTolerance,
+                                       std::string(dev) == "MLCX" ? "2" : "1");
+            bldTolSeq->insert(bldTol);
+        }
+        tol->insert(bldTolSeq, OFTrue);
+        tol->putAndInsertString(DCM_PatientSupportAngleTolerance, "1");
+        tolSeq->insert(tol);
+        ds->insert(tolSeq, OFTrue);
+    }
+
+    // ── Patient Setup Sequence (single HFS setup, referenced by every arc) ──
+    {
+        auto* setupSeq = new DcmSequenceOfItems(DCM_PatientSetupSequence);
+        auto* setup = new DcmItem();
+        setup->putAndInsertString(DCM_PatientSetupNumber, "1");
+        setup->putAndInsertString(DCM_PatientSetupLabel, "HFS");
+        setup->putAndInsertString(DCM_PatientPosition, "HFS");
+        setupSeq->insert(setup);
+        ds->insert(setupSeq, OFTrue);
+    }
+
+    // ── Dose Reference Sequence (isocenter target with the prescription) ──
+    if (plan.getPrescribedDose() > 0.0) {
+        auto* drSeq = new DcmSequenceOfItems(DCM_DoseReferenceSequence);
+        auto* dr = new DcmItem();
+        dr->putAndInsertString(DCM_DoseReferenceNumber, "1");
+        dr->putAndInsertString(DCM_DoseReferenceUID, generateUID().c_str());
+        dr->putAndInsertString(DCM_DoseReferenceStructureType, "COORDINATES");
+        dr->putAndInsertString(DCM_DoseReferenceDescription, "Isocenter");
+        dr->putAndInsertString(DCM_DoseReferencePointCoordinates, isoStr.c_str());
+        dr->putAndInsertString(DCM_DoseReferenceType, "TARGET");
+        dr->putAndInsertString(DCM_TargetPrescriptionDose, toDS(plan.getPrescribedDose()).c_str());
+        drSeq->insert(dr);
+        ds->insert(drSeq, OFTrue);
+    }
+
+    // ── Fraction Group Sequence: one item per arc with its MU per fraction ──
+    {
+        auto* fgSeq = new DcmSequenceOfItems(DCM_FractionGroupSequence);
+        auto* fgItem = new DcmItem();
+        fgItem->putAndInsertString(DCM_FractionGroupNumber, "1");
+        fgItem->putAndInsertString(DCM_NumberOfFractionsPlanned,
+                                   std::to_string(std::max(1, plan.getNumOfFractions())).c_str());
+        fgItem->putAndInsertString(DCM_NumberOfBeams, std::to_string(runs.size()).c_str());
+        fgItem->putAndInsertString(DCM_NumberOfBrachyApplicationSetups, "0");
+
+        auto* refBeamSeq = new DcmSequenceOfItems(DCM_ReferencedBeamSequence);
+        for (size_t a = 0; a < runs.size(); ++a) {
+            auto* rbItem = new DcmItem();
+            rbItem->putAndInsertString(DCM_ReferencedBeamNumber, std::to_string(a + 1).c_str());
+            // Arc MU are weight units delivering the whole course; BeamMeterset
+            // is machine MU per fraction (PS3.3 C.8.8.14.1 scales CP weights by it).
+            rbItem->putAndInsertString(DCM_BeamMeterset, toDS(runs[a].mu * muPerWeight).c_str());
+            refBeamSeq->insert(rbItem);
+        }
+        fgItem->insert(refBeamSeq, OFTrue);
+        fgSeq->insert(fgItem);
+        ds->insert(fgSeq, OFTrue);
+    }
+
+    // ── Beam Sequence: one DYNAMIC beam per arc ──
+    {
+        auto* beamSeq = new DcmSequenceOfItems(DCM_BeamSequence);
+
+        for (size_t a = 0; a < runs.size(); ++a) {
+            const ArcRun& run = runs[a];
+            const ArcSpec arc = arcSpecFor(run);
+            const auto& cps = sequence.controlPoints;
+
+            // Leaf boundaries from the first control point of the run. A dose
+            // writer must not silently drop them: without LeafPositionBoundaries
+            // (type 1C with MLCX) a reader falls back to jaw-only apertures.
+            const std::vector<double>& boundaries = cps[run.first].leafPairBoundariesZ;
+            const size_t pairs = cps[run.first].aperture.bankA.size();
+            if (pairs == 0 || boundaries.size() != pairs + 1) {
+                Logger::error("DicomExporter: arc " + std::to_string(a + 1) + " has " +
+                              std::to_string(pairs) + " leaf pairs but " +
+                              std::to_string(boundaries.size()) +
+                              " leaf boundaries — refusing to export an ambiguous MLC geometry");
+                return false;
+            }
+            for (size_t k = run.first; k < run.first + run.count; ++k) {
+                const auto& ap = cps[k].aperture;
+                if (ap.bankA.size() != pairs || ap.bankB.size() != pairs) {
+                    Logger::error("DicomExporter: control point " + std::to_string(k) +
+                                  " has a different leaf-pair count than the arc — refusing to export");
+                    return false;
+                }
+            }
+
+            auto* beamItem = new DcmItem();
+            beamItem->putAndInsertString(DCM_BeamNumber, std::to_string(a + 1).c_str());
+            beamItem->putAndInsertString(DCM_BeamName, ("Arc_" + std::to_string(a + 1)).c_str());
+            beamItem->putAndInsertString(DCM_BeamDescription,
+                ("Arc " + toDS(arc.startAngle, 1) + " -> " + toDS(arc.stopAngle, 1) +
+                 (arc.clockwise ? " CW" : " CC")).c_str());
+            beamItem->putAndInsertString(DCM_BeamType, "DYNAMIC");
+            beamItem->putAndInsertString(DCM_RadiationType, "PHOTON");
+            beamItem->putAndInsertString(DCM_TreatmentDeliveryType, "TREATMENT");
+            beamItem->putAndInsertString(DCM_TreatmentMachineName,
+                machine.getName().substr(0, 16).c_str());
+            beamItem->putAndInsertString(DCM_PrimaryDosimeterUnit, "MU");
+            beamItem->putAndInsertString(DCM_SourceAxisDistance, toDS(machine.getSAD()).c_str());
+            beamItem->putAndInsertString(DCM_ReferencedToleranceTableNumber, "1");
+            beamItem->putAndInsertString(DCM_ReferencedPatientSetupNumber, "1");
+
+            // Primary Fluence Mode: NON_STANDARD/"FFF" for flattening-filter-free beams.
+            {
+                auto* fmSeq = new DcmSequenceOfItems(DCM_PrimaryFluenceModeSequence);
+                auto* fm = new DcmItem();
+                if (machine.getMeta().isFFF()) {
+                    fm->putAndInsertString(DCM_FluenceMode, "NON_STANDARD");
+                    fm->putAndInsertString(DCM_FluenceModeID, "FFF");
+                } else {
+                    fm->putAndInsertString(DCM_FluenceMode, "STANDARD");
+                }
+                fmSeq->insert(fm);
+                beamItem->insert(fmSeq, OFTrue);
+            }
+
+            beamItem->putAndInsertString(DCM_NumberOfWedges, "0");
+            beamItem->putAndInsertString(DCM_NumberOfCompensators, "0");
+            beamItem->putAndInsertString(DCM_NumberOfBoli, "0");
+            beamItem->putAndInsertString(DCM_NumberOfBlocks, "0");
+            // Normalized meterset convention: weights in [0,1], BeamMeterset in MU.
+            beamItem->putAndInsertString(DCM_FinalCumulativeMetersetWeight, "1");
+            // One CP at the arc start, then a pair of CPs at every interior slice
+            // boundary (same angle and weight, the apertures of the slices before
+            // and after it), then one CP at the arc stop: 2 * slices CPs.
+            const int numCP = 2 * static_cast<int>(run.count);
+            beamItem->putAndInsertString(DCM_NumberOfControlPoints, std::to_string(numCP).c_str());
+
+            // ── Beam Limiting Device Sequence (static geometry) ──
+            {
+                auto* bldSeq = new DcmSequenceOfItems(DCM_BeamLimitingDeviceSequence);
+                auto* asymx = new DcmItem();
+                asymx->putAndInsertString(DCM_RTBeamLimitingDeviceType, "ASYMX");
+                asymx->putAndInsertString(DCM_NumberOfLeafJawPairs, "1");
+                bldSeq->insert(asymx);
+                auto* asymy = new DcmItem();
+                asymy->putAndInsertString(DCM_RTBeamLimitingDeviceType, "ASYMY");
+                asymy->putAndInsertString(DCM_NumberOfLeafJawPairs, "1");
+                bldSeq->insert(asymy);
+                auto* mlcx = new DcmItem();
+                mlcx->putAndInsertString(DCM_RTBeamLimitingDeviceType, "MLCX");
+                mlcx->putAndInsertString(DCM_NumberOfLeafJawPairs, std::to_string(pairs).c_str());
+                mlcx->putAndInsertString(DCM_LeafPositionBoundaries, toDSMulti(boundaries).c_str());
+                bldSeq->insert(mlcx);
+                beamItem->insert(bldSeq, OFTrue);
+            }
+
+            // ── Control Point Sequence ──
+            auto* cpSeq = new DcmSequenceOfItems(DCM_ControlPointSequence);
+            const std::string gantryDir = arc.clockwise ? "CW" : "CC";
+
+            // Emits one control point. `fullGeometry` writes the attributes a
+            // reader carries forward (Eclipse writes them in CP 0 only).
+            auto emitCP = [&](int index, double gantryAngle, double cumWeight,
+                              const Aperture& ap, const std::vector<double>& bounds,
+                              bool fullGeometry) {
+                auto* cp = new DcmItem();
+                cp->putAndInsertString(DCM_ControlPointIndex, std::to_string(index).c_str());
+                cp->putAndInsertString(DCM_GantryAngle, toDS(wrap360export(gantryAngle), 4).c_str());
+                cp->putAndInsertString(DCM_GantryRotationDirection, gantryDir.c_str());
+                cp->putAndInsertString(DCM_CumulativeMetersetWeight, toDS(cumWeight).c_str());
+
+                if (fullGeometry) {
+                    cp->putAndInsertString(DCM_NominalBeamEnergy, toDS(geom.beamEnergyMV, 2).c_str());
+                    cp->putAndInsertString(DCM_DoseRateSet, toDS(geom.doseRateMUPerMin, 1).c_str());
+                    cp->putAndInsertString(DCM_BeamLimitingDeviceAngle, toDS(arc.collimatorAngle, 2).c_str());
+                    cp->putAndInsertString(DCM_BeamLimitingDeviceRotationDirection, "NONE");
+                    cp->putAndInsertString(DCM_PatientSupportAngle, toDS(wrap360export(arc.couchAngle), 2).c_str());
+                    cp->putAndInsertString(DCM_PatientSupportRotationDirection, "NONE");
+                    cp->putAndInsertString(DCM_TableTopEccentricAngle, "0");
+                    cp->putAndInsertString(DCM_TableTopEccentricRotationDirection, "NONE");
+                    cp->putAndInsertString(DCM_TableTopVerticalPosition, "");
+                    cp->putAndInsertString(DCM_TableTopLongitudinalPosition, "");
+                    cp->putAndInsertString(DCM_TableTopLateralPosition, "");
+                    cp->putAndInsertString(DCM_IsocenterPosition, isoStr.c_str());
+                }
+
+                // Device positions: every CP carries them (a moving MLC is the
+                // definition of a dynamic beam).
+                // Jaws bound the aperture so that the reader's jaw clamping is a
+                // no-op. They are widened to the outside of the 0.01 mm grid the
+                // leaves are written on: rounding min/max to the nearest 0.01
+                // could otherwise clip the aperture by up to 0.01 mm.
+                double jawXmin = 0.0, jawXmax = 0.0;
+                if (!ap.bankA.empty() && !ap.bankB.empty()) {
+                    jawXmin = std::floor(*std::min_element(ap.bankA.begin(), ap.bankA.end()) * 100.0) / 100.0;
+                    jawXmax = std::ceil(*std::max_element(ap.bankB.begin(), ap.bankB.end()) * 100.0) / 100.0;
+                }
+                double jawYmin = 0.0, jawYmax = 0.0;
+                if (bounds.size() >= 2) {
+                    jawYmin = std::floor(bounds.front() * 100.0) / 100.0;
+                    jawYmax = std::ceil(bounds.back() * 100.0) / 100.0;
+                }
+
+                auto* bldpSeq = new DcmSequenceOfItems(DCM_BeamLimitingDevicePositionSequence);
+                auto* jawX = new DcmItem();
+                jawX->putAndInsertString(DCM_RTBeamLimitingDeviceType, "ASYMX");
+                jawX->putAndInsertString(DCM_LeafJawPositions,
+                    (toDS(jawXmin, 2) + "\\" + toDS(jawXmax, 2)).c_str());
+                bldpSeq->insert(jawX);
+                auto* jawY = new DcmItem();
+                jawY->putAndInsertString(DCM_RTBeamLimitingDeviceType, "ASYMY");
+                jawY->putAndInsertString(DCM_LeafJawPositions,
+                    (toDS(jawYmin, 2) + "\\" + toDS(jawYmax, 2)).c_str());
+                bldpSeq->insert(jawY);
+                if (!ap.bankA.empty()) {
+                    std::vector<double> allPos;
+                    allPos.insert(allPos.end(), ap.bankA.begin(), ap.bankA.end());
+                    allPos.insert(allPos.end(), ap.bankB.begin(), ap.bankB.end());
+                    auto* mlcx = new DcmItem();
+                    mlcx->putAndInsertString(DCM_RTBeamLimitingDeviceType, "MLCX");
+                    mlcx->putAndInsertString(DCM_LeafJawPositions, toDSMulti(allPos, 2).c_str());
+                    bldpSeq->insert(mlcx);
+                }
+                cp->insert(bldpSeq, OFTrue);
+                cpSeq->insert(cp);
+            };
+
+            // CP 0: arc start angle, zero weight, first slice's aperture.
+            emitCP(0, arc.angleAt(cps[run.first].geometry.offset - 0.5 * cps[run.first].geometry.width),
+                   0.0, cps[run.first].aperture, cps[run.first].leafPairBoundariesZ, true);
+
+            // At each slice boundary, a pair of CPs at the same angle and weight
+            // carrying the apertures of the slices before and after it: the
+            // gantry holds and the MLC moves at zero dose, so the reader
+            // reconstructs every slice with its exact aperture and MU.
+            double cumMU = 0.0;
+            for (size_t k = 0; k < run.count; ++k) {
+                const auto& dcp = cps[run.first + k];
+                cumMU += dcp.mu;
+                const double w = run.mu > 0.0 ? cumMU / run.mu : 1.0;
+                const double endAngle =
+                    arc.angleAt(dcp.geometry.offset + 0.5 * dcp.geometry.width);
+                emitCP(static_cast<int>(2 * k + 1), endAngle, w,
+                       dcp.aperture, dcp.leafPairBoundariesZ, false);
+                if (k + 1 < run.count)
+                    emitCP(static_cast<int>(2 * k + 2), endAngle, w,
+                           cps[run.first + k + 1].aperture,
+                           cps[run.first + k + 1].leafPairBoundariesZ, false);
+            }
+
+            beamItem->insert(cpSeq, OFTrue);
+            beamSeq->insert(beamItem);
+        }
+
+        ds->insert(beamSeq, OFTrue);
+    }
+
+    // Arc export: every control point carries its gantry angle and direction.
+    if (!validateRtPlanTags(ds, kRtPlanTopLevelTags, kRtPlanBeamTags,
+                            {DCM_ControlPointIndex, DCM_GantryAngle,
+                             DCM_GantryRotationDirection, DCM_CumulativeMetersetWeight,
+                             DCM_BeamLimitingDevicePositionSequence},
+                            "VMAT RT Plan"))
+        return false;
+
+    // ── Write the file ──
+    std::string filename = (fs::path(outputDir) / ("RP." + sopInstanceUID + ".dcm")).string();
+
+    OFCondition status = fileFormat.saveFile(filename.c_str(), EXS_LittleEndianExplicit,
+                                             EET_ExplicitLength, EGL_recalcGL,
+                                             EPD_withoutPadding,
+                                             OFstatic_cast(Uint32, 0),
+                                             OFstatic_cast(Uint32, 0),
+                                             EWM_fileformat);
+    if (status.bad()) {
+        Logger::error("DicomExporter: failed to save VMAT RT Plan: " + std::string(status.text()));
+        return false;
+    }
+
+    Logger::info("DicomExporter: VMAT RT Plan written to " + filename);
     if (outSOPInstanceUID) *outSOPInstanceUID = sopInstanceUID;
     return true;
 #endif

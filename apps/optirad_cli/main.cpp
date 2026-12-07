@@ -978,12 +978,19 @@ int optimize(const std::vector<std::string>& args, WorkflowState& state) {
 
 // ── exportRTPlan command: write RT Plan DICOM after leaf sequencing ──
 int exportRTPlan(const std::vector<std::string>& args, WorkflowState& state) {
-    if (!state.leafSequenceDone()) {
-        std::cerr << "Error: Leaf sequencing not done. Use 'leafSeq' first.\n";
+    const bool vmatExport = state.plan && state.plan->isVmat() && state.arcResult &&
+                            !state.arcResult->sequence.controlPoints.empty();
+    if (!vmatExport && !state.leafSequenceDone()) {
+        std::cerr << "Error: Leaf sequencing not done. Use 'leafSeq' first"
+                  << " (or 'arcSeq' for a VMAT plan).\n";
         return 1;
     }
-    if (!state.plan || !state.stf) {
-        std::cerr << "Error: Plan or STF not available.\n";
+    if (!state.plan) {
+        std::cerr << "Error: Plan not available.\n";
+        return 1;
+    }
+    if (!vmatExport && !state.stf) {
+        std::cerr << "Error: STF not available.\n";
         return 1;
     }
 
@@ -1003,14 +1010,20 @@ int exportRTPlan(const std::vector<std::string>& args, WorkflowState& state) {
     }
 
     DicomExporter exporter;
-    bool ok = exporter.exportRTPlan(*state.plan, *state.stf,
-                                    state.leafSequences,
-                                    state.dicomContext,
-                                    outputDir);
+    bool ok = vmatExport
+                  ? exporter.exportVmatPlan(*state.plan, state.arcResult->sequence,
+                                            state.dicomContext, outputDir)
+                  : exporter.exportRTPlan(*state.plan, *state.stf,
+                                          state.leafSequences,
+                                          state.dicomContext,
+                                          outputDir);
     if (!ok) {
         std::cerr << "Error: RT Plan export failed (check log for details)\n";
         return 1;
     }
+    if (vmatExport)
+        std::cout << "VMAT plan: " << state.arcResult->sequence.controlPoints.size()
+                  << " delivered control points exported as dynamic arcs\n";
 
     std::cout << "=== Done ===\n";
     return 0;

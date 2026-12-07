@@ -1,6 +1,7 @@
 #include "PatientPanel.hpp"
 #include "../Layout.hpp"
 #include "io/DicomExporter.hpp"
+#include "core/workflow/ArcPipeline.hpp"
 #include "utils/Logger.hpp"
 #include "DoseStatsCsv.hpp"
 #include "ImportedPlanDoseView.hpp"
@@ -50,7 +51,11 @@ void PatientPanel::render() {
         const DoseEntry* selEntry = m_state.doseStore.getSelected();
         const bool hasDose = selEntry && selEntry->dose;
         const bool hasSeq  = hasDose && m_state.seqCache.count(selEntry->id) > 0;
-        const char* exportLabel = hasSeq ? "Export Dose + RT Plan" : "Export Dose";
+        // Selected dose is an arc dose: its delivery is cached and restored into arcResult.
+        const bool hasArc  = hasDose && m_state.arcCache.count(selEntry->id) > 0 &&
+                             m_state.arcResult && m_state.plan && m_state.plan->isVmat() &&
+                             !m_state.arcResult->sequence.controlPoints.empty();
+        const char* exportLabel = (hasSeq || hasArc) ? "Export Dose + RT Plan" : "Export Dose";
         const float minWidth = std::max(layout::framedTextWidth("Import DICOM"),
                                         layout::framedTextWidth(exportLabel));
         const bool sideBySide = ImGui::GetContentRegionAvail().x >= minWidth * 2.0f + spacing;
@@ -73,7 +78,11 @@ void PatientPanel::render() {
             // from the RT Dose (required by the RT Dose IOD when DoseSummationType is PLAN).
             std::string planSOPInstanceUID;
             bool ok = true;
-            if (hasSeq) {
+            if (hasArc) {
+                ok = exporter.exportVmatPlan(*m_state.plan, m_state.arcResult->sequence,
+                                             m_state.dicomContext, outDir,
+                                             &planSOPInstanceUID);
+            } else if (hasSeq) {
                 const auto& seqEntry = m_state.seqCache.at(selEntry->id);
                 ok = exporter.exportRTPlan(*m_state.plan, *m_state.stf,
                                            seqEntry.sequences, m_state.dicomContext, outDir,
