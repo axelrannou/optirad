@@ -228,13 +228,20 @@ std::unique_ptr<Volume<int16_t>> DicomImporter::importCTVolume() {
         }
     }
     
-    // Get patient position (HFS, FFS, HFP, etc.)
+    // Get patient position (HFS, FFS, HFP, etc.) — the single read of the tag for
+    // this study. It happens after sortCTFilesByPosition() above, so it always
+    // comes from the first slice of the sorted series, and it feeds BOTH
+    // consumers: the Grid geometry and DicomContext::patientPosition, which the
+    // RT Plan exports write. Doing it here rather than in importPatient() is what
+    // keeps the GUI (which shows the Grid's copy) and the exported RT Plan (which
+    // writes the context's copy) from ever asserting different positions.
     OFString patientPosition;
     ds->findAndGetOFString(DCM_PatientPosition, patientPosition);
     std::string patientPosStr = patientPosition.c_str();
     if (patientPosStr.empty()) {
         patientPosStr = "HFS";  // Default: Head First Supine
     }
+    m_context.patientPosition = patientPosStr;
     
     // Get image orientation (patient) - 6 values: row direction + column direction
     std::array<double, 6> imageOrientation = {1, 0, 0, 0, 1, 0};  // Default: standard axial
@@ -406,7 +413,10 @@ std::unique_ptr<Patient> DicomImporter::importPatient(const std::string& path) {
             patient->setID(patientID.c_str());
             Logger::info("Loaded patient: " + std::string(patientName.c_str()));
 
-            // Capture DICOM context UIDs for later export
+            // Capture DICOM context UIDs for later export. PatientPosition is NOT read here:
+            // the authoritative copy is captured by importCTVolume(), after the CT series has
+            // been sorted by slice position, so the Grid and the exported RT Plan can never
+            // assert different positions.
             OFString studyUID, forUID, studyDate, studyTime, birthDate, sex;
             dataset->findAndGetOFString(DCM_StudyInstanceUID,    studyUID);
             dataset->findAndGetOFString(DCM_FrameOfReferenceUID, forUID);

@@ -149,6 +149,35 @@ they intend to write (dataset level, per beam, per control point) before saving 
 refuse the file if any is missing — `putAndInsert*` return codes are not checked at
 the call sites.
 
+Both RT Plan exports — the static/SMLC path (`exportRTPlan`) and the dynamic/VMAT
+path (`exportVmatPlan`) — emit the same conformance modules, built by three shared
+file-local helpers in `DicomExporter.cpp` so the two paths cannot drift:
+
+* `writeToleranceTableSequence` — `ToleranceTableSequence` (300A,0040): table 1
+  labelled `OptiRad`, gantry/collimator 0.1°, couch 1°, MLCX 2 mm, jaws 1 mm.
+* `writePatientSetupSequence` — `PatientSetupSequence` (300A,0180): setup 1,
+  label and `PatientPosition` (0018,5100) copied from `DicomContext::patientPosition`.
+  That field is filled by the **single** read of the tag in the import, in
+  `DicomImporter::importCTVolume()` *after* the CT series has been sorted by
+  slice position, which also feeds `Grid::setPatientPosition`; `importPatient()`
+  deliberately does not read the tag. The two consumers can therefore never
+  disagree (empty → `HFS`). The exporter never invents a position: asserting
+  `HFS` for an FFS/HFP patient would be a wrong value on a treatment file, not a
+  missing one.
+* `writeDoseReferenceSequence` — `DoseReferenceSequence` (300A,0010): a
+  `COORDINATES`/`TARGET` reference at the isocenter (`isocenterDS`, from
+  `StfProperties::isoCenters`) carrying `TargetPrescriptionDose`. Conditional on a
+  positive prescription: `TargetPrescriptionDose` is type 1C under
+  `DoseReferenceType` `TARGET`, so an empty prescription would produce a
+  non-conformant item and the sequence is omitted instead.
+
+Every `BeamSequence` item of both exports then carries
+`ReferencedToleranceTableNumber` = 1 and `ReferencedPatientSetupNumber` = 1, and the
+presence check (`kRtPlanTopLevelTags` / `kRtPlanBeamTags`) enforces all of them. The
+content is identical for the two paths: the tolerance values describe machine
+delivery accuracy, not the delivery technique, and a static plan's beams share the
+one setup and the one isocenter reference just as a dynamic plan's arcs do.
+
 Both exports write `RTPlanGeometry` = `PATIENT`, for which `ReferencedStructureSetSequence`
 is type 1C. It is written from `DicomContext::rtStructSOPInstanceUID`; when the context
 carries none (a standalone export with no import to reference), the file is still written

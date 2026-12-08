@@ -182,9 +182,9 @@ if(DCMTK_FOUND)
     add_test(NAME DicomExporterTest COMMAND test_dicom_exporter)
 
     add_executable(test_rtplan_import io/test_rtplan_import.cpp)
-    target_include_directories(test_rtplan_import PRIVATE ${CMAKE_SOURCE_DIR}/src)
-    target_link_libraries(test_rtplan_import PRIVATE optirad_workflow GTest::gtest_main)
-    target_compile_definitions(test_rtplan_import PRIVATE OPTIRAD_DATA_DIR="${CMAKE_SOURCE_DIR}/data")
+    target_include_directories(test_rtplan_import PRIVATE ${CMAKE_SOURCE_DIR}/src ${DCMTK_INCLUDE_DIRS})
+    target_link_libraries(test_rtplan_import PRIVATE optirad_workflow ${DCMTK_LIBRARIES} GTest::gtest_main)
+    target_compile_definitions(test_rtplan_import PRIVATE OPTIRAD_DATA_DIR="${CMAKE_SOURCE_DIR}/data" OPTIRAD_HAS_DCMTK)
     add_test(NAME RTPlanImportTest COMMAND test_rtplan_import)
 
     add_executable(test_vmat_export io/test_vmat_export.cpp)

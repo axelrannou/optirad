@@ -23,6 +23,16 @@ struct DicomContext {
     std::string patientBirthDate;
     std::string patientSex;
 
+    // PatientPosition (0018,5100) of the CT series the context was built from
+    // ("HFS", "FFS", "HFP", ...). Both RT Plan exports copy it into their
+    // Patient Setup Sequence. It is filled by the single read of the tag, in
+    // DicomImporter::importCTVolume() after the series is sorted by slice
+    // position, which is also what feeds Grid::setPatientPosition — so the GUI
+    // (Grid) and the exported RT Plan (this field) always agree. It defaults to
+    // "HFS" when the CT series carries no PatientPosition, matching the
+    // importer's own fallback.
+    std::string patientPosition = "HFS";
+
     /// Returns true when the minimum required UIDs are present.
     bool isValid() const { return !studyInstanceUID.empty(); }
 };

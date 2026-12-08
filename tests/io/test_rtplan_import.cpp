@@ -5,7 +5,14 @@
 #include "core/workflow/ImportedPlanConverter.hpp"
 #include "core/Beam.hpp"
 #include "core/Plan.hpp"
+#include "core/PatientData.hpp"
 #include "core/Stf.hpp"
+#include "geometry/Volume.hpp"
+#include "../ScopedTempDir.hpp"
+
+#ifdef OPTIRAD_HAS_DCMTK
+#include <dcmtk/dcmdata/dctk.h>
+#endif
 
 #include <filesystem>
 
@@ -42,7 +49,8 @@ TEST(RTPlanImportTest, ExportedStepAndShootPlanRoundTrips) {
     seq.totalMU = 30.0;
 
     const auto dir = std::filesystem::temp_directory_path() / "optirad_test_rtplan_roundtrip";
-    std::filesystem::remove_all(dir);
+    // Registered before the first ASSERT_* so the fixture is removed on every exit path.
+    const ScopedTempDir cleanup{dir};
     std::string uid;
     ASSERT_TRUE(DicomExporter().exportRTPlan(plan, stf, {seq}, DicomContext{}, dir.string(), &uid));
 
@@ -67,7 +75,6 @@ TEST(RTPlanImportTest, ExportedStepAndShootPlanRoundTrips) {
         EXPECT_NEAR(back[0].segments[s].bankA[0], seq.segments[s].bankA[0], 1e-6);
         EXPECT_NEAR(back[0].segments[s].bankB[1], seq.segments[s].bankB[1], 1e-6);
     }
-    std::filesystem::remove_all(dir);
 }
 
 TEST(RTPlanImportTest, ClinicalVmatLungPlan) {
@@ -147,6 +154,114 @@ TEST(RTPlanImportTest, SuggestsMachineFromBeamMode) {
     bool warned = false;
     for (const auto& w : ImportedPlanConverter::validate(fffPlan, flatMachine)) warned |= w.find("flatten") != std::string::npos;
     EXPECT_TRUE(warned);
+}
+
+namespace {
+
+/// Copies the first `count` CT slices of `srcDir` into `dstDir` with
+/// PatientPosition (0018,5100) replaced by `position`, and returns the copied
+/// paths. DCMTK does the patching in memory and saves to the scratch directory,
+/// so no `.bak` files are ever left next to the source data (a stray `.bak` in
+/// the directory would be scanned as an extra slice and double the slice count).
+/// The copies keep every other attribute of the original slices, so the series
+/// is a real clinical CT apart from the position being asserted.
+std::vector<std::filesystem::path> copyCtSlicesWithPosition(const std::filesystem::path& srcDir,
+                                                           const std::filesystem::path& dstDir,
+                                                           const std::string& position,
+                                                           size_t count) {
+    std::filesystem::remove_all(dstDir);
+    std::filesystem::create_directories(dstDir);
+    std::vector<std::filesystem::path> out;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(srcDir)) {
+        if (out.size() >= count) break;
+        if (!entry.is_regular_file()) continue;
+        DcmFileFormat fileFormat;
+        if (!fileFormat.loadFile(entry.path().c_str()).good()) continue;
+        DcmDataset* ds = fileFormat.getDataset();
+        OFString modality;
+        ds->findAndGetOFString(DCM_Modality, modality);
+        if (modality != "CT") continue;
+        ds->putAndInsertString(DCM_PatientPosition, position.c_str());
+        const auto dst = dstDir / entry.path().filename();
+        if (!fileFormat.saveFile(dst.c_str()).good()) continue;
+        out.push_back(dst);
+    }
+    return out;
+}
+
+/// The scratch-directory guard itself lives in `tests/ScopedTempDir.hpp` so the
+/// other DICOM tests share one implementation.
+
+} // namespace
+
+// The DICOM context carries the CT series' PatientPosition so the RT Plan exports
+// can copy it, and it carries the SAME value the CT geometry does. JOHN_DOE's own
+// CT is HFS, which is also the fallback the importer applies when a series omits
+// the tag — asserting HFS would therefore pass even with the plumbing deleted. So
+// this test asserts against a patient whose CT genuinely states a non-default
+// position: JOHN_DOE's slices re-tagged FFS in a scratch directory.
+TEST(RTPlanImportTest, ContextCarriesCtPatientPosition) {
+    const auto srcDir = std::filesystem::path(OPTIRAD_DATA_DIR) / "dicom" / "JOHN_DOE";
+    if (!std::filesystem::exists(srcDir)) GTEST_SKIP() << "JOHN_DOE test data not available";
+
+    const auto dir = std::filesystem::temp_directory_path() / "optirad_test_ffs_patient";
+    // Registered before the first ASSERT_* so the fixture is removed on every
+    // exit path, not only the one that reaches the bottom of the test.
+    const ScopedTempDir cleanup{dir};
+    const auto slices = copyCtSlicesWithPosition(srcDir, dir, "FFS", 3);
+    ASSERT_EQ(slices.size(), 3u) << "could not build the FFS fixture in " << dir;
+
+    DicomImporter importer;
+    ASSERT_TRUE(importer.loadDirectory(dir.string()));
+    const auto patient = importer.importPatient(dir.string());
+    ASSERT_NE(patient, nullptr);
+    const auto ct = importer.importCTVolume();   // the authoritative, post-sort read
+    ASSERT_NE(ct, nullptr);
+
+    // Both consumers of the single read agree, and neither falls back: the GUI
+    // shows the Grid's copy, the RT Plan exports write the context's copy.
+    EXPECT_EQ(importer.getContext().patientPosition, "FFS");
+    EXPECT_EQ(ct->getGrid().getPatientPosition(), "FFS");
+
+    // The context's value reaches a static RT Plan export, which is the whole
+    // point of carrying it.
+    Plan plan;
+    Machine machine;
+    MachineMeta meta;
+    meta.name = "Test";
+    meta.SAD = 1000.0;
+    machine.setMeta(meta);
+    plan.setMachine(machine);
+    plan.setNumOfFractions(30);
+    Stf stf;
+    Beam beam;
+    beam.setGantryAngle(0.0);
+    beam.setSAD(1000.0);
+    stf.addBeam(beam);
+    LeafSequenceResult seq;
+    seq.leafPairBoundariesZ = {-5.0, 5.0};
+    Aperture segment;
+    segment.bankA = {-10.0};
+    segment.bankB = {10.0};
+    segment.weight = 1.0;
+    seq.segments.push_back(segment);
+    seq.totalMU = 1.0;
+
+    const auto outDir = dir / "export";
+    std::string uid;
+    ASSERT_TRUE(DicomExporter().exportRTPlan(plan, stf, {seq}, importer.getContext(), outDir.string(), &uid));
+    DcmFileFormat exported;
+    ASSERT_TRUE(exported.loadFile((outDir / ("RP." + uid + ".dcm")).c_str()).good());
+    DcmItem* setup = nullptr;
+    ASSERT_TRUE(exported.getDataset()->findAndGetSequenceItem(DCM_PatientSetupSequence, setup, 0).good());
+    ASSERT_NE(setup, nullptr);
+    OFString exportedPos;
+    ASSERT_TRUE(setup->findAndGetOFString(DCM_PatientPosition, exportedPos).good());
+    EXPECT_EQ(std::string(exportedPos.c_str()), "FFS");
+
+    // A context built without an import keeps the same default, so an export
+    // never writes an empty position.
+    EXPECT_EQ(DicomContext{}.patientPosition, "HFS");
 }
 
 } // namespace optirad::tests

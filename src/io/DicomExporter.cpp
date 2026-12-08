@@ -152,6 +152,79 @@ static void writeRtPlanHeader(DcmDataset* ds,
                      "(type 1C); DICOM conformance checkers will flag this file");
     }
 }
+
+/// Isocenter (LPS mm) of the plan as a DICOM DS triple, from the STF properties.
+/// Both RT Plan exports use it for the dataset-level Dose Reference Sequence; a
+/// static plan's beams share one isocenter and a dynamic plan's arcs do too, so
+/// the first entry is the right reference for both.
+static std::string isocenterDS(const optirad::Plan& plan) {
+    const auto& isoCenters = plan.getStfProperties().isoCenters;
+    if (isoCenters.empty()) return "0\\0\\0";
+    const auto& p = isoCenters.front();
+    return toDS(p[0]) + "\\" + toDS(p[1]) + "\\" + toDS(p[2]);
+}
+
+/// Tolerance Table Sequence (300A,0040): one table referenced by every beam of
+/// both exports (300C,00A0). Values from the TrueBeam spec / Eclipse's tolerance
+/// table; they describe machine delivery accuracy, not the delivery technique,
+/// so the static and the dynamic path share the identical table.
+static void writeToleranceTableSequence(DcmDataset* ds) {
+    auto* tolSeq = new DcmSequenceOfItems(DCM_ToleranceTableSequence);
+    auto* tol = new DcmItem();
+    tol->putAndInsertString(DCM_ToleranceTableNumber, "1");
+    tol->putAndInsertString(DCM_ToleranceTableLabel, "OptiRad");
+    tol->putAndInsertString(DCM_GantryAngleTolerance, "0.1");
+    tol->putAndInsertString(DCM_BeamLimitingDeviceAngleTolerance, "0.1");
+    auto* bldTolSeq = new DcmSequenceOfItems(DCM_BeamLimitingDeviceToleranceSequence);
+    for (const char* dev : {"ASYMX", "ASYMY", "MLCX"}) {
+        auto* bldTol = new DcmItem();
+        bldTol->putAndInsertString(DCM_RTBeamLimitingDeviceType, dev);
+        bldTol->putAndInsertString(DCM_BeamLimitingDevicePositionTolerance,
+                                   std::string(dev) == "MLCX" ? "2" : "1");
+        bldTolSeq->insert(bldTol);
+    }
+    tol->insert(bldTolSeq, OFTrue);
+    tol->putAndInsertString(DCM_PatientSupportAngleTolerance, "1");
+    tolSeq->insert(tol);
+    ds->insert(tolSeq, OFTrue);
+}
+
+/// Patient Setup Sequence (300A,0180): a single setup referenced by every beam of
+/// both exports (300C,006A). The position comes from the CT series
+/// (DicomContext::patientPosition, "HFS" when the CT does not state one); it is
+/// never invented here, since asserting the wrong position is worse than the tag
+/// being absent.
+static void writePatientSetupSequence(DcmDataset* ds, const std::string& patientPosition) {
+    auto* setupSeq = new DcmSequenceOfItems(DCM_PatientSetupSequence);
+    auto* setup = new DcmItem();
+    setup->putAndInsertString(DCM_PatientSetupNumber, "1");
+    setup->putAndInsertString(DCM_PatientSetupLabel, patientPosition.c_str());
+    setup->putAndInsertString(DCM_PatientPosition, patientPosition.c_str());
+    setupSeq->insert(setup);
+    ds->insert(setupSeq, OFTrue);
+}
+
+/// Dose Reference Sequence (300A,0010): the isocenter as a COORDINATES target
+/// carrying the prescription. Written only when the plan has a prescription
+/// (Target Prescription Dose is type 1C under DoseReferenceType TARGET, so an
+/// empty prescription would produce a non-conformant item); both exports use it
+/// unchanged.
+static void writeDoseReferenceSequence(DcmDataset* ds, const std::string& isoStr,
+                                       double prescribedDose) {
+    if (!(prescribedDose > 0.0)) return;
+    auto* drSeq = new DcmSequenceOfItems(DCM_DoseReferenceSequence);
+    auto* dr = new DcmItem();
+    dr->putAndInsertString(DCM_DoseReferenceNumber, "1");
+    dr->putAndInsertString(DCM_DoseReferenceUID, optirad::DicomExporter::generateUID().c_str());
+    dr->putAndInsertString(DCM_DoseReferenceStructureType, "COORDINATES");
+    dr->putAndInsertString(DCM_DoseReferenceDescription, "Isocenter");
+    dr->putAndInsertString(DCM_DoseReferencePointCoordinates, isoStr.c_str());
+    dr->putAndInsertString(DCM_DoseReferenceType, "TARGET");
+    dr->putAndInsertString(DCM_TargetPrescriptionDose, toDS(prescribedDose).c_str());
+    drSeq->insert(dr);
+    ds->insert(drSeq, OFTrue);
+}
+
 /// Presence check for the mandatory attributes each export intends to write.
 ///
 /// putAndInsert* return codes are ignored at the call sites (the pre-existing
@@ -210,7 +283,8 @@ static bool validateRtPlanTags(DcmDataset* ds,
 
 // Mandatory tags both RT Plan exports write at dataset level (type 1/2 of the
 // Patient, Study, Series, Equipment, Frame of Reference, SOP Common and RT
-// General Plan modules, plus the two module sequences).
+// General Plan modules, plus the module sequences). DoseReferenceSequence is
+// deliberately absent: it is conditional on the plan having a prescription.
 static const std::vector<DcmTagKey> kRtPlanTopLevelTags = {
     DCM_PatientName, DCM_PatientID, DCM_PatientBirthDate, DCM_PatientSex,
     DCM_StudyInstanceUID, DCM_StudyDate, DCM_StudyTime, DCM_AccessionNumber, DCM_StudyID,
@@ -220,14 +294,17 @@ static const std::vector<DcmTagKey> kRtPlanTopLevelTags = {
     DCM_SOPClassUID, DCM_SOPInstanceUID, DCM_InstanceCreationDate, DCM_InstanceCreationTime,
     DCM_SpecificCharacterSet,
     DCM_RTPlanLabel, DCM_RTPlanName, DCM_RTPlanGeometry, DCM_RTPlanDate, DCM_RTPlanTime,
+    DCM_ToleranceTableSequence, DCM_PatientSetupSequence,
     DCM_FractionGroupSequence, DCM_BeamSequence,
 };
 
-// Beam-level tags shared by the static and dynamic exports.
+// Beam-level tags shared by the static and dynamic exports. Every beam
+// references the single tolerance table and patient setup both exports write.
 static const std::vector<DcmTagKey> kRtPlanBeamTags = {
     DCM_BeamNumber, DCM_BeamName, DCM_BeamDescription, DCM_BeamType,
     DCM_RadiationType, DCM_TreatmentDeliveryType, DCM_TreatmentMachineName,
     DCM_PrimaryDosimeterUnit, DCM_SourceAxisDistance,
+    DCM_ReferencedToleranceTableNumber, DCM_ReferencedPatientSetupNumber,
     DCM_NumberOfWedges, DCM_NumberOfCompensators, DCM_NumberOfBoli, DCM_NumberOfBlocks,
     DCM_FinalCumulativeMetersetWeight, DCM_NumberOfControlPoints,
     DCM_BeamLimitingDeviceSequence, DCM_ControlPointSequence,
@@ -303,6 +380,16 @@ bool DicomExporter::exportRTPlan(const Plan& plan,
 
     writeRtPlanHeader(ds, plan, context, sopInstanceUID, seriesInstanceUID, today, now);
 
+    // Tolerance table, patient setup and dose reference modules: the same
+    // helpers the VMAT export calls, so both paths emit identical content and
+    // every beam (static or dynamic) references table 1 / setup 1.
+    {
+        const std::string isoStr = isocenterDS(plan);
+        writeToleranceTableSequence(ds);
+        writePatientSetupSequence(ds, context.patientPosition);
+        writeDoseReferenceSequence(ds, isoStr, plan.getPrescribedDose());
+    }
+
     // ─────────────────────── Fraction Group Sequence ───────────────────────
     {
         auto* fgSeq = new DcmSequenceOfItems(DCM_FractionGroupSequence);
@@ -364,6 +451,9 @@ bool DicomExporter::exportRTPlan(const Plan& plan,
             beamItem->putAndInsertString(DCM_PrimaryDosimeterUnit,  "MU");
             beamItem->putAndInsertString(DCM_SourceAxisDistance,
                 toDS(beam->getSAD()).c_str());
+            // Same single tolerance table and setup as the dynamic export.
+            beamItem->putAndInsertString(DCM_ReferencedToleranceTableNumber, "1");
+            beamItem->putAndInsertString(DCM_ReferencedPatientSetupNumber, "1");
 
             // ── Counts (mandatory attributes) ──
             beamItem->putAndInsertString(DCM_NumberOfWedges,       "0");
@@ -697,61 +787,16 @@ bool DicomExporter::exportVmatPlan(const Plan& plan,
     writeRtPlanHeader(ds, plan, context, sopInstanceUID, seriesInstanceUID, today, now);
 
     // Isocenter (LPS mm) from the plan's STF properties.
-    std::string isoStr = "0\\0\\0";
-    const auto& isoCenters = plan.getStfProperties().isoCenters;
-    if (!isoCenters.empty()) {
-        const auto& p = isoCenters.front();
-        isoStr = toDS(p[0]) + "\\" + toDS(p[1]) + "\\" + toDS(p[2]);
-    }
+    const std::string isoStr = isocenterDS(plan);
 
-    // ── Tolerance Table Sequence (300A,0040) ──
-    // Values from the TrueBeam spec / Eclipse's VMAT tolerance table.
-    {
-        auto* tolSeq = new DcmSequenceOfItems(DCM_ToleranceTableSequence);
-        auto* tol = new DcmItem();
-        tol->putAndInsertString(DCM_ToleranceTableNumber, "1");
-        tol->putAndInsertString(DCM_ToleranceTableLabel, "OptiRad");
-        tol->putAndInsertString(DCM_GantryAngleTolerance, "0.1");
-        tol->putAndInsertString(DCM_BeamLimitingDeviceAngleTolerance, "0.1");
-        auto* bldTolSeq = new DcmSequenceOfItems(DCM_BeamLimitingDeviceToleranceSequence);
-        for (const char* dev : {"ASYMX", "ASYMY", "MLCX"}) {
-            auto* bldTol = new DcmItem();
-            bldTol->putAndInsertString(DCM_RTBeamLimitingDeviceType, dev);
-            bldTol->putAndInsertString(DCM_BeamLimitingDevicePositionTolerance,
-                                       std::string(dev) == "MLCX" ? "2" : "1");
-            bldTolSeq->insert(bldTol);
-        }
-        tol->insert(bldTolSeq, OFTrue);
-        tol->putAndInsertString(DCM_PatientSupportAngleTolerance, "1");
-        tolSeq->insert(tol);
-        ds->insert(tolSeq, OFTrue);
-    }
+    // ── Tolerance Table Sequence (300A,0040) ── shared with the static export
+    writeToleranceTableSequence(ds);
 
-    // ── Patient Setup Sequence (single HFS setup, referenced by every arc) ──
-    {
-        auto* setupSeq = new DcmSequenceOfItems(DCM_PatientSetupSequence);
-        auto* setup = new DcmItem();
-        setup->putAndInsertString(DCM_PatientSetupNumber, "1");
-        setup->putAndInsertString(DCM_PatientSetupLabel, "HFS");
-        setup->putAndInsertString(DCM_PatientPosition, "HFS");
-        setupSeq->insert(setup);
-        ds->insert(setupSeq, OFTrue);
-    }
+    // ── Patient Setup Sequence (single setup from the CT position, referenced by every arc) ──
+    writePatientSetupSequence(ds, context.patientPosition);
 
     // ── Dose Reference Sequence (isocenter target with the prescription) ──
-    if (plan.getPrescribedDose() > 0.0) {
-        auto* drSeq = new DcmSequenceOfItems(DCM_DoseReferenceSequence);
-        auto* dr = new DcmItem();
-        dr->putAndInsertString(DCM_DoseReferenceNumber, "1");
-        dr->putAndInsertString(DCM_DoseReferenceUID, generateUID().c_str());
-        dr->putAndInsertString(DCM_DoseReferenceStructureType, "COORDINATES");
-        dr->putAndInsertString(DCM_DoseReferenceDescription, "Isocenter");
-        dr->putAndInsertString(DCM_DoseReferencePointCoordinates, isoStr.c_str());
-        dr->putAndInsertString(DCM_DoseReferenceType, "TARGET");
-        dr->putAndInsertString(DCM_TargetPrescriptionDose, toDS(plan.getPrescribedDose()).c_str());
-        drSeq->insert(dr);
-        ds->insert(drSeq, OFTrue);
-    }
+    writeDoseReferenceSequence(ds, isoStr, plan.getPrescribedDose());
 
     // ── Fraction Group Sequence: one item per arc with its MU per fraction ──
     {

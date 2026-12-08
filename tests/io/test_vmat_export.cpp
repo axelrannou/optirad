@@ -3,6 +3,7 @@
 #include "io/DicomImporter.hpp"
 #include "core/Plan.hpp"
 #include "core/workflow/ImportedPlanConverter.hpp"
+#include "../ScopedTempDir.hpp"
 
 #include <dcmtk/dcmdata/dctk.h>
 #include <cmath>
@@ -81,7 +82,8 @@ TEST(VmatExportTest, ArcPlanRoundTripsThroughTheImporter) {
     const Plan plan = vmatPlan(synth.settings);
 
     const auto dir = std::filesystem::temp_directory_path() / "optirad_test_vmat_roundtrip";
-    std::filesystem::remove_all(dir);
+    // Registered before the first ASSERT_* so the fixture is removed on every exit path.
+    const ScopedTempDir cleanup{dir};
     std::string uid;
     ASSERT_TRUE(DicomExporter().exportVmatPlan(plan, synth.sequence, DicomContext{}, dir.string(), &uid));
 
@@ -142,7 +144,6 @@ TEST(VmatExportTest, ArcPlanRoundTripsThroughTheImporter) {
     EXPECT_LT(maxAngleDev, 1e-3);
     EXPECT_LT(maxMuDev, 1e-3);
     EXPECT_LT(maxLeafDev, 0.006);
-    std::filesystem::remove_all(dir);
 }
 
 TEST(VmatExportTest, WrittenAttributesFollowTheConventions) {
@@ -150,7 +151,7 @@ TEST(VmatExportTest, WrittenAttributesFollowTheConventions) {
     const Plan plan = vmatPlan(synth.settings);
 
     const auto dir = std::filesystem::temp_directory_path() / "optirad_test_vmat_attrs";
-    std::filesystem::remove_all(dir);
+    const ScopedTempDir cleanup{dir};
     std::string uid;
     ASSERT_TRUE(DicomExporter().exportVmatPlan(plan, synth.sequence, DicomContext{}, dir.string(), &uid));
 
@@ -217,7 +218,28 @@ TEST(VmatExportTest, WrittenAttributesFollowTheConventions) {
         const double arcMU = a == 0 ? arc0MU : arc1MU;
         EXPECT_NEAR(std::stod(muStr.c_str()), arcMU * plan.machineMuPerWeight(), 1e-2);
     }
-    std::filesystem::remove_all(dir);
+}
+
+// The VMAT export carries the context's patient position instead of asserting HFS.
+TEST(VmatExportTest, CarriesContextPatientPosition) {
+    const SyntheticArc synth = makeSyntheticSequence();
+    const Plan plan = vmatPlan(synth.settings);
+    const auto dir = std::filesystem::temp_directory_path() / "optirad_test_vmat_position";
+    const ScopedTempDir cleanup{dir};
+
+    DicomContext ctx;
+    ctx.patientPosition = "HFP";
+    std::string uid;
+    ASSERT_TRUE(DicomExporter().exportVmatPlan(plan, synth.sequence, ctx, dir.string(), &uid));
+    DcmFileFormat format;
+    ASSERT_TRUE(format.loadFile((dir / ("RP." + uid + ".dcm")).string().c_str()).good());
+    DcmItem* setup = nullptr;
+    ASSERT_TRUE(format.getDataset()->findAndGetSequenceItem(DCM_PatientSetupSequence, setup, 0).good());
+    OFString value;
+    ASSERT_TRUE(setup->findAndGetOFString(DCM_PatientPosition, value).good());
+    EXPECT_EQ(value, "HFP");
+    ASSERT_TRUE(setup->findAndGetOFString(DCM_PatientSetupLabel, value).good());
+    EXPECT_EQ(value, "HFP");
 }
 
 TEST(VmatExportTest, FffPlanRoundTripsAsNonStandardFluence) {
@@ -232,7 +254,7 @@ TEST(VmatExportTest, FffPlanRoundTripsAsNonStandardFluence) {
     plan.setMachine(machine);
 
     const auto dir = std::filesystem::temp_directory_path() / "optirad_test_vmat_fff";
-    std::filesystem::remove_all(dir);
+    const ScopedTempDir cleanup{dir};
     std::string uid;
     ASSERT_TRUE(DicomExporter().exportVmatPlan(plan, synth.sequence, DicomContext{}, dir.string(), &uid));
 
@@ -241,7 +263,6 @@ TEST(VmatExportTest, FffPlanRoundTripsAsNonStandardFluence) {
     ASSERT_NE(imported, nullptr);
     ASSERT_EQ(imported->beams.size(), 2u);
     for (const auto& b : imported->beams) EXPECT_TRUE(b.fff);
-    std::filesystem::remove_all(dir);
 }
 
 } // namespace optirad::tests
