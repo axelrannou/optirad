@@ -41,7 +41,6 @@ void PencilBeamEngine::initDoseCalc(const Plan& plan, const Grid& doseGrid) {
     m_betas = data.betas;
     m_mu = data.m;
     m_SAD = meta.SAD;
-    m_SCD = meta.SCD;
     m_penumbraFWHM = data.penumbraFWHMatIso;
     m_kernelPos = data.kernelPos;
     m_kernelEntries = data.kernel;

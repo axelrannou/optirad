@@ -82,7 +82,6 @@ private:
     std::array<double, 3> m_betas;
     double m_mu;  // primary absorption coefficient
     double m_SAD;
-    double m_SCD;
     double m_penumbraFWHM;
     double m_geometricLateralCutOff = 50.0; // mm, geometric cutoff for voxel filtering (matRad default)
     double m_kernelCutOff = 179.5; // mm, full kernel extent (for convolution grid)
