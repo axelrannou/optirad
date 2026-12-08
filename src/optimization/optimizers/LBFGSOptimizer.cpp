@@ -35,7 +35,7 @@ void LBFGSOptimizer::setRelativeL1Regularization(double fraction) { m_relativeL1
 void LBFGSOptimizer::setInitialWeights(std::vector<double> weights) { m_initialWeights = std::move(weights); }
 
 OptimizationResult LBFGSOptimizer::optimize(
-    const IDoseOperator& dij,
+    const IDoseOperator& doseOp,
     const std::vector<ObjectiveFunction*>& objectives,
     const std::vector<Constraint>& constraints
 ) {
@@ -58,7 +58,7 @@ OptimizationResult LBFGSOptimizer::optimize(
     m_stallCount = 0;
     m_resetCount = 0;
     
-    int n = static_cast<int>(dij.getNumBixels());
+    int n = static_cast<int>(doseOp.getNumBixels());
     double lb = 0.0;
     double ub = m_maxFluence;
     
@@ -74,11 +74,11 @@ OptimizationResult LBFGSOptimizer::optimize(
     std::vector<double> grad(n);
     if (m_relativeL1 > 0.0) {
         m_l1RegWeight = 0.0;
-        const double dataObjective = computeObjectiveAndGradient(x, dij, objectives, grad);
+        const double dataObjective = computeObjectiveAndGradient(x, doseOp, objectives, grad);
         const double total = std::accumulate(x.begin(), x.end(), 0.0);
         if (total > 0.0) m_l1RegWeight = m_relativeL1 * dataObjective / total;
     }
-    double fval = computeObjectiveAndGradient(x, dij, objectives, grad);
+    double fval = computeObjectiveAndGradient(x, doseOp, objectives, grad);
     {
         std::ostringstream out;
         out << "L-BFGS-B settings: weights in [0, " << ub << "], tolerance=" << m_tolerance
@@ -86,7 +86,7 @@ OptimizationResult LBFGSOptimizer::optimize(
             << ", L1=" << m_l1RegWeight << " (relative fraction=" << m_relativeL1 << ")";
         Logger::info(out.str());
     }
-    if (m_verbose) logBreakdown("L-BFGS-B initial", x, dij, objectives);
+    if (m_verbose) logBreakdown("L-BFGS-B initial", x, doseOp, objectives);
     
     std::vector<double> objectiveHistory;
     objectiveHistory.reserve(m_maxIterations + 1);
@@ -174,7 +174,7 @@ OptimizationResult LBFGSOptimizer::optimize(
         // Line search
         int lsIter = 0;
         double fval_before = fval;
-        double alpha = lineSearch(x, fval, grad, dir, lb, ub, dij, objectives, 
+        double alpha = lineSearch(x, fval, grad, dir, lb, ub, doseOp, objectives, 
                                   x_new, fval, grad_new, lsIter, stepInit);
         
         // Stall recovery: when line search fails, reset L-BFGS history so the
@@ -280,7 +280,7 @@ OptimizationResult LBFGSOptimizer::optimize(
     
     result.weights = std::move(x);
     result.finalObjective = fval;
-    if (m_verbose) logBreakdown("L-BFGS-B final", result.weights, dij, objectives);
+    if (m_verbose) logBreakdown("L-BFGS-B final", result.weights, doseOp, objectives);
     
     if (m_verbose) {
         std::cout << "\nOptimization completed in " << std::fixed << std::setprecision(2) 
@@ -294,7 +294,7 @@ OptimizationResult LBFGSOptimizer::optimize(
 }
 
 void LBFGSOptimizer::logBreakdown(const std::string& context, const std::vector<double>& weights,
-                                 const IDoseOperator& dij,
+                                 const IDoseOperator& doseOp,
                                  const std::vector<ObjectiveFunction*>& objectives) const {
     double smoothing = 0.0, l2 = 0.0, l1 = 0.0;
     for (size_t i = 0; i < weights.size(); ++i) {
@@ -307,17 +307,17 @@ void LBFGSOptimizer::logBreakdown(const std::string& context, const std::vector<
         if (m_l2RegWeight > 0.0) l2 += m_l2RegWeight * weights[i] * weights[i];
         if (m_l1RegWeight > 0.0) l1 += m_l1RegWeight * weights[i];
     }
-    logOptimizationBreakdown(context, objectives, dij.computeDose(weights),
+    logOptimizationBreakdown(context, objectives, doseOp.computeDose(weights),
         {{"Spatial smoothing", smoothing}, {"L2 regularization", l2}, {"L1 / total weight", l1}});
 }
 
 double LBFGSOptimizer::computeObjectiveAndGradient(
     const std::vector<double>& weights,
-    const IDoseOperator& dij,
+    const IDoseOperator& doseOp,
     const std::vector<ObjectiveFunction*>& objectives,
     std::vector<double>& grad
 ) {
-    int numVoxels = static_cast<int>(dij.getNumVoxels());
+    int numVoxels = static_cast<int>(doseOp.getNumVoxels());
     int n = static_cast<int>(weights.size());
     
     // Initialize gradient to zero
@@ -330,7 +330,7 @@ double LBFGSOptimizer::computeObjectiveAndGradient(
         if (!objective->gpuDescription(description)) { supported = false; break; }
         descriptions.push_back(std::move(description));
     }
-    if (!supported || !dij.evaluateObjectives(weights, descriptions, objVal, grad)) {
+    if (!supported || !doseOp.evaluateObjectives(weights, descriptions, objVal, grad)) {
         // Fused CUDA objective evaluation was not possible. Dose itself is still computed on the
         // device (the operator would have thrown otherwise); only the objective summation falls
         // back to CPU. Warn once — per policy there are no silent slow paths. A matrix-free
@@ -343,7 +343,7 @@ double LBFGSOptimizer::computeObjectiveAndGradient(
                                       : "objective has no CUDA description") +
                 "); using the slower per-objective CPU evaluation for the whole optimization");
         }
-    std::vector<double> dose = dij.computeDose(weights);
+    std::vector<double> dose = doseOp.computeDose(weights);
     
     // Compute voxel-space gradient
     std::vector<double> gVox(numVoxels, 0.0);
@@ -359,8 +359,8 @@ double LBFGSOptimizer::computeObjectiveAndGradient(
         }
     }
     
-    // Compute gradient using optimized transpose product: grad = Dij^T * gVox
-    dij.accumulateTransposeProduct(gVox, grad);
+    // Compute gradient using the operator's adjoint: grad = doseOp^T * gVox
+    doseOp.accumulateTransposeProduct(gVox, grad);
     }
     
     // ── Spatial smoothing (quadratic difference penalty in bixel space) ──
@@ -469,7 +469,7 @@ double LBFGSOptimizer::lineSearch(
     const std::vector<double>& grad,
     const std::vector<double>& dir,
     double lb, double ub,
-    const IDoseOperator& dij,
+    const IDoseOperator& doseOp,
     const std::vector<ObjectiveFunction*>& objectives,
     std::vector<double>& x_new,
     double& fval_new,
@@ -508,7 +508,7 @@ double LBFGSOptimizer::lineSearch(
         }
         
         // Evaluate objective and gradient at trial point
-        fval_new = computeObjectiveAndGradient(x_new, dij, objectives, grad_new);
+        fval_new = computeObjectiveAndGradient(x_new, doseOp, objectives, grad_new);
         
         // Check Armijo condition (sufficient decrease)
         if (fval_new > fval + m_c1 * alpha * dirDeriv) {

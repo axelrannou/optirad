@@ -28,7 +28,7 @@ public:
     NormalTissueObjective(std::vector<size_t> voxels, std::vector<double> limits, std::string summary = "");
 
     /// Builds the objective on the dose grid, or returns null when it is disabled or there is no target.
-    /// With `dose`, voxels without a dose row (body voxels skipped by the Dij) are left out.
+    /// With `dose`, voxels without a dose row (body voxels skipped by the matrix-free model) are left out.
     static std::unique_ptr<NormalTissueObjective> build(const NtoSettings& settings, double prescriptionDose,
                                                         const StructureSet* structures, const Grid& ctGrid,
                                                         const Grid& doseGrid, const IDoseOperator* dose = nullptr);

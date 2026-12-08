@@ -10,7 +10,7 @@ namespace optirad {
 LeafSequencingPipelineResult LeafSequencingPipeline::run(
     const std::vector<double>& weights,
     const Stf& stf,
-    const IDoseOperator& dij,
+    const IDoseOperator& doseOp,
     const Plan& plan,
     const PatientData& patientData,
     const Grid& doseGrid,
@@ -75,17 +75,17 @@ LeafSequencingPipelineResult LeafSequencingPipeline::run(
     // segment MU, so no extra input is needed here.
     const double leafTransmission = mlc.leafTransmission;
     auto delResult = DeliverableDoseCalculator::compute(
-        result.beamSequences, stf, dij, mlc, doseGrid, leafTransmission);
+        result.beamSequences, stf, doseOp, mlc, doseGrid, leafTransmission);
     result.deliverableWeights = std::move(delResult.deliverableWeights);
     result.deliverableDose = std::move(delResult.dose);
 
-    if (!dij.hasAllRows()) {
+    if (!doseOp.hasAllRows()) {
         // The model skips external-only voxels; the final deliverable dose comes from a
         // domain-covered model over the external body, gathered on the device instead of a
         // direct ray re-trace.
         result.deliverableDose = computeDomainCoveredFinalDose(
             plan, stf, patientData, doseGrid, result.deliverableWeights,
-            dij.engineOptions(), finalDose);
+            doseOp.engineOptions(), finalDose);
     }
 
     // Compute plan statistics for the deliverable dose

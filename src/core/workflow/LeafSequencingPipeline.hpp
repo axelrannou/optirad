@@ -50,7 +50,7 @@ public:
     /// Run the leaf sequencing pipeline.
     /// @param weights       Optimized bixel weights from the optimizer
     /// @param stf           Steering file with beam geometry
-    /// @param dij           Dose operator (matrix-free)
+    /// @param doseOp        Dose operator (matrix-free)
     /// @param plan          Treatment plan (for machine geometry)
     /// @param patientData   Patient data (for structure-based stats)
     /// @param doseGrid      Dose calculation grid
@@ -61,7 +61,7 @@ public:
     static LeafSequencingPipelineResult run(
         const std::vector<double>& weights,
         const Stf& stf,
-        const IDoseOperator& dij,
+        const IDoseOperator& doseOp,
         const Plan& plan,
         const PatientData& patientData,
         const Grid& doseGrid,

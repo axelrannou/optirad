@@ -12,7 +12,7 @@ public:
     std::string getName() const override;
 
     OptimizationResult optimize(
-        const IDoseOperator& dij,
+        const IDoseOperator& doseOp,
         const std::vector<ObjectiveFunction*>& objectives,
         const std::vector<Constraint>& constraints
     ) override;
@@ -33,7 +33,7 @@ public:
     /// (overrides setL1Regularization). Makes the penalty independent of the objective scale.
     void setRelativeL1Regularization(double fraction);
 
-    /// Start from these weights instead of zero (size must match the Dij columns; otherwise ignored).
+    /// Start from these weights instead of zero (size must match the number of bixels; otherwise ignored).
     void setInitialWeights(std::vector<double> weights);
 
     void setIterationCallback(IterationCallback cb) override;
@@ -79,12 +79,12 @@ private:
     int m_currentMemorySize = 0;
 
     void logBreakdown(const std::string& context, const std::vector<double>& weights,
-                      const IDoseOperator& dij, const std::vector<ObjectiveFunction*>& objectives) const;
+                      const IDoseOperator& doseOp, const std::vector<ObjectiveFunction*>& objectives) const;
     
     // Compute total objective and gradient
     double computeObjectiveAndGradient(
         const std::vector<double>& weights,
-        const IDoseOperator& dij,
+        const IDoseOperator& doseOp,
         const std::vector<ObjectiveFunction*>& objectives,
         std::vector<double>& grad
     );
@@ -106,7 +106,7 @@ private:
         const std::vector<double>& grad,
         const std::vector<double>& dir,
         double lb, double ub,
-        const IDoseOperator& dij,
+        const IDoseOperator& doseOp,
         const std::vector<ObjectiveFunction*>& objectives,
         std::vector<double>& x_new,
         double& fval_new,

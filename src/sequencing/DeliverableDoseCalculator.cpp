@@ -11,7 +11,7 @@ namespace optirad {
 DeliverableDoseResult DeliverableDoseCalculator::compute(
     const std::vector<LeafSequenceResult>& beamSequences,
     const Stf& stf,
-    const IDoseOperator& dij,
+    const IDoseOperator& doseOp,
     const MachineGeometry& mlc,
     const Grid& doseGrid,
     double leafTransmission) {
@@ -27,7 +27,7 @@ DeliverableDoseResult DeliverableDoseCalculator::compute(
                  std::to_string(leafTransmission) + " (machine leaf_transmission)");
 
     DeliverableDoseResult result;
-    size_t totalBixels = dij.getNumBixels();
+    size_t totalBixels = doseOp.getNumBixels();
     result.deliverableWeights.assign(totalBixels, 0.0);
 
     // Compute global bixel offsets per beam (same indexing as PencilBeamEngine)
@@ -134,8 +134,8 @@ DeliverableDoseResult DeliverableDoseCalculator::compute(
         }
     }
 
-    // Compute dose = Dij x deliverableWeights
-    auto doseData = dij.computeDose(result.deliverableWeights);
+    // Forward dose of the deliverable weights through the matrix-free operator
+    auto doseData = doseOp.computeDose(result.deliverableWeights);
     auto doseMat = std::make_shared<DoseMatrix>();
     doseMat->setGrid(doseGrid);
     doseMat->allocate();

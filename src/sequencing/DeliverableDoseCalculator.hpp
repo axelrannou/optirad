@@ -58,7 +58,7 @@ public:
     static DeliverableDoseResult compute(
         const std::vector<LeafSequenceResult>& beamSequences,
         const Stf& stf,
-        const IDoseOperator& dij,
+        const IDoseOperator& doseOp,
         const MachineGeometry& mlc,
         const Grid& doseGrid,
         double leafTransmission = 0.0);

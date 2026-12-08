@@ -80,14 +80,14 @@ int main() {
     std::cout << "Problem size: " << grid.getNumVoxels() << " voxels, " << numBixels << " bixels\n\n";
     
     // Create a dense test dose operator (the optimizer is under test, not the dose engine)
-    DenseDoseOperator dij(grid.getNumVoxels(), numBixels);
+    DenseDoseOperator doseOp(grid.getNumVoxels(), numBixels);
 
     // Fill with valid data (small random values)
     std::srand(42);
     for (size_t v = 0; v < grid.getNumVoxels(); ++v) {
         for (size_t b = 0; b < static_cast<size_t>(numBixels); ++b) {
             double value = 0.01 + 0.1 * (std::rand() % 100) / 100.0;
-            dij.setValue(v, b, value);
+            doseOp.setValue(v, b, value);
         }
     }
 
@@ -117,7 +117,7 @@ int main() {
     std::vector<Constraint> constraints;
     
     std::cout << "Starting optimization...\n";
-    OptimizationResult result = optimizer.optimize(dij, objectives, constraints);
+    OptimizationResult result = optimizer.optimize(doseOp, objectives, constraints);
     
     if (result.converged) {
         std::cout << "\nOptimization successful!\n";

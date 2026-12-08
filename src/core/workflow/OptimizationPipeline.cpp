@@ -77,7 +77,7 @@ static std::vector<std::vector<int>> buildNeighborMap(const Stf& stf) {
 }
 
 static OptimizationPipelineResult runImpl(
-    const IDoseOperator& dij,
+    const IDoseOperator& doseOp,
     const OptimizationConfig& config,
     BuiltObjectives objectives,
     const PatientData& patientData,
@@ -90,22 +90,22 @@ static OptimizationPipelineResult runImpl(
         throw std::invalid_argument("OptimizationPipeline: no prescription (targetDose must be > 0 Gy)");
     OptimizationPipelineResult result;
 
-    ObjectiveBuilder::addNormalTissueObjective(objectives, config.nto, config.targetDose, patientData, doseGrid, &dij);
+    ObjectiveBuilder::addNormalTissueObjective(objectives, config.nto, config.targetDose, patientData, doseGrid, &doseOp);
     if (objectives.ptrs.empty()) {
         Logger::error("OptimizationPipeline: no objectives to optimize");
         return result;
     }
 
     Logger::info("OptimizationPipeline: " + std::to_string(objectives.ptrs.size()) +
-                 " objectives, bixels=" + std::to_string(dij.getNumBixels()) +
-                 " voxels=" + std::to_string(dij.getNumVoxels()));
+                 " objectives, bixels=" + std::to_string(doseOp.getNumBixels()) +
+                 " voxels=" + std::to_string(doseOp.getNumVoxels()));
 
-    // Objectives on voxels without Dij rows would silently see zero dose.
-    if (!dij.hasAllRows()) {
+    // Objectives on voxels the dose operator skips would silently see zero dose.
+    if (!doseOp.hasAllRows()) {
         for (const auto* obj : objectives.ptrs) {
             const auto& idx = obj->getMappedIndices();
             size_t missing = 0;
-            for (size_t v : idx) if (v < dij.getNumVoxels() && !dij.isRowComputed(v)) ++missing;
+            for (size_t v : idx) if (v < doseOp.getNumVoxels() && !doseOp.isRowComputed(v)) ++missing;
             if (missing > 0)
                 Logger::warn("OptimizationPipeline: objective '" + obj->getName() + "' has " +
                              std::to_string(missing) + "/" + std::to_string(idx.size()) +
@@ -119,7 +119,7 @@ static OptimizationPipelineResult runImpl(
     optimizer->setTolerance(config.tolerance);
 
     if (auto* lbfgs = dynamic_cast<LBFGSOptimizer*>(optimizer.get())) {
-        double maxBixelDose = dij.getMaxValue();
+        double maxBixelDose = doseOp.getMaxValue();
         double estimatedMaxFluence = (maxBixelDose > 1e-10)
             ? config.targetDose / maxBixelDose * 2.0
             : 1000.0;
@@ -142,7 +142,7 @@ static OptimizationPipelineResult runImpl(
 
     auto start = std::chrono::steady_clock::now();
     std::vector<Constraint> constraints;
-    auto optResult = optimizer->optimize(dij, objectives.ptrs, constraints);
+    auto optResult = optimizer->optimize(doseOp, objectives.ptrs, constraints);
     auto end = std::chrono::steady_clock::now();
     double elapsed = std::chrono::duration<double>(end - start).count();
 
@@ -158,17 +158,17 @@ static OptimizationPipelineResult runImpl(
                  std::to_string(result.finalObjective));
 
     // Forward dose computation
-    if (!dij.hasAllRows() && plan && stf) {
+    if (!doseOp.hasAllRows() && plan && stf) {
         // The model skips external-only voxels; the final dose comes from a domain-covered model
         // over the external body, gathered on the device instead of a direct ray re-trace.
         result.doseResult = computeDomainCoveredFinalDose(
             *plan, *stf, patientData, doseGrid, result.weights,
-            dij.engineOptions(), config.finalDose);
+            doseOp.engineOptions(), config.finalDose);
     } else {
-        if (!dij.hasAllRows())
-            Logger::warn("OptimizationPipeline: Dij skips external voxels and no plan/STF was given; "
+        if (!doseOp.hasAllRows())
+            Logger::warn("OptimizationPipeline: the dose operator skips external voxels and no plan/STF was given; "
                          "dose outside the structures is zero.");
-        const auto doseVec = dij.computeDose(result.weights);
+        const auto doseVec = doseOp.computeDose(result.weights);
         result.doseResult = std::make_shared<DoseMatrix>();
         result.doseResult->setGrid(doseGrid);
         result.doseResult->allocate();
@@ -183,7 +183,7 @@ static OptimizationPipelineResult runImpl(
 }
 
 OptimizationPipelineResult OptimizationPipeline::run(
-    const IDoseOperator& dij,
+    const IDoseOperator& doseOp,
     const OptimizationConfig& config,
     const ObjectiveProtocol& protocol,
     const PatientData& patientData,
@@ -195,11 +195,11 @@ OptimizationPipelineResult OptimizationPipeline::run(
     auto objectives = ObjectiveBuilder::build(
         protocol, patientData, ctGrid, doseGrid, config.targetDose);
 
-    return runImpl(dij, config, std::move(objectives), patientData, doseGrid, nullptr, stf, plan);
+    return runImpl(doseOp, config, std::move(objectives), patientData, doseGrid, nullptr, stf, plan);
 }
 
 OptimizationPipelineResult OptimizationPipeline::runWithObjectives(
-    const IDoseOperator& dij,
+    const IDoseOperator& doseOp,
     const OptimizationConfig& config,
     BuiltObjectives objectives,
     const PatientData& patientData,
@@ -208,7 +208,7 @@ OptimizationPipelineResult OptimizationPipeline::runWithObjectives(
     const Stf* stf,
     const Plan* plan) {
 
-    return runImpl(dij, config, std::move(objectives), patientData, doseGrid, std::move(iterCallback), stf, plan);
+    return runImpl(doseOp, config, std::move(objectives), patientData, doseGrid, std::move(iterCallback), stf, plan);
 }
 
 } // namespace optirad

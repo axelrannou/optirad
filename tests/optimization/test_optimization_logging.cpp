@@ -247,9 +247,9 @@ TEST(OptimizationLoggingTest, ZeroCostIsReportedWithoutNan) {
 }
 
 TEST(OptimizationLoggingTest, LbfgsBreakdownMatchesTheSolverIncludingRegularizers) {
-    DenseDoseOperator dij(2, 2);
-    dij.setValue(0, 0, 1.0);
-    dij.setValue(1, 1, 1.0);
+    DenseDoseOperator doseOp(2, 2);
+    doseOp.setValue(0, 0, 1.0);
+    doseOp.setValue(1, 1, 1.0);
     SquaredDeviation deviation;
     deviation.setPrescribedDose(1.0);
     deviation.setWeight(2.0);
@@ -261,7 +261,7 @@ TEST(OptimizationLoggingTest, LbfgsBreakdownMatchesTheSolverIncludingRegularizer
     optimizer.setL2Regularization(0.25);
     optimizer.setL1Regularization(0.1);
     testing::internal::CaptureStdout();
-    const auto result = optimizer.optimize(dij, {&deviation}, {});
+    const auto result = optimizer.optimize(doseOp, {&deviation}, {});
     const auto log = testing::internal::GetCapturedStdout();
     EXPECT_DOUBLE_EQ(result.finalObjective, 9.25);
     EXPECT_DOUBLE_EQ(loggedValue(log, "breakdown total="), result.finalObjective);
