@@ -6,6 +6,7 @@
 #include "PatientData.hpp"
 #include "DoseMatrix.hpp"
 #include "DoseCalcOptions.hpp"
+#include "FluenceDoseModel.hpp"
 #include <string>
 #include <functional>
 #include <atomic>
@@ -33,6 +34,19 @@ public:
         const std::vector<double>& weights) {
         (void)plan; (void)stf; (void)patientData; (void)doseGrid; (void)weights;
         throw std::runtime_error("calculateDoseDirect is not supported by engine " + getName());
+    }
+
+    /// Build the matrix-free fluence dose model over the given dose grid.
+    /// Engines that can serve the optimizer/sequencer through an IDoseOperator implement this;
+    /// the rest throw, matching calculateDoseDirect's pattern.
+    virtual FluenceDoseModel buildFluenceModel(
+        const Plan& plan,
+        const Stf& stf,
+        const PatientData& patientData,
+        const Grid& doseGrid,
+        const FluenceModelOptions& options = {}) {
+        (void)plan; (void)stf; (void)patientData; (void)doseGrid; (void)options;
+        throw std::runtime_error("buildFluenceModel is not supported by engine " + getName());
     }
 
     /// Set progress callback for GUI/CLI progress reporting

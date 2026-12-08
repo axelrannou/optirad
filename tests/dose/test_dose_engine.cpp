@@ -29,6 +29,39 @@ TEST(DoseEngineFactoryTest, UnknownEngineThrows) {
 }
 
 // ============================================================================
+// IDoseEngine interface: buildFluenceModel is part of the contract
+// ============================================================================
+
+namespace {
+// Minimal engine implementing only getName(); both optional entry points must throw.
+class BareEngine : public IDoseEngine {
+public:
+    std::string getName() const override { return "Bare"; }
+};
+} // namespace
+
+TEST(IDoseEngineTest, BuildFluenceModelDefaultThrows) {
+    BareEngine engine;
+    Grid grid;
+    grid.setDimensions(1, 1, 1);
+    EXPECT_THROW(engine.buildFluenceModel(Plan{}, Stf{}, PatientData{}, grid),
+                 std::runtime_error);
+    try {
+        engine.buildFluenceModel(Plan{}, Stf{}, PatientData{}, grid);
+    } catch (const std::runtime_error& e) {
+        EXPECT_NE(std::string(e.what()).find("buildFluenceModel"), std::string::npos);
+    }
+}
+
+TEST(IDoseEngineTest, CalculateDoseDirectDefaultThrows) {
+    BareEngine engine;
+    Grid grid;
+    grid.setDimensions(1, 1, 1);
+    EXPECT_THROW(engine.calculateDoseDirect(Plan{}, Stf{}, PatientData{}, grid, {}),
+                 std::runtime_error);
+}
+
+// ============================================================================
 // DoseMatrix basic operations
 // ============================================================================
 

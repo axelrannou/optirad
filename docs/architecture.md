@@ -66,7 +66,8 @@ All major computation components are defined via abstract interfaces, enabling e
 
 | Interface | Purpose | Implementations |
 |-----------|---------|-----------------|
-| `IDoseEngine` | Dose calculation | `PencilBeamEngine` |
+| `IDoseEngine` | Dose calculation (direct dose + matrix-free model build) | `PencilBeamEngine` |
+| `IDoseOperator` | Matrix-free weight→dose map used by optimizers/sequencers | `FluenceDoseOperator` |
 | `IOptimizer` | Fluence optimization | `LBFGSOptimizer` |
 | `IDataImporter` | Data import | `DicomImporter` |
 | `IDataExporter` | Data export | `DicomExporter` |
@@ -76,7 +77,9 @@ All major computation components are defined via abstract interfaces, enabling e
 
 ### Factory Pattern
 
-Engine and optimizer creation is abstracted via factories:
+Optimizer creation is abstracted via a factory; dose engines are constructed directly by the
+pipelines (`PencilBeamEngine engine;`), and `DoseEngineFactory` provides the same by-name
+construction for callers that need it (currently the dose tests):
 
 ```cpp
 auto engine    = DoseEngineFactory::create("PencilBeam");

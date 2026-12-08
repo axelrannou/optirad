@@ -49,7 +49,7 @@ public:
         const Stf& stf,
         const PatientData& patientData,
         const Grid& doseGrid,
-        const FluenceModelOptions& options = {});
+        const FluenceModelOptions& options = {}) override;
 
 private:
     /// Lateral point kernels (Gaussian penumbra included, bixel field excluded) summed over pixel-sized boxes.

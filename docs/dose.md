@@ -45,6 +45,11 @@ class IDoseEngine {
         const PatientData& patientData, const Grid& doseGrid,
         const std::vector<double>& weights);   // CUDA-only; throws without a device
 
+    virtual FluenceDoseModel buildFluenceModel(
+        const Plan& plan, const Stf& stf,
+        const PatientData& patientData, const Grid& doseGrid,
+        const FluenceModelOptions& options = {});  // throws if the engine has no matrix-free model
+
     void setProgressCallback(DoseCalcProgressCallback cb);
     void setCancelFlag(std::atomic<bool>* flag);
     void setOptions(const DoseCalcOptions& opts);
