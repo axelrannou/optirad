@@ -63,7 +63,7 @@ TEST_F(WaterPhantomBenchmark, DepthDoseMatchesPublished6MVRange) {
 
 // Golden anchor for the CUDA direct-dose path (M5 removed the CPU ray-deposition reference, so
 // CUDA-vs-CUDA self-comparison alone could drift silently). These central-axis PDDs were captured
-// from the validated CUDA output at b75a8d1+M5 (100 mm square field, SSD 90 cm, 5 mm grid,
+// from the validated CUDA output at b75a8d1+M5 (100 mm square field, SSD 90 cm, 2.5 mm grid,
 // uniform fluence, CudaDirectDose gather). Re-baseline ONLY with physics sign-off.
 TEST_F(WaterPhantomBenchmark, DirectDoseCentralAxisPddGoldenAnchor) {
 #ifndef OPTIRAD_HAS_CUDA
@@ -84,6 +84,54 @@ TEST_F(WaterPhantomBenchmark, DirectDoseCentralAxisPddGoldenAnchor) {
     const double golden[5] = {PDD_GOLDEN_50, PDD_GOLDEN_100, PDD_GOLDEN_150, PDD_GOLDEN_200, PDD_GOLDEN_300};
     for (int i = 0; i < 5; ++i)
         EXPECT_NEAR(pdd[i], golden[i], 1e-4 * golden[i]) << "depth index " << (i == 4 ? 300 : (i + 1) * 50);
+}
+
+// Regression baseline (NOT an independent physics verification) for the matrix-free gather dose at
+// the 0.5 mm fluence pixel (GUI minimum / fine-grid anchor: 100 mm square field, SSD 90 cm,
+// 2.5 mm dose grid, uniform fluence; only fluencePixelMm differs from the coarse anchor
+// WaterPhantomBenchmark.DirectDoseCentralAxisPddGoldenAnchor, which runs at the default 1.5 mm
+// fluence pixel). These values were captured from this tree at fff9c9d + the uncommitted hygiene
+// sweep and are reproduced bit-identically across repeated runs, so the test LOCKS IN current
+// behaviour rather than verifying it: it catches drift, it cannot prove the 0.5 mm path correct.
+// The physics guard here is the cross-check against that same coarse anchor
+// (PDD_GOLDEN_* / DirectDoseCentralAxisPddGoldenAnchor), which the values sit within 0.09 % of
+// (same physics, finer discretisation); that agreement, not this table, is the evidence.
+// Re-baseline ONLY with physics sign-off.
+#define PDD_GOLDEN_FINE_50  83.588702
+#define PDD_GOLDEN_FINE_100 63.837257
+#define PDD_GOLDEN_FINE_150 48.457485
+#define PDD_GOLDEN_FINE_200 36.670764
+#define PDD_GOLDEN_FINE_300 20.927185
+
+// Pins the 0.5 mm fluence-pixel path absolutely: DirectDoseTest.MatchesMatrixFreeDose only compares
+// it to the direct re-trace within 1e-2 of max, so a drift of both together would be invisible there.
+TEST(WaterPhantomFinePixel, CentralAxisPddGoldenAnchor) {
+#ifndef OPTIRAD_HAS_CUDA
+        GTEST_SKIP() << "CUDA backend not compiled (the phantom harness runs the production "
+                        "matrix-free pipeline, which requires CUDA)";
+#endif
+    WaterPhantomConfig cfg;
+    cfg.fluencePixelMm = 0.5;  // GUI minimum / fine-grid anchor; field and SSD as in the coarse anchor
+    const auto r = WaterPhantom::compute(cfg);
+    ASSERT_TRUE(r.doseHasAllRows);
+    const auto c = sampleDepthDose(*r.dose, 0, 0, r.surfaceY, r.surfaceY + 300.0, 1.0);
+    ASSERT_EQ(c.dose.size(), 301u);
+    const auto it = std::max_element(c.dose.begin(), c.dose.end());
+    const double dmax = *it;
+    ASSERT_GT(dmax, 0.0);
+    // PDD in % of dmax at 5/10/15/20/30 cm depth.
+    const double pdd[5] = {100.0 * c.dose[50] / dmax, 100.0 * c.dose[100] / dmax,
+                           100.0 * c.dose[150] / dmax, 100.0 * c.dose[200] / dmax,
+                           100.0 * c.dose[300] / dmax};
+    const double golden[5] = {PDD_GOLDEN_FINE_50, PDD_GOLDEN_FINE_100, PDD_GOLDEN_FINE_150,
+                              PDD_GOLDEN_FINE_200, PDD_GOLDEN_FINE_300};
+    for (int i = 0; i < 5; ++i)
+        EXPECT_NEAR(pdd[i], golden[i], 1e-4 * golden[i]) << "depth index " << (i == 4 ? 300 : (i + 1) * 50);
+    // Same physics as the coarse anchor (PDD_GOLDEN_*): the finer fluence pixel must not move the
+    // PDD by ~1 %.
+    const double coarse[5] = {PDD_GOLDEN_50, PDD_GOLDEN_100, PDD_GOLDEN_150, PDD_GOLDEN_200, PDD_GOLDEN_300};
+    for (int i = 0; i < 5; ++i)
+        EXPECT_NEAR(pdd[i], coarse[i], 1e-2 * coarse[i]) << "depth index " << (i == 4 ? 300 : (i + 1) * 50);
 }
 
 // The bixel grid extends the 10 cm target by the STF margin, so the 50 % edge sits slightly outside +-50 mm.
