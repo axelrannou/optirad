@@ -109,7 +109,9 @@ void printUsage(const char* progName) {
               << "  --from-rtplan                    No DAO: dose of the imported RTPLAN's leaves and MU (plan made with\n"
               << "                                   'plan --from-rtplan'; dose grid defaults to the RTDOSE spacing)\n\n"
               << "Export RT Plan options:\n"
-              << "  --output <dir>                   Output directory for RT Plan file (default: ./rtplan_export)\n\n"
+              << "  --output <dir>                   Output directory for RT Plan file (default: ./rtplan_export)\n"
+              << "  --layout <pair-boundary|centre-angle>  VMAT control point layout (default: pair-boundary;\n"
+              << "                                   centre-angle is Eclipse-style and relies on our Voronoi sampler)\n\n"
               << "Phase-space options:\n"
               << "  --collimator <deg>               Collimator angle (default: 0)\n"
               << "  --max-particles <n>              Max particles per beam (default: 1000000)\n"
@@ -995,14 +997,37 @@ int exportRTPlan(const std::vector<std::string>& args, WorkflowState& state) {
     }
 
     std::string outputDir = "./rtplan_export";
+    bool centreAngle = false;
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--output" && i + 1 < args.size()) {
             outputDir = args[++i];
+        } else if (args[i] == "--layout") {
+            // A trailing --layout with no value must not be silently ignored:
+            // the user would get the default layout while believing they asked
+            // for another one.
+            if (i + 1 >= args.size()) {
+                std::cerr << "Error: --layout requires a value "
+                          << "(expected pair-boundary or centre-angle)\n";
+                return 1;
+            }
+            const std::string layout = args[++i];
+            if (layout == "centre-angle") centreAngle = true;
+            else if (layout != "pair-boundary") {
+                std::cerr << "Error: unknown --layout '" << layout
+                          << "' (expected pair-boundary or centre-angle)\n";
+                return 1;
+            }
         }
+    }
+    if (centreAngle && !vmatExport) {
+        std::cerr << "Error: --layout applies to VMAT arc exports only.\n";
+        return 1;
     }
 
     std::cout << "\n=== Export RT Plan DICOM ===\n";
     std::cout << "Output directory: " << outputDir << "\n";
+    if (vmatExport)
+        std::cout << "Control point layout: " << (centreAngle ? "centre-angle" : "pair-boundary") << "\n";
     if (state.dicomContext.isValid()) {
         std::cout << "Study UID: " << state.dicomContext.studyInstanceUID << "\n";
     } else {
@@ -1010,9 +1035,11 @@ int exportRTPlan(const std::vector<std::string>& args, WorkflowState& state) {
     }
 
     DicomExporter exporter;
+    DicomContext ctx = state.dicomContext;
+    ctx.vmatCentreAngleLayout = centreAngle;
     bool ok = vmatExport
                   ? exporter.exportVmatPlan(*state.plan, state.arcResult->sequence,
-                                            state.dicomContext, outputDir)
+                                            ctx, outputDir)
                   : exporter.exportRTPlan(*state.plan, *state.stf,
                                           state.leafSequences,
                                           state.dicomContext,

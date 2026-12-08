@@ -19,6 +19,14 @@ struct DicomContext {
     std::string studyDate;
     std::string studyTime;
 
+    // VMAT export options.
+    // Control point layout of dynamic arcs written by DicomExporter::exportVmatPlan:
+    // false (default) = OptiRad pair-boundary layout (2 x slices CPs, proven to
+    // round-trip through our importer); true = Eclipse-style centre-angle layout
+    // (N + 2 CPs, one per slice at its centre angle), which relies on the
+    // Voronoi/boundary-interval sampler in ImportedPlanConverter. See docs/io.md.
+    bool vmatCentreAngleLayout = false;
+
     // Patient demographic tags (from CT)
     std::string patientBirthDate;
     std::string patientSex;

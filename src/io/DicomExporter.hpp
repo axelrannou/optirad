@@ -33,15 +33,18 @@ public:
 
     /// Export a VMAT (dynamic arc) plan as a DICOM RT Plan file.
     ///
-    /// One BeamSequence item (BeamType DYNAMIC) per arc. Each slice boundary
-    /// appears as a pair of control points at the same gantry angle and the same
-    /// cumulative weight, carrying the apertures of the slices before and after
-    /// it: the MLC moves between slices at zero dose, so every slice is delivered
-    /// with exactly the aperture the dose was computed with, and
-    /// ImportedPlanConverter::toArcSequence reconstructs the sequence within
-    /// DICOM DS field rounding. The layout is OptiRad-specific and intentionally
-    /// NOT Eclipse-compatible: our importer samples apertures at the midpoint
-    /// between control points, which Eclipse's centre-angle layout would blur.
+    /// Two control point layouts, selected by DicomContext::vmatCentreAngleLayout:
+    ///   - pair-boundary (default): each slice boundary appears as a pair of
+    ///     control points at the same gantry angle and cumulative weight,
+    ///     carrying the apertures of the slices before and after it. The MLC
+    ///     moves between slices at zero dose, so every slice is delivered with
+    ///     exactly the aperture the dose was computed with, and
+    ///     ImportedPlanConverter::toArcSequence reconstructs the sequence
+    ///     within DICOM DS field rounding. This is the proven-round-trip layout.
+    ///   - centre-angle (Eclipse-style, N + 2 CPs): one CP per slice at its
+    ///     centre angle with the cumulative weight, plus CPs at the arc ends.
+    ///     Re-import is lossless under the Voronoi/boundary-interval sampler in
+    ///     ImportedPlanConverter; export logs a warning.
     /// Conventions (see docs/io.md — do not drift them):
     ///   - FinalCumulativeMetersetWeight = 1.0; control point CumulativeMetersetWeight
     ///     is the normalized cumulative weight in [0,1] (first CP 0, last CP 1).

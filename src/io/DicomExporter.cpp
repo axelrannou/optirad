@@ -673,9 +673,9 @@ bool DicomExporter::exportRTPlan(const Plan& plan,
 
 // ─────────────────────── VMAT (dynamic arc) export ───────────────────────
 //
-// Conventions (DICOM PS3.3 C.8.8.14; the control point layout is OptiRad-
-// specific and intentionally NOT Eclipse-compatible — see docs/io.md before
-// changing any of this):
+// Conventions (DICOM PS3.3 C.8.8.14; the control point layout is selectable
+// and the default is OptiRad-specific — see docs/io.md before changing any of
+// this):
 //   * One BeamSequence item (BeamType DYNAMIC) per arc, all referenced from a
 //     single FractionGroup; BeamNumbers are sequential. This is the same
 //     representation the Eclipse plans in data/dicom use (N DYNAMIC beams, no
@@ -685,18 +685,20 @@ bool DicomExporter::exportRTPlan(const Plan& plan,
 //     first CP 0, last CP 1 (normative). Delivered MU at a CP is
 //     BeamMeterset x weight, so FractionGroup BeamMeterset carries the arc's
 //     machine MU per fraction (arc MU in weight units x machineMuPerWeight()).
-//   * Control points use a paired-boundary layout: 2 x slices CPs. CP 0 sits at
-//     the arc start angle with weight 0 and the first slice's aperture. For
-//     slice k, CP 2k+1 sits at the slice's end (boundary) angle with its
-//     cumulative weight and its own aperture; CP 2k+2 repeats that angle and
-//     weight with the next slice's aperture. The gantry "holds" at each
-//     boundary while the MLC moves at zero dose, so a reader that samples the
-//     aperture at the midpoint between consecutive CPs (as DicomImporter +
-//     ImportedPlanConverter do) reconstructs every slice's aperture, width and
-//     MU exactly. The Eclipse N+2 layout (one CP per slice at its centre angle)
-//     would blur apertures to the average of neighbouring slices under that
-//     midpoint sampling; the root-cause fix would be a Voronoi-style aperture
-//     sampler in ImportedPlanConverter (documented follow-up, see docs/io.md).
+//   * Control points use one of two layouts (DicomContext::vmatCentreAngleLayout):
+//     - pair-boundary (default, 2 x slices CPs): CP 0 sits at the arc start
+//       angle with weight 0 and the first slice's aperture. For slice k, CP
+//       2k+1 sits at the slice's end (boundary) angle with its cumulative
+//       weight and its own aperture; CP 2k+2 repeats that angle and weight
+//       with the next slice's aperture. The gantry "holds" at each boundary
+//       while the MLC moves at zero dose. This is the proven-round-trip
+//       layout: it reconstructs exactly under either midpoint or Voronoi
+//       aperture sampling.
+//     - centre-angle (Eclipse-compatible, slices + 2 CPs): one CP per slice at
+//       its centre angle carrying the cumulative weight delivered through the
+//       slice, plus CPs at the arc start (weight 0) and stop (weight 1). Loss-
+//       less re-import relies on the Voronoi/boundary-interval sampler in
+//       ImportedPlanConverter::toArcSequence; export logs a warning.
 //   * Geometry attributes (energy, dose rate, collimator, couch, isocenter) are
 //     written in CP 0 only; readers carry them forward.
 //   * MLCX LeafJawPositions = [bankA..., bankB...] in mm at isocenter, ordered
@@ -740,6 +742,11 @@ bool DicomExporter::exportVmatPlan(const Plan& plan,
         if (!(run.mu > 0.0))
             Logger::warn("DicomExporter: arc " + std::to_string(run.arcIndex + 1)
                          + " carries zero MU; its control points will all share weight 1");
+
+    // One warning per export, not per arc: the layout is a property of the file.
+    if (context.vmatCentreAngleLayout)
+        Logger::warn("DicomExporter: centre-angle VMAT layout; lossless re-import "
+                     "relies on the Voronoi sampler in ImportedPlanConverter");
 
     // Arc geometry: prefer the plan's VmatSettings (start/stop angles), fall
     // back to the first/last slice centre of the run when unavailable.
@@ -888,10 +895,15 @@ bool DicomExporter::exportVmatPlan(const Plan& plan,
             beamItem->putAndInsertString(DCM_NumberOfBlocks, "0");
             // Normalized meterset convention: weights in [0,1], BeamMeterset in MU.
             beamItem->putAndInsertString(DCM_FinalCumulativeMetersetWeight, "1");
-            // One CP at the arc start, then a pair of CPs at every interior slice
-            // boundary (same angle and weight, the apertures of the slices before
-            // and after it), then one CP at the arc stop: 2 * slices CPs.
-            const int numCP = 2 * static_cast<int>(run.count);
+            // Pair-boundary layout: one CP at the arc start, then a pair of CPs
+            // at every interior slice boundary (same angle and weight, the
+            // apertures of the slices before and after it), then one CP at the
+            // arc stop: 2 * slices CPs. Centre-angle layout (Eclipse-style):
+            // one CP per slice at its centre angle plus CPs at the arc ends:
+            // slices + 2 CPs. See DicomContext::vmatCentreAngleLayout.
+            const bool centreAngle = context.vmatCentreAngleLayout;
+            const int numCP = centreAngle ? static_cast<int>(run.count) + 2
+                                          : 2 * static_cast<int>(run.count);
             beamItem->putAndInsertString(DCM_NumberOfControlPoints, std::to_string(numCP).c_str());
 
             // ── Beam Limiting Device Sequence (static geometry) ──
@@ -985,18 +997,29 @@ bool DicomExporter::exportVmatPlan(const Plan& plan,
             };
 
             // CP 0: arc start angle, zero weight, first slice's aperture.
-            emitCP(0, arc.angleAt(cps[run.first].geometry.offset - 0.5 * cps[run.first].geometry.width),
-                   0.0, cps[run.first].aperture, cps[run.first].leafPairBoundariesZ, true);
+            const double startAngle =
+                arc.angleAt(cps[run.first].geometry.offset - 0.5 * cps[run.first].geometry.width);
+            emitCP(0, startAngle, 0.0, cps[run.first].aperture, cps[run.first].leafPairBoundariesZ, true);
 
-            // At each slice boundary, a pair of CPs at the same angle and weight
-            // carrying the apertures of the slices before and after it: the
-            // gantry holds and the MLC moves at zero dose, so the reader
-            // reconstructs every slice with its exact aperture and MU.
             double cumMU = 0.0;
             for (size_t k = 0; k < run.count; ++k) {
                 const auto& dcp = cps[run.first + k];
                 cumMU += dcp.mu;
                 const double w = run.mu > 0.0 ? cumMU / run.mu : 1.0;
+                if (centreAngle) {
+                    // Eclipse-style: one CP at the slice's CENTRE angle carrying
+                    // the cumulative weight delivered through the slice. The
+                    // reader's Voronoi sampler gives the CP exactly its slice.
+                    emitCP(static_cast<int>(k + 1),
+                           arc.angleAt(dcp.geometry.offset), w,
+                           dcp.aperture, dcp.leafPairBoundariesZ, false);
+                    continue;
+                }
+                // Pair-boundary: at each slice boundary, a pair of CPs at the
+                // same angle and weight carrying the apertures of the slices
+                // before and after it: the gantry holds and the MLC moves at
+                // zero dose, so the reader reconstructs every slice with its
+                // exact aperture and MU.
                 const double endAngle =
                     arc.angleAt(dcp.geometry.offset + 0.5 * dcp.geometry.width);
                 emitCP(static_cast<int>(2 * k + 1), endAngle, w,
@@ -1005,6 +1028,15 @@ bool DicomExporter::exportVmatPlan(const Plan& plan,
                     emitCP(static_cast<int>(2 * k + 2), endAngle, w,
                            cps[run.first + k + 1].aperture,
                            cps[run.first + k + 1].leafPairBoundariesZ, false);
+            }
+            if (centreAngle) {
+                // Final CP: arc stop angle, full weight, last slice's aperture.
+                const double stopAngle =
+                    arc.angleAt(cps[run.first + run.count - 1].geometry.offset +
+                                0.5 * cps[run.first + run.count - 1].geometry.width);
+                emitCP(static_cast<int>(run.count) + 1, stopAngle, 1.0,
+                       cps[run.first + run.count - 1].aperture,
+                       cps[run.first + run.count - 1].leafPairBoundariesZ, false);
             }
 
             beamItem->insert(cpSeq, OFTrue);

@@ -220,6 +220,65 @@ TEST(VmatExportTest, WrittenAttributesFollowTheConventions) {
     }
 }
 
+// The optional Eclipse-style centre-angle layout (N + 2 CPs) round-trips
+// through the importer's Voronoi sampler: every slice keeps its exact centre
+// angle, width, aperture and MU.
+TEST(VmatExportTest, CentreAngleLayoutRoundTripsThroughVoronoiSampler) {
+    const SyntheticArc synth = makeSyntheticSequence();
+    const Plan plan = vmatPlan(synth.settings);
+
+    const auto dir = std::filesystem::temp_directory_path() / "optirad_test_vmat_centre";
+    const ScopedTempDir cleanup{dir};
+    DicomContext ctx;
+    ctx.vmatCentreAngleLayout = true;
+    std::string uid;
+    ASSERT_TRUE(DicomExporter().exportVmatPlan(plan, synth.sequence, ctx, dir.string(), &uid));
+
+    DicomImporter importer;
+    const auto imported = importer.importRTPlan((dir / ("RP." + uid + ".dcm")).string());
+    ASSERT_NE(imported, nullptr);
+    ASSERT_EQ(imported->beams.size(), 2u);
+    // N + 2 control points per arc (one per slice plus the arc ends).
+    for (size_t a = 0; a < 2; ++a) {
+        size_t slices = 0;
+        for (const auto& cp : synth.sequence.controlPoints)
+            if (cp.geometry.arcIndex == a) ++slices;
+        EXPECT_EQ(imported->beams[a].controlPoints.size(), slices + 2);
+    }
+
+    // Spacing and arc geometry survive: the centre-angle layout has uniform
+    // steps between slice centres, so the total travel divided by the number of
+    // non-degenerate reconstructed slices is the spacing.
+    const VmatSettings back = ImportedPlanConverter::toVmatSettings(*imported);
+    ASSERT_EQ(back.arcs.size(), 2u);
+    EXPECT_NEAR(back.controlPointSpacingDeg, synth.settings.controlPointSpacingDeg, 1e-6);
+    EXPECT_NEAR(back.optimizationSpacingDeg, synth.settings.optimizationSpacingDeg, 1e-6);
+
+    EXPECT_TRUE(ImportedPlanConverter::arcPlanMismatches(*imported, plan).empty());
+
+    const ArcSequenceResult rt = ImportedPlanConverter::toArcSequence(*imported, plan);
+    ASSERT_EQ(rt.controlPoints.size(), synth.sequence.controlPoints.size());
+    EXPECT_NEAR(rt.totalMU, synth.sequence.totalMU, 1e-3);
+    double maxLeafDev = 0.0, maxMuDev = 0.0, maxAngleDev = 0.0, maxWidthDev = 0.0;
+    for (size_t k = 0; k < rt.controlPoints.size(); ++k) {
+        const auto& want = synth.sequence.controlPoints[k];
+        const auto& got = rt.controlPoints[k];
+        EXPECT_EQ(got.geometry.arcIndex, want.geometry.arcIndex) << "slice " << k;
+        maxAngleDev = std::max(maxAngleDev, std::abs(got.geometry.gantryAngle - want.geometry.gantryAngle));
+        maxWidthDev = std::max(maxWidthDev, std::abs(got.geometry.width - want.geometry.width));
+        maxMuDev = std::max(maxMuDev, std::abs(got.mu - want.mu));
+        ASSERT_EQ(got.aperture.bankA.size(), want.aperture.bankA.size()) << "slice " << k;
+        for (size_t i = 0; i < want.aperture.bankA.size(); ++i) {
+            maxLeafDev = std::max(maxLeafDev, std::abs(got.aperture.bankA[i] - want.aperture.bankA[i]));
+            maxLeafDev = std::max(maxLeafDev, std::abs(got.aperture.bankB[i] - want.aperture.bankB[i]));
+        }
+    }
+    EXPECT_LT(maxAngleDev, 1e-3);
+    EXPECT_LT(maxWidthDev, 1e-3);
+    EXPECT_LT(maxMuDev, 1e-3);
+    EXPECT_LT(maxLeafDev, 0.006);
+}
+
 // The VMAT export carries the context's patient position instead of asserting HFS.
 TEST(VmatExportTest, CarriesContextPatientPosition) {
     const SyntheticArc synth = makeSyntheticSequence();

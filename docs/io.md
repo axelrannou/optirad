@@ -199,20 +199,78 @@ test `VmatExportTest` enforces them):
   `BeamMeterset × weight`, so the FractionGroup `ReferencedBeamSequence`
   `BeamMeterset` carries each arc's machine MU per fraction (arc MU in weight
   units × `machineMuPerWeight()`), the same calibration as the static export.
-* **Control points** use a paired-boundary layout: `2 × slices` CPs. CP 0 sits at
-  the arc start angle (weight 0, first slice's aperture). For slice *k*, CP 2k+1
-  sits at the slice's end angle with its cumulative weight and its own aperture;
-  CP 2k+2 repeats that angle and weight with slice k+1's aperture. The gantry
-  holds at each boundary while the MLC moves at zero dose, so a reader that
-  samples apertures at midpoints between consecutive CPs reconstructs every
-  slice within DICOM DS field rounding (≤ 0.005 mm on leaf positions, ~1e-6 on
-  normalized weights). **This layout is OptiRad-specific and intentionally not
-  Eclipse-compatible**: `ImportedPlanConverter::midpoint` samples the aperture
-  halfway between CPs, which would blur Eclipse's N+2 centre-angle layout to the
-  average of neighbouring slices. The root-cause fix is a Voronoi-style aperture
-  sampler (assign each delivered slice the aperture of the nearest CP rather than
-  the midpoint of a pair), which would let us emit the Eclipse layout directly —
-  tracked as a follow-up.
+* **Control points** use one of two layouts, selected by
+  `DicomContext::vmatCentreAngleLayout` (CLI: `exportRTPlan --layout
+  pair-boundary|centre-angle`):
+  * **pair-boundary** (default): `2 × slices` CPs. CP 0 sits at the arc start
+    angle (weight 0, first slice's aperture). For slice *k*, CP 2k+1 sits at
+    the slice's end angle with its cumulative weight and its own aperture;
+    CP 2k+2 repeats that angle and weight with slice k+1's aperture. The gantry
+    holds at each boundary while the MLC moves at zero dose. This is the
+    proven-round-trip layout: it reconstructs within DICOM DS field rounding
+    (≤ 0.005 mm on leaf positions, ~1e-6 on normalized weights) under either
+    aperture sampler.
+  * **centre-angle** (Eclipse-compatible): `slices + 2` CPs — CP 0 at the arc
+    start (weight 0, first slice's aperture), one CP per slice at its centre
+    angle carrying the cumulative weight delivered through the slice, and a
+    final CP at the arc stop (weight 1, last slice's aperture). Lossless
+    re-import relies on the Voronoi sampler below; the export logs a warning.
+* **Aperture sampling** in `ImportedPlanConverter::toArcSequence` is
+  Voronoi/boundary-interval: each control point owns the gantry interval from
+  the midpoint of the previous gap to the midpoint of the next one (first/last
+  extending to the arc ends), and adjacent control points with identical
+  apertures merge so each slice keeps one owner. The merge keys on the aperture
+  alone (banks and jaws), so adjacent control points with identical apertures
+  collapse into a single reconstructed slice even when their gantry angles
+  differ; the reconstructed slice count can therefore be **lower** than
+  `lround(span / controlPointSpacingDeg)`. A CP at a slice centre (the
+  Eclipse N+2 layout) therefore owns exactly its slice instead of blurring two
+  neighbours, and the pair-boundary layout reproduces the same slices the old
+  midpoint sampler did. `toVmatSettings` derives the CP spacing from the same
+  Voronoi tiling the sampler uses — total gantry travel divided by the number of
+  non-degenerate slices — so the reported spacing and the reconstructed slices
+  cannot disagree. Zero-travel boundary pairs add no travel, and the half-width
+  steps at centre-angle arc ends are the first and last slices of that travel;
+  for a non-uniform arc the value is the **mean** slice width, not a per-slice
+  guarantee.
+* **`VmatSettings::controlPointSpacingDeg` after an import is that MEAN
+  delivered slice width, not a per-slice angular step — and it is the mean of
+  the FINEST arc, not of every arc.** `VmatSettings` holds ONE scalar
+  spacing for the whole plan, so `toVmatSettings` takes the **minimum across the
+  arcs** of their per-arc means: the arc with the narrowest slices wins and the
+  coarser arcs are simply not represented by the stored value. `ArcGeometry::
+  controlPoints` uses that scalar to build a **uniform** grid of
+  `lround(span / controlPointSpacingDeg)` slices per arc, so the grid is an
+  **approximation** in two separate ways: for a non-uniform arc (its own mean is
+  a mean, not a per-slice step), and for a **heterogeneous multi-arc plan**
+  (a grid derived from one arc's mean cannot describe the others — a 358°/180
+  arc alongside a 180°/90 arc stores 1.988889 deg, which builds 91 slices over
+  the 180° arc rather than its delivered 90). In both cases the grid's slice
+  count can differ from the number of slices the Voronoi sampler reconstructs,
+  and its slice angles and widths are not the delivered ones. What IS delivered
+  is unaffected: `toArcSequence` ignores the plan's grid and always reconstructs
+  the RTPLAN's own slices, and `ArcPipeline::prepareSequence` builds the
+  control-point STF from that sequence, so a grid disagreement means the plan's
+  **settings** are an approximation, not that the computed dose is wrong.
+  `ImportedPlanConverter::arcPlanMismatches` therefore asks whether the scalar
+  could plausibly **be** this RTPLAN's spacing rather than whether it reproduces
+  every arc's count. Per arc, the spacings that build its reconstructed count
+  `n` over its span `s` form the interval `(s / (n + 0.5), s / (n - 0.5)]`
+  (open above when `n == 1`, since the plan's grid never holds fewer than one
+  control point). A spacing **outside every arc's interval** cannot have come
+  from this RTPLAN and is reported as a `"the plan's X deg control point spacing
+  builds K control points, the RTPLAN reconstructs M slices"` mismatch, naming
+  the remedy — `plan --from-rtplan` / 'Apply RTPLAN settings', plus a specific
+  value **only when one value satisfies all arcs at once** (the intersection of
+  the intervals is non-empty); when the arcs' intervals are disjoint the message
+  states that no single value reproduces them all, since recommending one arc's
+  mean would break the others. A spacing **inside some arc's interval but not
+  this arc's** is a `Logger::warn`, not a mismatch: that is the heterogeneous
+  case, and the plan is legitimate. A spacing that differs from the derived mean
+  but still builds the same grid count is silent: e.g. a 1.99 deg plan spacing
+  against a 358°/180-slice arc (1.988889 deg mean) rounds to the same 180-point
+  grid, while the 2.0 deg default builds 179 points, lies outside
+  `(358/180.5, 358/179.5] = (1.98338, 1.99443]` and is flagged.
 * **MLCX** `LeafJawPositions` = `[bankA…, bankB…]` in mm at isocenter, ordered
   like `LeafPositionBoundaries` (Leaf 1 first), 0.01 mm precision — identical to
   the static export and to what the importer reads. `ASYMX`/`ASYMY` positions are

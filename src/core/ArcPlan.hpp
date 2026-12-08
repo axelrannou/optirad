@@ -92,6 +92,21 @@ public:
     }
 
     /// Control points, each assigned to the sector that contains its centre.
+    ///
+    /// The grid is UNIFORM: `lround(span / controlPointSpacingDeg)` slices of
+    /// `span / n` degrees each. For a plan built from an imported RTPLAN,
+    /// `controlPointSpacingDeg` is the MEAN delivered slice width that
+    /// `ImportedPlanConverter::toVmatSettings` derives from the arc's own
+    /// control points (total gantry travel divided by the number of
+    /// non-degenerate Voronoi slices), NOT a per-slice angular step. A
+    /// non-uniform imported arc therefore yields an approximate grid here: its
+    /// slice count can differ from the number of slices the Voronoi sampler
+    /// reconstructs from the same control points. For a multi-arc plan the scalar
+    /// is the FINEST arc's mean, so the grid is an approximation for the coarser
+    /// arcs by construction. `arcPlanMismatches` reports a plan whose spacing
+    /// could not have come from the RTPLAN at all, i.e. one outside every arc's
+    /// `lround` interval; a spacing that matches some arcs but not others is a
+    /// warning, since the delivered slices are the RTPLAN's own.
     static std::vector<ArcControlPoint> controlPoints(const VmatSettings& s) {
         const std::vector<ArcSector> secs = sectors(s);
         std::vector<ArcControlPoint> out;
