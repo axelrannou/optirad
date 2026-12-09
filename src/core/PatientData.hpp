@@ -65,7 +65,11 @@ public:
     bool hasStructures() const { return m_structures != nullptr && m_structures->getCount() > 0; }
     bool isValid() const { return hasValidCT(); }
     
-    // HU to ED conversion (simple linear for now)
+    // HU to relative-electron-density conversion via a piecewise-linear HLUT. The lung/fat/soft-
+    // tissue segments keep the physical 1 + HU/1000 density ramp (validated against vendor
+    // doses); only the air floor (0.001 instead of 0) and the bone segment are corrected, with
+    // HU 1000 -> 1.400 per Schneider et al. (Phys. Med. Biol. 41:111, 1996) and a clamp above.
+    // Water (HU 0) is pinned to exactly 1.000. Monotone, continuous, branchless per-voxel lookup.
     void convertHUtoED();
     
 private:

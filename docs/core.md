@@ -75,14 +75,29 @@ class PatientData {
 
 #### HU → Electron Density Conversion
 
-The `convertHUtoED()` method applies a piecewise linear HLUT (Hounsfield Lookup Table):
+The `convertHUtoED()` method applies a piecewise linear HLUT (Hounsfield Lookup Table),
+evaluated through a precomputed per-HU lookup (branchless, OpenMP-parallel above 100k voxels):
 
 | HU Range | Electron Density | Tissue |
 |----------|-----------------|--------|
-| HU ≤ -1000 | ED = 0.0 | Air |
-| -1000 < HU ≤ 0 | ED = 1.0 + HU/1000 | Lung / soft tissue |
+| HU ≤ -1000 | ED = 0.001 (floor) | Air |
+| -1000 < HU ≤ -700 | ED = 0.001 + (HU + 1000) × 0.299/300 | Near-air / lung ramp |
+| -700 < HU ≤ 0 | ED = 1.0 + HU/1000 | Lung / fat / soft tissue |
 | 0 < HU ≤ 100 | ED = 1.0 + 0.001 × HU | Soft tissue |
-| HU > 100 | ED = 1.1 + 0.0005 × (HU - 100) | Bone |
+| 100 < HU ≤ 1000 | ED = 1.1 + (HU − 100) × 0.300/900 | Bone |
+| HU > 1000 | ED = 1.400 (clamped) | Bone |
+
+Notes:
+- The floor at HU ≤ −1000 is 0.001 (physical RED of air ≈ 0.0012), never 0, so rays retain a
+  finite — if negligible — attenuation. The −1000…−700 segment follows the physical density
+  ramp (≈ 1 + HU/1000), so near-air voxels keep near-air density.
+- The bone segment is capped at RED 1.400 at HU 1000 and clamped above it (cortical bone is
+  RED ≈ 1.25–1.40 per Schneider, Pedroni & Lomax, *Phys. Med. Biol.* 41(1):111–124, 1996,
+  ICRU-46 compositions). The previous open-ended 0.0005/HU slope reached 1.55 at HU 1000 and
+  ≈ 17.4 at the int16 maximum — both unphysical.
+- Water (HU 0) maps to exactly 1.000; the golden water-phantom PDD anchors depend on it.
+- The mapping is monotone non-decreasing, continuous, strictly positive and clamped at both
+  ends. Unit tests: `tests/core/test_hu_to_ed.cpp`.
 
 ### Plan
 

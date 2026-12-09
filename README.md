@@ -284,10 +284,16 @@ Default piecewise linear HLUT (Hounsfield Lookup Table):
 
 | HU Range | Electron Density | Tissue |
 |----------|-----------------|--------|
-| HU ≤ -1000 | ED = 0.0 | Air |
-| -1000 < HU ≤ 0 | ED = 1.0 + HU/1000 | Lung / soft tissue |
+| HU ≤ -1000 | ED = 0.001 (floor) | Air |
+| -1000 < HU ≤ -700 | ED = 0.001 + (HU + 1000) × 0.299/300 | Near-air / lung ramp |
+| -700 < HU ≤ 0 | ED = 1.0 + HU/1000 | Lung / fat / soft tissue |
 | 0 < HU ≤ 100 | ED = 1.0 + 0.001 × HU | Soft tissue |
-| HU > 100 | ED = 1.1 + 0.0005 × (HU - 100) | Bone |
+| 100 < HU ≤ 1000 | ED = 1.1 + (HU − 100) × 0.300/900 | Bone |
+| HU > 1000 | ED = 1.400 (clamped) | Bone |
+
+Water (HU 0) maps to exactly 1.000; air is floored at 0.001 (never 0) and cortical bone is
+capped at 1.400 per Schneider, Pedroni & Lomax, *Phys. Med. Biol.* 41(1):111–124 (1996).
+See [docs/core.md](docs/core.md#hu--electron-density-conversion) for the full specification.
 
 ## Project Structure
 

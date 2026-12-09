@@ -48,6 +48,13 @@ target_include_directories(test_patient PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_patient PRIVATE optirad_core GTest::gtest GTest::gtest_main)
 add_test(NAME PatientTest COMMAND test_patient)
 
+add_executable(test_hu_to_ed
+    core/test_hu_to_ed.cpp
+)
+target_include_directories(test_hu_to_ed PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_hu_to_ed PRIVATE optirad_core GTest::gtest GTest::gtest_main)
+add_test(NAME HuToEdTest COMMAND test_hu_to_ed)
+
 add_executable(test_plan_analysis core/test_plan_analysis.cpp)
 target_include_directories(test_plan_analysis PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_plan_analysis PRIVATE optirad_workflow GTest::gtest_main)
