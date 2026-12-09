@@ -805,11 +805,13 @@ TEST(ArcPipelineTest, DeliveredDoseHonorsTheBackend) {
                 << deliveredLog;
 
             PencilBeamEngine referenceEngine;
-            // The reference must use the machine's leaf transmission: `result.dose` was built by
-            // computeDeliveredDose with it, so comparing against T = 0 weights would inject the whole
-            // primary-transmission bias into the "same engine math" residual.
+            // The reference must use the machine's effective leaf transmission: `result.dose` was built
+            // by computeDeliveredDose with it (0 unless the machine opted into the model), so comparing
+            // against a different T would inject the whole primary-transmission bias into the "same
+            // engine math" residual.
             const auto finalWeights = ArcPipeline::bixelWeights(*result.controlPointStf, result.sequence,
-                config.integrateLeafMotion, f.built.plan->getMachine().getGeometry().leafTransmission);
+                config.integrateLeafMotion,
+                f.built.plan->getMachine().getGeometry().effectiveLeafTransmission());
             const auto reference = referenceEngine.calculateDoseDirect(*f.built.plan, *result.controlPointStf,
                 *f.patient, grid, finalWeights);
             const double peak = reference.getMax();
@@ -936,8 +938,10 @@ TEST(ArcPipelineTest, BixelWeightsRejectLeafTransmissionOutsideTheUnitRange) {
     EXPECT_NO_THROW(ArcPipeline::bixelWeights(f.cpStf, f.sequence, true, 0.999999));
 }
 
-// End to end: the delivered dose of a fixed sequence must actually carry the transmission term (the
-// plumbing from the machine JSON to computeDeliveredDose), stay non-negative, and grow with T.
+// End to end: the delivered dose of a fixed sequence must carry the transmission term only when the
+// machine opted in (MLC.apply_leaf_transmission), stay non-negative, and grow with T. The shipped
+// Generic machine carries the physical leaf_transmission = 0.018 with the switch off, so the default
+// delivered dose must be bitwise the geometric (T = 0) one.
 TEST(ArcPipelineTest, DeliveredDoseCarriesTheMachineLeafTransmission) {
 #ifndef OPTIRAD_HAS_CUDA
     GTEST_SKIP() << "CUDA backend not compiled (ArcPipeline runs the production matrix-free dose path, which requires CUDA)";
@@ -949,11 +953,16 @@ TEST(ArcPipelineTest, DeliveredDoseCarriesTheMachineLeafTransmission) {
     config.base.targetDose = 60.0;
     config.base.nto.enabled = false;
 
-    auto deliveredWith = [&](double T) {
+    // The fixture machine is the shipped Generic one: a physical transmission value and no opt-in.
+    EXPECT_DOUBLE_EQ(f.built.plan->getMachine().getGeometry().leafTransmission, 0.018);
+    EXPECT_FALSE(f.built.plan->getMachine().getGeometry().applyLeafTransmission);
+
+    auto deliveredWith = [&](double T, bool apply) {
         Plan plan = *f.built.plan;
         Machine machine = plan.getMachine();
         MachineGeometry geometry = machine.getGeometry();
         geometry.leafTransmission = T;
+        geometry.applyLeafTransmission = apply;     // the model is opt-in
         machine.setGeometry(geometry);
         plan.setMachine(machine);
         auto seq = ArcSequencer::conformalSeed(*f.built.stf, plan.getVmatSettings(), machine);
@@ -975,8 +984,20 @@ TEST(ArcPipelineTest, DeliveredDoseCarriesTheMachineLeafTransmission) {
         return r.dose;
     };
 
-    const auto zero = deliveredWith(0.0);
-    const auto leaky = deliveredWith(0.018);
+    // T = 0 (explicit), and the shipped default (physical 0.018 carried but the switch off), must be
+    // the same dose bitwise: the default is opt-out.
+    const auto zero = deliveredWith(0.0, false);
+    const auto byDefault = deliveredWith(0.018, false);
+    ASSERT_EQ(zero->size(), byDefault->size());
+    ASSERT_GT(byDefault->size(), 0u);
+    for (size_t v = 0; v < byDefault->size(); ++v) {
+        EXPECT_EQ(byDefault->data()[v], zero->data()[v])
+            << "voxel " << v << ": a machine that did not opt in must deliver the geometric dose exactly";
+    }
+
+    // Opting in restores the transmission-aware dose: never below the geometric one, strictly above
+    // somewhere, and still non-negative.
+    const auto leaky = deliveredWith(0.018, true);
     ASSERT_EQ(zero->size(), leaky->size());
     int strictlyHigher = 0;
     for (size_t v = 0; v < leaky->size(); ++v) {
@@ -984,7 +1005,7 @@ TEST(ArcPipelineTest, DeliveredDoseCarriesTheMachineLeafTransmission) {
         EXPECT_GE(leaky->data()[v], zero->data()[v] - 1e-9) << "voxel " << v;  // more fluence, more dose
         if (leaky->data()[v] > zero->data()[v] + 1e-9) ++strictlyHigher;
     }
-    EXPECT_GT(strictlyHigher, 0) << "a nonzero leaf transmission must raise the delivered dose somewhere";
+    EXPECT_GT(strictlyHigher, 0) << "an opted-in nonzero leaf transmission must raise the delivered dose somewhere";
 }
 
 } // namespace optirad::tests

@@ -39,9 +39,11 @@ private:
                                        const std::string& jsonDir,
                                        Machine& machine);
 
-    /// Load a machine from the traditional "meta"/"data"/"constraints" schema
+    /// Load a machine from the traditional "meta"/"data"/"constraints" schema.
+    /// `filePath` is only used to name the file in load errors.
     static void loadGenericMachine(const nlohmann::json& j,
-                                    Machine& machine);
+                                    Machine& machine,
+                                    const std::string& filePath);
 
     /// Scan a directory for IAEA phase-space file pairs (.IAEAheader + .IAEAphsp)
     static std::vector<std::string> discoverPhaseSpaceFiles(const std::string& dir);

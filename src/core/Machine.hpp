@@ -93,7 +93,19 @@ struct MachineGeometry {
     double leafPositionResolution = 0.5; // mm (Varian spec: 0.5mm)
     double tongueAndGrooveWidth = 0.0;   // mm (typical ~0.4mm)
     double leafTipRadius = 0.0;          // mm (rounded tip for penumbra modeling)
-    double leafTransmission = 0.0;       // fraction (e.g., 0.018 = 1.8% for 6MV)
+    /// Physical primary transmission fraction of closed leaf material (e.g., 0.018 = 1.8% for 6MV).
+    /// Data only: nothing applies it unless `applyLeafTransmission` is set.
+    double leafTransmission = 0.0;       // fraction
+    /// Opt-in switch for the MLC transmission model (machine JSON `MLC.apply_leaf_transmission`).
+    /// Off by default: a machine file may carry the physical `leafTransmission` without the dose
+    /// engines modelling it, because the low-dose pedestal it adds has not been clinically validated.
+    bool applyLeafTransmission = false;
+
+    /// Transmission T the dose engines must use: the machine value when the model is opted in, 0
+    /// otherwise (T = 0 reproduces the geometric-aperture results bitwise).
+    double effectiveLeafTransmission() const {
+        return applyLeafTransmission ? leafTransmission : 0.0;
+    }
 
     // Phase-space files directory (absolute path to folder containing .IAEAphsp/.IAEAheader pairs)
     std::string phaseSpaceDir;

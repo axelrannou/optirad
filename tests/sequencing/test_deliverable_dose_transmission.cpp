@@ -4,8 +4,11 @@
 #include "sequencing/ApertureFluence.hpp"
 #include "core/Beam.hpp"
 #include "core/FluenceMap.hpp"
+#include "core/PatientData.hpp"
+#include "core/Plan.hpp"
 #include "core/Stf.hpp"
 #include "core/Machine.hpp"
+#include "core/workflow/LeafSequencingPipeline.hpp"
 #include "geometry/Grid.hpp"
 
 #include "../DenseDoseOperator.hpp"
@@ -454,4 +457,73 @@ TEST(DeliverableDoseTransmission, AppliesToRealSequencerOutput)
         }
     }
     EXPECT_GT(shielded, 0) << "the test fluence produced no shielded bixel to check the floor against";
+}
+
+// ─────────────────────── Opt-in wiring through the SMLC pipeline ───────────────────────
+//
+// The calculator takes T as an explicit argument, so the tests above cannot catch a pipeline that reads
+// the wrong field. LeafSequencingPipeline::run is the SMLC application site: it must pass
+// MachineGeometry::effectiveLeafTransmission(), i.e. 0 unless the machine sets apply_leaf_transmission.
+// Same assertion pattern as the VMAT end-to-end test in tests/validation/test_vmat.cpp: the default
+// (physical value present, switch off) must be *bitwise* the T = 0 result, and opting in must restore
+// the transmission-aware weights.
+TEST(DeliverableDoseTransmission, PipelineAppliesTransmissionOnlyWhenTheMachineOptsIn)
+{
+    const int numLevels = 8;
+
+    Fixture f({}, /*numSegments=*/0);
+    // A peaked fluence with unweighted corner bixels, so the sequencer shields them and the leakage floor
+    // has somewhere to show up (same pattern as AppliesToRealSequencerOutput).
+    std::vector<double> weights(static_cast<size_t>(kCols * kRows));
+    const double peak = 120.0;
+    for (int r = 0; r < kRows; ++r)
+        for (int c = 0; c < kCols; ++c) {
+            const double dz = std::abs(r - (kRows - 1) / 2.0);
+            const bool corner = (c == 0 || c == kCols - 1);
+            weights[static_cast<size_t>(r) * kCols + c] =
+                corner ? 0.0 : peak / (1.0 + 4.0 * dz * dz);
+        }
+
+    LeafSequencerOptions opts;
+    opts.numLevels = numLevels;
+    opts.leafPositionResolution = 0.5;
+
+    auto runWith = [&](double rawT, bool apply) {
+        Machine machine;
+        MachineGeometry geometry = f.mlc;
+        geometry.leafTransmission = rawT;
+        geometry.applyLeafTransmission = apply;
+        machine.setGeometry(geometry);
+        Plan plan;
+        plan.setMachine(machine);
+        plan.setPrescribedDose(60.0);
+        PatientData patient;   // no structure set: statistics are simply omitted
+        return LeafSequencingPipeline::run(weights, f.stf, f.op, plan, patient, f.grid, opts);
+    };
+
+    const auto noValue = runWith(0.0, false);      // a machine with no leakage at all
+    const auto byDefault = runWith(0.018, false);  // physical value present, model declined
+    const auto optedIn = runWith(0.018, true);
+
+    ASSERT_NE(byDefault.deliverableDose, nullptr);
+    ASSERT_EQ(byDefault.deliverableWeights.size(), noValue.deliverableWeights.size());
+    ASSERT_FALSE(byDefault.deliverableWeights.empty());
+    for (size_t i = 0; i < byDefault.deliverableWeights.size(); ++i) {
+        EXPECT_EQ(byDefault.deliverableWeights[i], noValue.deliverableWeights[i])
+            << "bixel " << i << ": declining the model must deliver the plain weights exactly";
+        EXPECT_EQ(byDefault.deliverableDose->data()[i], noValue.deliverableDose->data()[i]) << "bixel " << i;
+    }
+    // The sequence itself is machine-independent here, so only the deliverable dose may differ.
+    EXPECT_EQ(byDefault.totalMU, noValue.totalMU);
+    EXPECT_EQ(byDefault.totalSegments, noValue.totalSegments);
+
+    ASSERT_EQ(optedIn.deliverableWeights.size(), noValue.deliverableWeights.size());
+    int lifted = 0;
+    for (size_t i = 0; i < optedIn.deliverableWeights.size(); ++i) {
+        EXPECT_GE(optedIn.deliverableWeights[i], noValue.deliverableWeights[i]) << "bixel " << i;
+        if (optedIn.deliverableWeights[i] > noValue.deliverableWeights[i]) ++lifted;
+    }
+    EXPECT_GT(lifted, 0) << "an opted-in machine must raise the deliverable weights somewhere";
+    EXPECT_DOUBLE_EQ(optedIn.totalMU, noValue.totalMU);       // MU semantics unchanged by transmission
+    EXPECT_EQ(optedIn.totalSegments, noValue.totalSegments);
 }

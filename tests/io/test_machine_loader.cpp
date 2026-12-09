@@ -209,6 +209,86 @@ TEST_F(MachineLoaderTest, LeafTransmissionNaNLiteralFailsTheLoad) {
     std::filesystem::remove(path);
 }
 
+// The transmission model is OPT-IN: a machine file may carry the physical value without the dose
+// engines applying it. The shipped files keep leaf_transmission = 0.018 (real Varian data) and must
+// report an effective T of 0, so the delivered dose stays the geometric one by default.
+TEST_F(MachineLoaderTest, ShippedMachinesCarryTransmissionButDoNotApplyItByDefault) {
+    for (const char* name : {"Generic", "TrueBeamSTx_6X"}) {
+        SCOPED_TRACE(name);
+        const Machine machine = MachineLoader::load("photons", name, OPTIRAD_DATA_DIR);
+        EXPECT_DOUBLE_EQ(machine.getGeometry().leafTransmission, 0.018)
+            << "the physical value must stay in the file so the feature remains discoverable";
+        EXPECT_FALSE(machine.getGeometry().applyLeafTransmission);
+        EXPECT_DOUBLE_EQ(machine.getGeometry().effectiveLeafTransmission(), 0.0);
+    }
+}
+
+// Opting in with MLC.apply_leaf_transmission restores the physical value verbatim; a machine without
+// the switch (or with it false) is unaffected.
+TEST_F(MachineLoaderTest, ApplyLeafTransmissionSwitchOptsIntoTheModel) {
+    const auto write = [&](const std::string& name, const std::string& switchJson) {
+        const auto path = std::filesystem::temp_directory_path() / ("optirad_test_" + name + ".json");
+        std::ofstream(path) << R"({"meta":{"name":")" << name
+                            << R"(","radiationMode":"photons","SAD":1000.0,"SCD":500.0,)"
+                               R"("machineType":"Generic"},)"
+                               R"("MLC":{"type":"TestMLC","num_leaves":4,"leaf_width_mm":[5.0],)"
+                               R"("num_inner_pairs":2,"leaf_transmission":0.018)"
+                            << switchJson << "}}";
+        return path;
+    };
+
+    const auto on = write("trans_apply_on", R"(,"apply_leaf_transmission":true)");
+    EXPECT_TRUE(MachineLoader::loadFromFile(on.string()).getGeometry().applyLeafTransmission);
+    EXPECT_DOUBLE_EQ(MachineLoader::loadFromFile(on.string()).getGeometry().effectiveLeafTransmission(),
+                     0.018);
+    std::filesystem::remove(on);
+
+    const auto off = write("trans_apply_off", R"(,"apply_leaf_transmission":false)");
+    EXPECT_DOUBLE_EQ(MachineLoader::loadFromFile(off.string()).getGeometry().effectiveLeafTransmission(),
+                     0.0);
+    std::filesystem::remove(off);
+
+    // No switch at all: the default is opt-out.
+    const auto absent = write("trans_apply_absent", "");
+    const Machine machine = MachineLoader::loadFromFile(absent.string());
+    EXPECT_FALSE(machine.getGeometry().applyLeafTransmission);
+    EXPECT_DOUBLE_EQ(machine.getGeometry().leafTransmission, 0.018);
+    EXPECT_DOUBLE_EQ(machine.getGeometry().effectiveLeafTransmission(), 0.0);
+    std::filesystem::remove(absent);
+}
+
+// The switch must be a JSON boolean. nlohmann's get<bool>() would throw a type_error naming neither the
+// file nor the key, so the loader wraps it the way the leaf_transmission range gate does.
+TEST_F(MachineLoaderTest, NonBooleanApplyLeafTransmissionNamesTheFile) {
+    const auto path = std::filesystem::temp_directory_path() / "optirad_test_trans_apply_badtype.json";
+    std::ofstream(path) << R"({"meta":{"name":"BadSwitch","radiationMode":"photons","SAD":1000.0,"SCD":500.0,)"
+                          R"("machineType":"Generic"},)"
+                          R"("MLC":{"type":"TestMLC","num_leaves":4,"leaf_width_mm":[5.0],)"
+                          R"("num_inner_pairs":2,"leaf_transmission":0.018,"apply_leaf_transmission":"yes"}})";
+    try {
+        MachineLoader::loadFromFile(path.string());
+        FAIL() << "expected a throw for apply_leaf_transmission=\"yes\"";
+    } catch (const std::exception& e) {
+        const std::string what = e.what();
+        EXPECT_NE(what.find("apply_leaf_transmission"), std::string::npos) << what;
+        EXPECT_NE(what.find(path.string()), std::string::npos) << what;
+    }
+    std::filesystem::remove(path);
+}
+
+// A machine that opted in but has no leaf_transmission key keeps T = 0 (nothing to apply).
+TEST_F(MachineLoaderTest, ApplySwitchWithoutTransmissionValueIsZero) {
+    const auto path = std::filesystem::temp_directory_path() / "optirad_test_trans_apply_novalue.json";
+    std::ofstream(path) << R"({"meta":{"name":"NoValue","radiationMode":"photons","SAD":1000.0,"SCD":500.0,)"
+                          R"("machineType":"Generic"},)"
+                          R"("MLC":{"type":"TestMLC","num_leaves":4,"leaf_width_mm":[5.0],)"
+                          R"("num_inner_pairs":2,"apply_leaf_transmission":true}})";
+    const Machine machine = MachineLoader::loadFromFile(path.string());
+    EXPECT_TRUE(machine.getGeometry().applyLeafTransmission);
+    EXPECT_DOUBLE_EQ(machine.getGeometry().effectiveLeafTransmission(), 0.0);
+    std::filesystem::remove(path);
+}
+
 TEST_F(MachineLoaderTest, MissingLeafTransmissionMeansZero) {
     const auto path = std::filesystem::temp_directory_path() / "optirad_test_trans_absent.json";
     std::ofstream(path) << R"({"meta":{"name":"Absent","radiationMode":"photons","SAD":1000.0,"SCD":500.0},)"

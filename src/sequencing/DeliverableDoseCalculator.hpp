@@ -24,7 +24,7 @@ struct DeliverableDoseResult {
 /// Converts leaf sequence apertures back into effective bixel weights
 /// and computes the resulting deliverable dose via the matrix-free dose operator.
 /// Like the VMAT path (ApertureFluence), this models primary MLC leaf transmission
-/// (MachineGeometry::leafTransmission); see `compute` for the model. Interleaf leakage and
+/// (MachineGeometry::effectiveLeafTransmission()); see `compute` for the model. Interleaf leakage and
 /// tongue-and-groove shielding are not modelled in either path.
 class DeliverableDoseCalculator {
 public:
@@ -32,7 +32,7 @@ public:
     /// For each beam, determines which bixels are open in each segment,
     /// builds effective weights, and computes dose = A x weights.
     ///
-    /// `leafTransmission` (T = `mlc.leafTransmission`, fraction of the primary fluence passing closed
+    /// `leafTransmission` (T = `mlc.effectiveLeafTransmission()`, fraction of the primary fluence passing closed
     /// leaf material) models MLC transmission. This path reconstructs the open weight from the quantized
     /// fluence (matRad), so no per-bixel open fraction is available; summing the VMAT model over the
     /// beam's segments instead — f is 0 or 1 per segment, mu_j the segment MU — gives
@@ -51,7 +51,8 @@ public:
     ///
     /// `leafTransmission` must be finite and in [0, 1) (validated here; MachineLoader already rejects bad
     /// machine files). It is an explicit argument rather than read from `mlc` — same convention as the
-    /// VMAT path — so the caller states what it validated; pass `mlc.leafTransmission`.
+    /// VMAT path — so the caller states what it validated; pass `mlc.effectiveLeafTransmission()`, which is
+    /// `mlc.leafTransmission` only when the machine sets `MLC.apply_leaf_transmission` (opt-in).
     /// Nothing differentiates this dose (step-and-shoot sequencing is not part of a gradient), so no
     /// (1 - T) gradient term is needed; if a gradient consumer is ever added, it must scale the w_del
     /// term by (1 - T) and the T * MU_beam term by d(T * MU_beam)/d(input).

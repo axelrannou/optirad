@@ -84,7 +84,7 @@ Machine MachineLoader::loadFromFile(const std::string& filePath) {
         std::string jsonDir = fs::path(filePath).parent_path().string();
         loadPhaseSpaceMachine(j, jsonDir, machine);
     } else {
-        loadGenericMachine(j, machine);
+        loadGenericMachine(j, machine, filePath);
     }
 
     // Primary gate for MLC.leaf_transmission: get<double>() accepts NaN/Infinity literals, whose range
@@ -107,7 +107,7 @@ Machine MachineLoader::loadFromFile(const std::string& filePath) {
 // Generic machine loader (traditional "meta"/"data"/"constraints" schema)
 // ---------------------------------------------------------------------------
 
-void MachineLoader::loadGenericMachine(const json& j, Machine& machine) {
+void MachineLoader::loadGenericMachine(const json& j, Machine& machine, const std::string& filePath) {
     // ── Meta ──────────────────────────────────────────────────────────────
     if (j.contains("meta")) {
         const auto& jm = j["meta"];
@@ -246,6 +246,16 @@ void MachineLoader::loadGenericMachine(const json& j, Machine& machine) {
             geom.leafTipRadius = jmlc["leaf_tip_radius_mm"].get<double>();
         if (jmlc.contains("leaf_transmission"))
             geom.leafTransmission = jmlc["leaf_transmission"].get<double>();
+        if (jmlc.contains("apply_leaf_transmission")) {
+            // get<bool>() throws a nlohmann type_error that names neither the file nor the key; report it
+            // the way the leaf_transmission range gate below does, so a malformed machine file is diagnosable.
+            try {
+                geom.applyLeafTransmission = jmlc["apply_leaf_transmission"].get<bool>();
+            } catch (const json::type_error&) {
+                throw std::runtime_error("MachineLoader: MLC.apply_leaf_transmission in " + filePath +
+                    " must be a JSON boolean (true to model MLC.leaf_transmission, false to ignore it)");
+            }
+        }
 
         machine.setGeometry(geom);
 

@@ -228,7 +228,7 @@ ArcSequenceResult ArcSequencer::conformalSeed(const Stf& sectorStf,
         rows.push_back(resampleToLeafPairs(FluenceMap::fromBeamWeights(*sectorStf.getBeam(s), weights, offset[s]),
                                            leafBounds));
     conformalSequence(result, sectors, cpsOfSector, rows, leafBounds, sectorStf, weights, offset, options,
-                      machine.getGeometry().leafTransmission);
+                      machine.getGeometry().effectiveLeafTransmission());
     computeTiming(result, machine.getConstraints());
     return result;
 }

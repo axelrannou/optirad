@@ -162,6 +162,29 @@ TEST(PlanAnalysis, GuiCacheRefreshesWhenLoadedDoseSetChanges) {
     EXPECT_DOUBLE_EQ(state.getOrComputeStats(0, patient, 60).front().conformityIndex, 0.4);
 }
 
+// The GPU dose path stores the fluence images and the convolution kernel in float32, so a physically
+// zeroed region can interpolate to a tiny negative (the reported BODY Min(Gy) = -7.2e-16 artefact).
+// Statistics must never report a negative dose; the other metrics keep the sampled values.
+TEST(PlanAnalysis, NegativeInterpolationFloorIsClampedToZeroInMinDose) {
+    auto full = makeGrid(5);
+    auto patient = makePatient(full);
+    const double eps = -7.23369e-16;
+    auto dose = makeDose(full, {eps, 0.0, 20.0, 40.0, 60.0});
+    auto stats = PlanAnalysis::computeStats(*dose, patient, full, 60);
+    ASSERT_EQ(stats.size(), 1u);
+    EXPECT_DOUBLE_EQ(stats.front().minDose, 0.0);
+    EXPECT_FALSE(std::signbit(stats.front().minDose)) << "min must not print as negative zero";
+    EXPECT_DOUBLE_EQ(stats.front().maxDose, 60.0);
+    // The sampled values themselves are untouched (mean/std keep the raw samples).
+    EXPECT_EQ(stats.front().sortedDoses.front(), eps);
+
+    // A real dose is unaffected by the clamp.
+    auto positive = makeDose(full, {1.0, 2.0, 3.0, 4.0, 5.0});
+    auto positiveStats = PlanAnalysis::computeStats(*positive, patient, full, 60);
+    ASSERT_EQ(positiveStats.size(), 1u);
+    EXPECT_DOUBLE_EQ(positiveStats.front().minDose, 1.0);
+}
+
 TEST(PlanAnalysis, CsvExportsSampleCountAndFullStructureCoverage) {
     auto full = makeGrid(5);
     auto cropped = makeGrid(3, 1);

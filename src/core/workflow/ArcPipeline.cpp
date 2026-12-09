@@ -81,7 +81,8 @@ void refineLeaves(ArcPipelineResult& result, const Plan& plan, const PatientData
                  ", control points=" + std::to_string(result.sequence.controlPoints.size()));
     const MachineConstraints limits = ArcPipeline::deliveryConstraints(plan);
     const auto& mlc = plan.getMachine().getGeometry();
-    const double leafTransmission = mlc.leafTransmission;
+    // 0 unless the machine opted into the transmission model (MLC.apply_leaf_transmission).
+    const double leafTransmission = mlc.effectiveLeafTransmission();
     // NaN comparisons are all false: without the finite check a NaN would silently fall back to the
     // geometric fractions instead of throwing (MachineLoader gates this at load; this is the second line).
     if (!std::isfinite(leafTransmission) || leafTransmission < 0.0 || leafTransmission >= 1.0)
@@ -789,7 +790,7 @@ void runProgressive(ArcPipelineResult& result, const Stf& sectorStf,
             if (objectives.ptrs.empty()) throw std::invalid_argument("ArcPipeline: DAO needs at least one objective");
             logObjectiveConfiguration("ArcPipeline", objectives.ptrs);
             calibrateSeedMu(stage, doseOperator, objectives, config,
-                            plan.getMachine().getGeometry().leafTransmission);
+                            plan.getMachine().getGeometry().effectiveLeafTransmission());
         }
 
         RefineOptions refine;
@@ -945,9 +946,14 @@ void ArcPipeline::computeDeliveredDose(ArcPipelineResult& result,
     engineOptions.requireGpuRayTracing = true;
 
     say("computing delivered dose");
-    const double leafTransmission = plan.getMachine().getGeometry().leafTransmission;
+    const auto& geometry = plan.getMachine().getGeometry();
+    const double leafTransmission = geometry.effectiveLeafTransmission();
+    // All three values: a run log is often the only surviving per-plan record (machine files get edited
+    // afterwards), and "T = 0" alone cannot tell a leak-free machine from one the user opted out of.
     Logger::info("ArcPipeline: delivered dose uses leaf transmission T=" +
-                 std::to_string(leafTransmission) + " (machine '" + plan.getMachine().getName() + "')");
+                 std::to_string(leafTransmission) + " (machine '" + plan.getMachine().getName() +
+                 "', leaf_transmission=" + std::to_string(geometry.leafTransmission) +
+                 ", apply_leaf_transmission=" + (geometry.applyLeafTransmission ? "true" : "false") + ")");
     const std::vector<double> weights = bixelWeights(*result.controlPointStf, result.sequence,
                                                      config.integrateLeafMotion, leafTransmission);
     // Domain-covered fluence model over the external body: the delivered dose is the device-side

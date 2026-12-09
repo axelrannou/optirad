@@ -114,11 +114,42 @@ VMAT plans are always optimized with progressive-resolution DAO, the approach of
 3. **Control points are inserted by interpolation** (`ArcSequencer::resample`: tips linear in the arc angle, MU per degree linear) and the optimization continues. Spacings halve until the plan's control point spacing (e.g. 16, 8, 4, 2 deg). Coarse levels allow large coordinated leaf moves; the finest level (twice the iterations) polishes.
 4. `ArcSequencer::computeTiming` derives gantry speed, dose rate and leaf speed from the machine constraints and reports slowed control points.
 
-**Leaf transmission — both delivery modes model it.** Both paths attenuate the primary fluence through
-closed leaf material with `MachineGeometry::leafTransmission` T (loaded from the machine JSON key
-`MLC.leaf_transmission`, validated finite and in [0, 1) at load by `MachineLoader` and again where it is
-used). A machine JSON without the key (or T = 0) reproduces the pre-transmission results **bitwise** in
-both modes. Interleaf leakage and tongue-and-groove shielding are **not** modelled in either mode.
+<a id="leaf-transmission--opt-in-model-for-both-delivery-modes"></a>
+**Leaf transmission — opt-in model for both delivery modes.** Both paths *can* attenuate the primary
+fluence through closed leaf material with T (loaded from the machine JSON key `MLC.leaf_transmission`,
+validated finite and in [0, 1) at load by `MachineLoader` and again where it is used), but the model is
+**opt-in**: it is applied only when the machine file also sets `"apply_leaf_transmission": true`. The
+engines read `MachineGeometry::effectiveLeafTransmission()`, which returns `leafTransmission` when the
+switch is on and **0 otherwise**, so the physical value can stay in the file as machine data without
+changing any result. The shipped `Generic` and `TrueBeamSTx_6X` files do exactly that — `0.018` with
+the switch off.
+
+The default is opt-out because the model adds a low-dose pedestal everywhere the leaves block the
+beam, and that pedestal is not clinically validated. The evidence is **mixed by delivery style**, and
+the opt-out rests on the heavily-shielded-SRT case:
+
+* **Burdenko-001 (brain SRT, 47.9 % of leaf pairs closed at every control point) — the model on
+  over-models the low-dose floor.** Against the vendor RTDOSE, post-RED measurements on the current
+  tree: default (T = 0) **gamma(3 %/3 mm) = 84.649 %**, integral dose **+13.18 %** versus vendor;
+  opted in (T = 0.018) **54.875 %** and **+23.73 %** — a **−29.8 pp** gamma and **+10.5 pp** integral
+  dose penalty. The GUI DVH of small distant OARs (Lens, Eye) showed +46–50 % mean dose versus vendor,
+  dominated by this pedestal.
+* **JOHN_DOE (control, 9 beams SMLC) — the model on slightly *improves* agreement:** gamma
+  98.498 % with T = 0.018 versus 97.413 % with T = 0, and the integral-dose offset −0.06 % versus
+  −1.37 %. At low shielding the pedestal is small and the leakage term is the physically right
+  correction.
+
+So this is not a settled physics question: a conventional, lightly-shielded plan mildly prefers the
+model on, a heavily-shielded SRT plan strongly prefers it off, and **physics sign-off decides
+per-site**. What was not acceptable as a *shipped default* is a term that enlarges the low-dose bath
+by up to +10 pp of integral dose in the SRT regime with no validation behind it, so a machine must ask
+for it. (Earlier drafts of this document quoted pre-RED-era numbers for the Burdenko pair — 61.92 →
+85.79 % gamma and +22.18 → +11.79 % integral dose; the direction and magnitude are the same, the
+post-RED values above are the validated ones.)
+
+A machine JSON without the key, with the switch off, or with T = 0 reproduces the pre-transmission
+results **bitwise** in both modes. Interleaf leakage and tongue-and-groove shielding are **not**
+modelled in either mode.
 
 *VMAT.* The deliverable open fraction of a bixel with geometric open fraction f in [0, 1] becomes
 `T + f (1 - T)` — a fully closed bixel passes exactly T, a fully open one passes 1, linear in between
@@ -160,9 +191,10 @@ by `T · (MU_beam − w_del)` per bixel, i.e. up to `T · MU_beam` where the bea
 a *relative* increase well above T for low-dose structures.
 
 Measured on JOHN_DOE SMLC (9 beams, 135 segments, 121.1 MU, `--threads 1`) with the machine's
-T = 0.018 versus a copy of the same machine file with `leaf_transmission: 0.0` — the optimizer, the leaf
-sequence and the MU are **identical** in the two runs, so only the deliverable-dose model differs. Two
-independent runs of that comparison agree on: final objective unchanged; deliverable dose max up by
+T = 0.018 and `apply_leaf_transmission: true`, versus the same machine file with the switch off — the
+optimizer, the leaf sequence and the MU are **identical** in the two runs, so only the deliverable-dose
+model differs. Two independent runs of that comparison agree on: final objective unchanged; deliverable
+dose max up by
 about **+1 %**; and across 51 structures **44 mean doses rise, 7 hold, 0 fall** — about +1 % in the PTV
 and up to roughly +5 % mean in the low-dose OARs (Mandibule, ATM, cochlea: 0.1–15 Gy structures, where
 shielding leakage dominates), exactly the expected direction. Several shielded structures also show a

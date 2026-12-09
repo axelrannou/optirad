@@ -393,5 +393,5 @@ add_executable(test_deliverable_dose_transmission
     sequencing/test_deliverable_dose_transmission.cpp
 )
 target_include_directories(test_deliverable_dose_transmission PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_deliverable_dose_transmission PRIVATE optirad_sequencing GTest::gtest GTest::gtest_main)
+target_link_libraries(test_deliverable_dose_transmission PRIVATE optirad_sequencing optirad_workflow GTest::gtest GTest::gtest_main)
 add_test(NAME DeliverableDoseTransmissionTest COMMAND test_deliverable_dose_transmission)

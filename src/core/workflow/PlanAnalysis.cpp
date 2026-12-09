@@ -144,7 +144,10 @@ std::vector<StructureDoseStats> PlanAnalysis::computeStats(
         stats.sortedDoses = doseValues;
 
         // Basic stats
-        stats.minDose = doseValues.front();
+        // The GPU dose path stores fluence images and the FFT kernel in float32, so a physically
+        // zeroed region can come back as a tiny negative (e.g. -7e-16 Gy) after interpolation.
+        // Dose cannot be negative: report min as 0 there (std::max also normalises -0.0 to +0.0).
+        stats.minDose = std::max(0.0, doseValues.front());
         stats.maxDose = doseValues.back();
         stats.meanDose = std::accumulate(doseValues.begin(), doseValues.end(), 0.0) / doseValues.size();
 

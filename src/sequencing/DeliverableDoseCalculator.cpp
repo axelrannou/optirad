@@ -21,10 +21,13 @@ DeliverableDoseResult DeliverableDoseCalculator::compute(
     if (!std::isfinite(leafTransmission) || leafTransmission < 0.0 || leafTransmission >= 1.0)
         throw std::invalid_argument("DeliverableDoseCalculator: leaf transmission must be finite and in [0, 1), got " +
                                     std::to_string(leafTransmission));
-    // Logged unconditionally, as the VMAT path does: "T = 0" in the log is useful provenance for a plan
-    // whose deliverable dose ignored transmission.
+    // Logged unconditionally, as the VMAT path does. All three values go in the line because a run log is
+    // often the only surviving per-plan record (machine files get edited afterwards): "T = 0" alone cannot
+    // distinguish a machine with no leakage from one whose 1.8 % the user chose not to model.
     Logger::info("DeliverableDoseCalculator: SMLC deliverable dose uses leaf transmission T=" +
-                 std::to_string(leafTransmission) + " (machine leaf_transmission)");
+                 std::to_string(leafTransmission) + " (machine leaf_transmission=" +
+                 std::to_string(mlc.leafTransmission) +
+                 ", apply_leaf_transmission=" + (mlc.applyLeafTransmission ? "true" : "false") + ")");
 
     DeliverableDoseResult result;
     size_t totalBixels = doseOp.getNumBixels();

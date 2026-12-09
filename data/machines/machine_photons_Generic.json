@@ -546150,6 +546150,7 @@
     "leaf_position_resolution_mm": 0.5,
     "tongue_and_groove_width_mm": 0.4,
     "leaf_tip_radius_mm": 80.0,
-    "leaf_transmission": 0.018
+    "leaf_transmission": 0.018,
+    "apply_leaf_transmission": false
   }
 }

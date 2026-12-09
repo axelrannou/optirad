@@ -416,6 +416,13 @@ class PlanAnalysis {
 };
 ```
 
+> **`minDose` is clamped at 0.** The CUDA dose path stores the fluence images and the sampled kernel
+> in `float32`, so a physically zeroed region can come back as a tiny negative (a few parts in 10¹⁶
+> Gy) after trilinear interpolation. Dose cannot be negative, so `computeStats` reports
+> `minDose = max(0, min sampled)`; the raw samples stay in `sortedDoses` and every other metric
+> (`maxDose`, `meanDose`, `stdDose`, Dx%, VxGy) uses them unmodified. Without the clamp the GUI
+> DoseStats CSV exported e.g. `Min(Gy) = -7.23369e-16` for BODY.
+
 #### Quality Indices
 
 | Metric | Definition | Description |

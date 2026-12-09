@@ -7,7 +7,8 @@
 namespace optirad {
 
 /// Converts an MLC aperture into per-bixel open fractions for a beam's ray grid.
-/// Contract: every `leafTransmission` argument must be finite and in [0, 1) (MachineGeometry::leafTransmission).
+/// Contract: every `leafTransmission` argument must be finite and in [0, 1)
+/// (MachineGeometry::effectiveLeafTransmission(), i.e. 0 unless the machine opted into the model).
 /// The methods do not validate it per call (hot loop); MachineLoader rejects bad machine files at load and
 /// ArcPipeline re-checks before use.
 class ApertureFluence {
@@ -15,7 +16,7 @@ public:
     /// Fraction of each ray's bixel (bixel width square, BEV x/z) that is open under `aperture`.
     /// bankA/bankB hold the left/right leaf tips per leaf pair; leafPairBoundariesZ has one more entry
     /// than there are leaf pairs. Result is indexed like the beam's rays.
-    /// `leafTransmission` (fraction of primary fluence through closed leaf material, MachineGeometry::leafTransmission)
+    /// `leafTransmission` (fraction of primary fluence through closed leaf material, MachineGeometry::effectiveLeafTransmission())
     /// turns the geometric open fraction f into the effective one T + f * (1 - T): a fully closed bixel still
     /// passes T and a fully open one passes 1. T = 0 reproduces the geometric fractions bitwise.
     /// Interleaf leakage and tongue-and-groove shielding are not modelled.
