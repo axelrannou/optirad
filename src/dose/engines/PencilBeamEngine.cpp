@@ -49,6 +49,7 @@ void PencilBeamEngine::initDoseCalc(const Plan& plan, const Grid& doseGrid) {
     m_beamModel.primaryFluence = data.primaryFluence;
     m_beamModel.extraAttenuation = data.extraAttenuation;
     m_beamModel.extraAttenuationRefDepth = data.extraAttenuationRefDepth;
+    m_beamModel.outputCGyPerMU = data.outputCGyPerMU;
 
     // Store full kernel extent (for convolution grid)
     if (!m_kernelPos.empty()) {
@@ -526,7 +527,11 @@ DoseMatrix PencilBeamEngine::calculateDoseDirect(
             const size_t column = thisBeamStart + rayBixelOff[ray];
             if (column < weights.size()) {
                 const Vec3 pos = beam->getRay(ray)->getRayPosBev();
-                beamWeights[ray] = weights[column] * m_beamModel.relativeFluence(std::hypot(pos[0], pos[2]));
+                // Absolute MU calibration (see buildFluenceModel): applied to the per-ray weights so the
+                // direct-deposition kernels stay unit-normalized physics. Left-to-right association keeps
+                // the default factor of 1.0 bit-exact.
+                beamWeights[ray] = weights[column] * m_beamModel.relativeFluence(std::hypot(pos[0], pos[2])) *
+                                   m_beamModel.outputCGyPerMU;
             }
         }
         gpuDose->accumulate(*beam, beamData.voxelIndices, beamData.bevCoords, beamData.radDepths,
@@ -735,13 +740,18 @@ FluenceDoseModel PencilBeamEngine::buildFluenceModel(
                         rec.fz = static_cast<float>(fz);
                         const double invSq = (m_SAD * m_SAD) / (geoDist * geoDist);
                         const double depthCorr = m_beamModel.depthDoseCorrection(radDepth);
+                        // Absolute MU calibration: the machine output factor is folded into the per-voxel
+                        // depth-dose factors, which every consumer of the records multiplies by fluence (CPU
+                        // gather, CUDA gather and adjoint), so dose and gradients scale together. Multiplying
+                        // by exactly 1.0 is bit-exact, so the default leaves record bytes and hashes unchanged.
                         for (int k = 0; k < 3; ++k) {
                             const double beta = m_betas[static_cast<size_t>(k)];
                             const double denom = beta - m_mu;
                             const double depthDose = std::abs(denom) > 1e-12
                                 ? (beta / denom) * (std::exp(-m_mu * radDepth) - std::exp(-beta * radDepth))
                                 : m_mu * radDepth * std::exp(-m_mu * radDepth);
-                            rec.d[k] = static_cast<float>(depthDose * invSq * depthCorr);
+                            rec.d[k] = static_cast<float>(depthDose * invSq * depthCorr *
+                                                          m_beamModel.outputCGyPerMU);
                         }
                         records.push_back(rec);
                     }

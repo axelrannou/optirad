@@ -2,8 +2,11 @@
 #include "io/DicomExporter.hpp"
 #include "io/DicomImporter.hpp"
 #include "io/MachineLoader.hpp"
+#include "core/workflow/ArcPipeline.hpp"
 #include "core/workflow/ImportedPlanConverter.hpp"
+#include "core/workflow/PlanBuilder.hpp"
 #include "core/Beam.hpp"
+#include "core/ImportedPlan.hpp"
 #include "core/Plan.hpp"
 #include "core/PatientData.hpp"
 #include "core/Stf.hpp"
@@ -15,6 +18,7 @@
 #endif
 
 #include <filesystem>
+#include <iostream>
 
 namespace optirad::tests {
 
@@ -262,6 +266,113 @@ TEST(RTPlanImportTest, ContextCarriesCtPatientPosition) {
     // A context built without an import keeps the same default, so an export
     // never writes an empty position.
     EXPECT_EQ(DicomContext{}.patientPosition, "HFS");
+}
+
+// ============================================================================
+// Arc-asymmetry guard: delivered dose per MU must follow the DICOM fluence ratio
+// ============================================================================
+
+// Regression guard for the arc-reconstruction geometry, motivated by the "arc1 defect" audit: the
+// vendor plan of Burdenko-001 delivers a different dose on each arc because the two arcs sample
+// different central-axis fluence, and every test written before the audit was blind to an error
+// there (a uniform scale cancels out of every relative check). The audit compared the arc1/arc0
+// isocenter DOSE ratio of the isolated arcs (each delivered with its own imported MU) against the
+// ratio of the per-control-point central-bixel fluence integrals read from the DICOM RT Plan:
+// DICOM 1.44351 vs OptiRad 1.44029 (-0.23 %), measured on the audit's dose model — machine
+// TrueBeamSTx_6X with the leaf-transmission floor applied (the audit predates the
+// apply_leaf_transmission opt-in), bixelWidth 3.0 mm, 2.5 mm dose grid, integrated leaf motion.
+// This test reproduces that configuration (opting into the transmission explicitly) so the
+// established constants stay meaningful. The band is a single +/-1 % assertion around the DICOM value
+// (see kDicomFluenceRatio below for its convention and provenance): wide enough for interpolation and
+// leaf-motion modelling, narrow enough that a swapped or mis-scaled arc reconstruction (which moved the
+// ratio by tens of percent) cannot pass.
+TEST(RTPlanImportTest, ArcRatioAtIsocenterMatchesDicomFluenceRatio) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (computeSequenceDose runs the matrix-free path)";
+#endif
+    const std::filesystem::path dir = std::filesystem::path(OPTIRAD_DATA_DIR) / "dicom" / "Burdenko-001";
+    if (!std::filesystem::exists(dir)) GTEST_SKIP() << "Burdenko-001 test data not available";
+
+    DicomImporter importer;
+    std::shared_ptr<PatientData> patient = importer.importAll(dir.string());
+    ASSERT_NE(patient, nullptr);
+    const ImportedPlan* imported = patient->getImportedPlan();
+    ASSERT_NE(imported, nullptr);
+
+    PlanConfig config;
+    ImportedPlanConverter::applyToPlanConfig(*imported, config);  // TrueBeamSTx_6X, bixelWidth 3.0
+    auto plan = PlanBuilder::build(config, patient).plan;
+    ASSERT_NE(plan, nullptr);
+
+    // Reproduce the audit's dose model: the shipped file carries leaf_transmission = 0.018 but the
+    // opt-in switch is off by default, so enable it on the plan's machine copy.
+    Machine machine = plan->getMachine();
+    MachineGeometry geometry = machine.getGeometry();
+    geometry.applyLeafTransmission = true;
+    machine.setGeometry(geometry);
+    plan->setMachine(machine);
+    ASSERT_DOUBLE_EQ(plan->getMachine().getGeometry().effectiveLeafTransmission(), 0.018);
+
+    ArcSequenceResult full = ImportedPlanConverter::toArcSequence(*imported, *plan);
+    ASSERT_GE(full.controlPoints.size(), 2u);
+
+    // Split the reconstructed sequence back into its arcs. The bound check is part of the guard: this
+    // imported plan is two-arc, so an arcIndex outside [0, 2) means the reconstruction mislabelled or
+    // left an arc unset, which is exactly the defect class being detected. Indexing a size_t into a
+    // 2-element array would be silent memory corruption instead of a clean failure.
+    ArcSequenceResult arc[2];
+    for (const auto& cp : full.controlPoints) {
+        ASSERT_LT(cp.geometry.arcIndex, 2u) << "arc reconstruction produced an arc index outside [0, 2)";
+        arc[cp.geometry.arcIndex].controlPoints.push_back(cp);
+    }
+    ASSERT_FALSE(arc[0].controlPoints.empty());
+    ASSERT_FALSE(arc[1].controlPoints.empty());
+
+    auto isoDose = [&](ArcSequenceResult sequence, double& result) {
+        double mu = 0.0;
+        for (const auto& cp : sequence.controlPoints) mu += cp.mu;
+        ASSERT_GT(mu, 0.0);
+        sequence.totalMU = mu;
+        auto grid = std::make_unique<Grid>(
+            Grid::createDoseGrid(patient->getGrid(), std::array<double, 3>{2.5, 2.5, 2.5}));
+        ArcOptimizationConfig cfg;
+        cfg.base.targetDose = plan->getPrescribedDose();
+        const ArcPipelineResult out =
+            ArcPipeline::computeSequenceDose(std::move(sequence), *plan, *patient, *grid, cfg);
+        const auto& iso = plan->getStfProperties().isoCenters;
+        ASSERT_FALSE(iso.empty());
+        const Vec3 v = grid->patientToVoxel(iso.front());
+        result = out.dose->interpolateAt(v[0], v[1], v[2]);
+    };
+
+    double isoArc0 = 0.0, isoArc1 = 0.0;
+    isoDose(arc[0], isoArc0);
+    isoDose(arc[1], isoArc1);
+    ASSERT_GT(isoArc0, 0.0);
+    ASSERT_GT(isoArc1, 0.0);
+
+    const double ratio = isoArc1 / isoArc0;
+    // Provenance of kDicomFluenceRatio (audit round "/tmp/arc1", 2026-12; the scratch paths are gone, the
+    // quantities are not):
+    //   kDicomFluenceRatio = 1.44351 — the reference. The MU-weighted ratio of the per-control-point
+    //     central-bixel fluence integrals of the two arcs, read straight from the DICOM RTPLAN. The audit
+    //     probe reproduced it to 1.443509. Integration convention matters: right-endpoint gives 1.454811,
+    //     trapezoidal 1.449405, left-endpoint 1.444028, so a future correction must state which convention
+    //     it uses rather than silently re-derive a nearby number.
+    //   OptiRad's iso DOSE ratio (arc1/arc0, each arc delivered with its own imported MU) was 1.44029 on
+    //     the audit's dose model, i.e. -0.23 % against the reference; the audit's per-arc iso doses were
+    //     43.368563 and 30.111011 Gy. The iso DOSE-per-MU ratio (each arc normalized by its own MU) was
+    //     1.37269 — a different quantity, easily confused with the first.
+    // The band is a single assertion: +/-1 % around the reference, i.e. [1.42907, 1.45795]. It admits every
+    // integration convention above (widest, right-endpoint, is +0.78 %) and interpolation/leaf-motion noise,
+    // while a swapped or mis-scaled arc reconstruction — which moved the ratio by tens of percent — still
+    // fails, as does a +5 % arc1 error.
+    const double kDicomFluenceRatio = 1.44351;
+    RecordProperty("arc_ratio_at_isocenter", ratio);
+    RecordProperty("dicom_central_bixel_fluence_ratio", kDicomFluenceRatio);
+    EXPECT_NEAR(ratio, kDicomFluenceRatio, 0.01 * kDicomFluenceRatio)
+        << "arc1/arc0 isocenter dose ratio drifted from the DICOM central-bixel fluence ratio: the arc "
+        << "reconstruction lost or gained arc1 fluence relative to arc0";
 }
 
 } // namespace optirad::tests

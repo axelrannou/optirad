@@ -72,9 +72,15 @@ public:
         const IDoseOperator& doseOp,
         const MachineGeometry& mlc,
         const Grid& doseGrid,
-        double leafTransmission = 0.0);   // MachineGeometry::leafTransmission
+        double leafTransmission = 0.0,   // MachineGeometry::leafTransmission
+        double outputCGyPerMU = 1.0);    // MachineData::outputCGyPerMU, logged only
 };
 ```
+
+`outputCGyPerMU` is reported in the provenance log line and never applied here: the absolute MU
+calibration is materialized inside the dose engine (`doseOp`), so applying it in the calculator too
+would double-count it. It is an explicit argument — same convention as `leafTransmission` — so the
+caller states what it validated and the run log records the factor in force.
 
 This allows comparison between:
 
@@ -218,7 +224,7 @@ deliver; the transmission floor is added to the deliverable **dose**, not to the
 delivers the same monitor units whether or not the leaves leak. Reported MU, delivery time and the
 exported RT Plan are therefore identical with and without a nonzero T.
 
-**MU units.** Control point `mu` is a bixel weight for the whole course (the objectives are in total course dose). The machine's dose-rate limits (MU/s per fraction) are converted with the matRad calibration of the photon base data, 1 weight unit per fraction = 100 MU × (SAD / 1000 mm)², i.e. `Plan::machineMuPerWeight()` (also `ArcPipeline::machineMuPerWeight(plan)`) = 100 (SAD/1 m)² / fractions (3.33 for 30 fractions at SAD 1000 mm), and `ArcPipeline::deliveryConstraints(plan)` holds the converted limits used by the DAO bounds and the timing. The pipeline logs the total as approximate machine MU per fraction. The upper MU bound of a control point lets the gantry slow down (to the machine minimum gantry speed, or 1/10 of the maximum when the minimum is 0); leaf travel limits keep the full-speed time.
+**MU units.** Control point `mu` is a bixel weight for the whole course (the objectives are in total course dose). The machine's dose-rate limits (MU/s per fraction) are converted with the matRad calibration of the photon base data, 1 weight unit per fraction = 100 MU × (SAD / 1000 mm)², i.e. `Plan::machineMuPerWeight()` (also `ArcPipeline::machineMuPerWeight(plan)`) = 100 (SAD/1 m)² / fractions (3.33 for 30 fractions at SAD 1000 mm), and `ArcPipeline::deliveryConstraints(plan)` holds the converted limits used by the DAO bounds and the timing. The pipeline logs the total as approximate machine MU per fraction. The upper MU bound of a control point lets the gantry slow down (to the machine minimum gantry speed, or 1/10 of the maximum when the minimum is 0); leaf travel limits keep the full-speed time. The absolute output calibration `data.output_cGy_per_MU` (`docs/io.md`) does **not** enter this conversion: it scales the Gy the dose engine produces from these weights (`docs/dose.md#absolute-mu-calibration`), while weights, reported MU, timing and exported meterset values stay machine MU.
 
 The L-BFGS direction is computed on the projected gradient (variables on an active bound are excluded), and each resolution stops at its iteration budget or when the best cost improves less than 0.1 % over 40 accepted steps.
 

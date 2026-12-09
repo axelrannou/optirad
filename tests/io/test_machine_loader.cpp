@@ -299,6 +299,172 @@ TEST_F(MachineLoaderTest, MissingLeafTransmissionMeansZero) {
 }
 
 // ============================================================================
+// data.output_cGy_per_MU: absolute machine output calibration (default 1.0)
+// ============================================================================
+
+namespace {
+
+// Minimal generic machine file whose only interesting key is data.output_cGy_per_MU.
+std::string writeOutputMachine(const std::string& name, const std::string& outputJson) {
+    const auto path = std::filesystem::temp_directory_path() / ("optirad_test_" + name + ".json");
+    std::ofstream file(path);
+    file << R"({"meta":{"name":")" << name << R"(","radiationMode":"photons","SAD":1000.0,"SCD":500.0,)"
+            R"("machineType":"Generic"},"data":{"energy":6.0)"
+         << (outputJson.empty() ? "" : R"(,"output_cGy_per_MU":)" + outputJson) << "}}";
+    file.close();
+    return path.string();
+}
+
+} // namespace
+
+// Absent key = 1.0: the unit-integral kernels already model a beam commissioned to 1 cGy/MU, and every
+// shipped machine file omits the key.
+TEST_F(MachineLoaderTest, OutputCalibrationDefaultsToOne) {
+    const auto path = writeOutputMachine("out_absent", "");
+    Machine machine = MachineLoader::loadFromFile(path);
+    EXPECT_DOUBLE_EQ(machine.getData().outputCGyPerMU, 1.0);
+    std::filesystem::remove(path);
+
+    for (const char* name : {"Generic", "TrueBeamSTx_6X"}) {
+        SCOPED_TRACE(name);
+        EXPECT_DOUBLE_EQ(MachineLoader::load("photons", name, OPTIRAD_DATA_DIR).getData().outputCGyPerMU,
+                         1.0)
+            << "shipped machine files must stay at the uncalibrated convention";
+    }
+}
+
+TEST_F(MachineLoaderTest, OutputCalibrationParsesValidValue) {
+    const auto path = writeOutputMachine("out_ok", "0.876");
+    Machine machine = MachineLoader::loadFromFile(path);
+    EXPECT_DOUBLE_EQ(machine.getData().outputCGyPerMU, 0.876);
+    std::filesystem::remove(path);
+
+    // Range endpoints are inclusive.
+    const auto lo = writeOutputMachine("out_lo", "0.5");
+    EXPECT_DOUBLE_EQ(MachineLoader::loadFromFile(lo).getData().outputCGyPerMU, 0.5);
+    std::filesystem::remove(lo);
+    const auto hi = writeOutputMachine("out_hi", "2.0");
+    EXPECT_DOUBLE_EQ(MachineLoader::loadFromFile(hi).getData().outputCGyPerMU, 2.0);
+    std::filesystem::remove(hi);
+}
+
+// Zero, negatives and out-of-range values would scale every dose the wrong way; the message must name
+// the file and the key so a bad machine file is diagnosable.
+TEST_F(MachineLoaderTest, OutputCalibrationRejectsOutOfRangeWithFileName) {
+    for (const char* bad : {"0.0", "-0.876", "0.4999", "2.0001", "10.0", "0.0876"}) {
+        SCOPED_TRACE(bad);
+        const auto path = writeOutputMachine("out_bad", bad);
+        try {
+            MachineLoader::loadFromFile(path);
+            FAIL() << "expected a throw for output_cGy_per_MU=" << bad;
+        } catch (const std::exception& e) {
+            const std::string what = e.what();
+            EXPECT_NE(what.find("output_cGy_per_MU"), std::string::npos) << what;
+            EXPECT_NE(what.find(path), std::string::npos) << what;
+        }
+        std::filesystem::remove(path);
+    }
+}
+
+// Strict JSON rejects NaN/Infinity literals at parse time; the load must still fail with the file name.
+TEST_F(MachineLoaderTest, OutputCalibrationNaNLiteralFailsTheLoad) {
+    const auto path = writeOutputMachine("out_nan", "NaN");
+    EXPECT_THROW(MachineLoader::loadFromFile(path), std::runtime_error);
+    std::filesystem::remove(path);
+}
+
+// nlohmann's get<double>() on a string throws a type_error naming neither the file nor the key, so the
+// loader wraps it the way the leaf_transmission gates do.
+TEST_F(MachineLoaderTest, NonNumericOutputCalibrationNamesTheFile) {
+    const auto path = std::filesystem::temp_directory_path() / "optirad_test_out_badtype.json";
+    std::ofstream(path) << R"({"meta":{"name":"BadOutput","radiationMode":"photons","SAD":1000.0,"SCD":500.0,)"
+                          R"("machineType":"Generic"},"data":{"energy":6.0,"output_cGy_per_MU":"0.876"}})";
+    try {
+        MachineLoader::loadFromFile(path.string());
+        FAIL() << "expected a throw for output_cGy_per_MU=\"0.876\"";
+    } catch (const std::exception& e) {
+        const std::string what = e.what();
+        EXPECT_NE(what.find("output_cGy_per_MU"), std::string::npos) << what;
+        EXPECT_NE(what.find(path.string()), std::string::npos) << what;
+    }
+    std::filesystem::remove(path);
+}
+
+// The phase-space schema carries the key next to the other beam properties, under "machine".
+TEST_F(MachineLoaderTest, PhaseSpaceSchemaParsesOutputCalibration) {
+    const auto dir = std::filesystem::temp_directory_path() / "optirad_test_phsp_out";
+    std::filesystem::create_directories(dir);
+    const auto path = dir / "ps_out.json";
+    std::ofstream(path) << R"({"machine":{"name":"PSOut","type":"photon",)"
+                          R"("source_to_isocenter_distance_cm":100.0,"output_cGy_per_MU":0.9}})";
+    const Machine machine = MachineLoader::loadFromFile(path.string());
+    EXPECT_DOUBLE_EQ(machine.getData().outputCGyPerMU, 0.9);
+    std::filesystem::remove(path);
+
+    const auto bad = dir / "ps_bad.json";
+    {
+        std::ofstream os(bad);
+        os << R"({"machine":{"name":"PSBad","type":"photon",)"
+              R"("source_to_isocenter_distance_cm":100.0,"output_cGy_per_MU":2.5}})";
+    }
+    try {
+        MachineLoader::loadFromFile(bad.string());
+        FAIL() << "expected a throw for output_cGy_per_MU=2.5";
+    } catch (const std::exception& e) {
+        EXPECT_NE(std::string(e.what()).find("output_cGy_per_MU"), std::string::npos) << e.what();
+    }
+    std::filesystem::remove(bad);
+    std::filesystem::remove(dir);
+}
+
+// A derived beam model must keep the parent's calibration when it does not restate the key. Both schema
+// branches update MachineData by reading the inherited value first (never fresh-constructing it), so this
+// holds today by construction; the test exists because a refactor to a fresh MachineData in the "inherits"
+// path would silently drop a commissioned output factor and scale every dose of the derived beam wrong.
+TEST_F(MachineLoaderTest, OutputCalibrationIsInheritedFromParentMachine) {
+    const auto dir = std::filesystem::temp_directory_path() / "optirad_test_inherit_out";
+    std::filesystem::create_directories(dir);
+
+    // Parent: a generic machine carrying the calibration. Named per the loader's inheritance convention,
+    // machine_<radiationMode>_<inherits>.json, resolved next to the child file.
+    {
+        std::ofstream parent(dir / "machine_photons_CalParent.json");
+        parent << R"({"meta":{"name":"CalParent","radiationMode":"photons","SAD":1000.0,"SCD":500.0,)"
+                  R"("machineType":"Generic"},"data":{"energy":6.0,"output_cGy_per_MU":0.876}})";
+    }
+    // Child: inherits and overrides nothing about the output.
+    {
+        std::ofstream child(dir / "machine_photons_CalChild.json");
+        child << R"({"meta":{"name":"CalChild","radiationMode":"photons","SAD":1000.0,"SCD":500.0,)"
+                  R"("machineType":"Generic"},"inherits":"CalParent","data":{"energy":10.0}})";
+    }
+
+    const Machine parent = MachineLoader::loadFromFile((dir / "machine_photons_CalParent.json").string());
+    const Machine child = MachineLoader::loadFromFile((dir / "machine_photons_CalChild.json").string());
+    ASSERT_DOUBLE_EQ(parent.getData().outputCGyPerMU, 0.876);
+    EXPECT_DOUBLE_EQ(child.getData().outputCGyPerMU, 0.876)
+        << "a child machine that omits output_cGy_per_MU must keep the parent's commissioned value";
+    EXPECT_DOUBLE_EQ(child.getData().energy, 10.0) << "sanity: the child's own keys still apply";
+
+    // And a child that does restate the key wins over the parent.
+    {
+        std::ofstream override(dir / "machine_photons_CalOverride.json");
+        override << R"({"meta":{"name":"CalOverride","radiationMode":"photons","SAD":1000.0,"SCD":500.0,)"
+                    R"("machineType":"Generic"},"inherits":"CalParent","data":{"energy":6.0,)"
+                    R"("output_cGy_per_MU":1.2}})";
+    }
+    EXPECT_DOUBLE_EQ(
+        MachineLoader::loadFromFile((dir / "machine_photons_CalOverride.json").string())
+            .getData().outputCGyPerMU,
+        1.2);
+
+    std::filesystem::remove(dir / "machine_photons_CalParent.json");
+    std::filesystem::remove(dir / "machine_photons_CalChild.json");
+    std::filesystem::remove(dir / "machine_photons_CalOverride.json");
+    std::filesystem::remove(dir);
+}
+
+// ============================================================================
 // Convenience overload (uses compiled-in data dir)
 // ============================================================================
 

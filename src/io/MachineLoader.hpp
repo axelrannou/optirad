@@ -34,10 +34,12 @@ public:
                         const std::string& machineName);
 
 private:
-    /// Load a machine from a "machine" JSON schema (phase-space / folder layout)
+    /// Load a machine from a "machine" JSON schema (phase-space / folder layout).
+    /// `filePath` is only used to name the file in load errors.
     static void loadPhaseSpaceMachine(const nlohmann::json& j,
                                        const std::string& jsonDir,
-                                       Machine& machine);
+                                       Machine& machine,
+                                       const std::string& filePath);
 
     /// Load a machine from the traditional "meta"/"data"/"constraints" schema.
     /// `filePath` is only used to name the file in load errors.

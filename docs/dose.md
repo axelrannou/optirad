@@ -120,7 +120,29 @@ Where the three kernel components are:
 | `primaryFluence` | `MachineData` | Off-axis fluence profile |
 | `kernel[].kernelN` | `MachineData` | Depth-dependent kernel profiles |
 | `penumbraFWHMatIso` | `MachineData` | Penumbra full width at half max |
+| `outputCGyPerMU` | `MachineData` | Absolute machine output calibration (default 1.0) |
 | `SAD`, `SCD` | `MachineMeta` | Source distances |
+
+#### Absolute MU calibration
+
+`MachineData::outputCGyPerMU` (machine JSON `data.output_cGy_per_MU`, see `docs/io.md`) is the only
+absolute output term in the dose path. The kernels are unit-normalized physics and the weight→MU
+convention (`Plan::machineMuPerWeight()`, 1 weight unit per fraction = 100 MU at SAD = 1000 mm) fixes
+1 MU = 1 cGy at reference, so a beam commissioned to a different output needs this factor. The engine
+applies it where Gy-per-MU is materialized, never inside the kernel model:
+
+* `buildFluenceModel()` folds it into the per-voxel depth-dose factors `rec.d[k]` of the voxel
+  records, so the CPU gather, the CUDA gather and the CUDA adjoint (which all multiply `d[k]` by the
+  sampled fluence) scale dose **and** bixel gradients together — the DAO objectives, which run through
+  the same operator, see the corrected absolute dose.
+* `calculateDoseDirect()` multiplies the per-ray weights by it before handing them to
+  `CudaDirectDose::accumulate`, so the direct-deposition path matches.
+
+Both multiplications are by exactly 1.0 for every shipped machine (IEEE `x * 1.0 == x` and
+`x * 1.0f == x` are bit-exact), which is what keeps the golden PDD anchors and the fluence-model
+`recordHash()` fingerprints unchanged. A non-default factor changes `rec.d` and therefore the record
+bytes — the hash is expected to move. Reported MU, delivery timing and exported DICOM meterset values
+are machine MU and are **not** scaled: the calibration is a dose property, not an MU property.
 
 ### DoseEngineFactory
 

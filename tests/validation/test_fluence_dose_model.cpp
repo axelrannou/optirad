@@ -199,6 +199,95 @@ TEST(FluenceDoseModelTest, MatchesTheDirectDose) {
     }
 }
 
+// The absolute MU calibration (MachineData::outputCGyPerMU) is a single scale on the Gy the engine
+// produces, so every dose path must scale by that factor and nothing else may change. The matrix-free
+// records store it inside the per-voxel depth-dose values, which are single precision, so the ratio is
+// exact up to the float rounding of those stored factors (~1e-7); the direct path applies it to the
+// double per-ray weights and only sees double rounding. The default 1.0 is bit-exact at every step
+// (IEEE x * 1.0 == x, x * 1.0f == x), which is what keeps the golden PDD anchors and recordHash values
+// unchanged for every shipped machine.
+TEST(MachineOutputCalibration, DoseScalesByTheFactorOnEveryPath) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (the matrix-free model requires CUDA)";
+#endif
+    const double k = 0.876;  // the audit's inferred output of Burdenko's 2004 6 MV SRS beam
+    ModelFixture f;
+
+    auto runWith = [&](double factor, bool direct) {
+        Machine machine = f.built.plan->getMachine();
+        MachineData data = machine.getData();
+        data.outputCGyPerMU = factor;
+        machine.setData(data);
+        f.built.plan->setMachine(machine);
+        if (direct) {
+            const auto d = f.engine.calculateDoseDirect(*f.built.plan, *f.built.stf, *f.patient,
+                                                        *f.grid, f.weights);
+            return std::vector<double>(d.data(), d.data() + d.size());
+        }
+        const auto model = f.engine.buildFluenceModel(*f.built.plan, *f.built.stf, *f.patient,
+                                                      *f.grid);
+        return model.computeDose(f.images(model));
+    };
+
+    for (const bool direct : {false, true}) {
+        SCOPED_TRACE(direct ? "direct deposition" : "matrix-free gather");
+        const auto base = runWith(1.0, direct);
+        const auto scaled = runWith(k, direct);
+        ASSERT_EQ(scaled.size(), base.size());
+        const double maxBase = *std::max_element(base.begin(), base.end());
+        ASSERT_GT(maxBase, 0.0);
+        // Relative check where the dose is significant; the matrix-free gather also has negative
+        // near-zero FFT-ringing voxels, checked absolutely against the peak instead.
+        const double relTol = direct ? 1e-12 : 1e-6;
+        size_t significant = 0;
+        for (size_t v = 0; v < base.size(); ++v) {
+            if (std::abs(base[v]) > 1e-9 * maxBase) {
+                ++significant;
+                EXPECT_NEAR(scaled[v], k * base[v], relTol * std::abs(k * base[v])) << "voxel " << v;
+            } else {
+                EXPECT_NEAR(scaled[v], k * base[v], 1e-9 * k * maxBase) << "voxel " << v;
+            }
+        }
+        EXPECT_GT(significant, 1000u) << "the fixture must actually deposit dose";
+    }
+}
+
+// The gradient (adjoint) consumes the same records, so the A^T A part of the objective gradient — the
+// adjoint applied to the model's own dose — must scale by k squared (dose by k, adjoint by k). The full
+// objective gradient is k^2 A^T A w - k A^T R, so the residual term scales by k, not k^2; this test checks
+// the A^T A part, which is what the engine's own dose/adjoint pair produces. Without it a non-1.0 machine
+// would converge to the wrong fluence.
+TEST(MachineOutputCalibration, BixelGradientScalesByTheFactor) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (the matrix-free model requires CUDA)";
+#endif
+    const double k = 0.876;
+    ModelFixture f;
+
+    auto runWith = [&](double factor) {
+        Machine machine = f.built.plan->getMachine();
+        MachineData data = machine.getData();
+        data.outputCGyPerMU = factor;
+        machine.setData(data);
+        f.built.plan->setMachine(machine);
+        auto model = std::make_shared<FluenceDoseModel>(f.engine.buildFluenceModel(
+            *f.built.plan, *f.built.stf, *f.patient, *f.grid));
+        FluenceDoseOperator op(model, f.built.stf, FluenceDoseOperator::RequireCuda::No);
+        const auto dose = op.computeDose(f.weights);
+        std::vector<double> gradient(f.weights.size(), 0.0);
+        op.accumulateTransposeProduct(dose, gradient);  // A^T (A w)
+        return gradient;
+    };
+
+    const auto base = runWith(1.0);
+    const auto scaled = runWith(k);
+    ASSERT_EQ(scaled.size(), base.size());
+    for (size_t b = 0; b < base.size(); ++b) {
+        ASSERT_GT(base[b], 0.0) << "bixel " << b;
+        EXPECT_NEAR(scaled[b], k * k * base[b], 1e-5 * k * k * base[b]) << "bixel " << b;
+    }
+}
+
 // <A f, g> == <f, A^T g> for the forward dose and its gradient.
 TEST(FluenceDoseModelTest, GradientIsTheAdjointOfTheDose) {
 #ifndef OPTIRAD_HAS_CUDA

@@ -360,6 +360,7 @@ The loader auto-detects the machine type based on the file system layout:
     "energy": 6.0,
     "betas": [0.3252, 0.0160, 0.0051],
     "m": 0.0051,
+    "output_cGy_per_MU": 1.0,
     "penumbraFWHMatIso": 5.0,
     "primaryFluence": [[0, 1.0], [50, 0.98], ...],
     "kernelPos": [0, 5, 10, ...],
@@ -371,6 +372,38 @@ The loader auto-detects the machine type based on the file system layout:
   "geometry": { ... }
 }
 ```
+
+#### Absolute output calibration (`output_cGy_per_MU`)
+
+The pencil-beam kernels are normalized to unit integral and `Plan::machineMuPerWeight()` converts
+weight units to machine MU with the matRad convention (1 weight unit per fraction = 100 MU at
+SAD = 1000 mm), so the dose engine models a beam commissioned to **1 cGy per MU at reference by
+construction**. A beam commissioned to a different output needs the optional `output_cGy_per_MU`
+key: the machine output in cGy per MU at the reference depth and field, divided by that 1 cGy/MU
+convention. It lives in `data` next to `energy`/`betas`/`m` in the generic schema (it is a
+`MachineData` property); the phase-space schema carries the same key as `machine.output_cGy_per_MU`
+next to the other beam properties.
+
+* **Default 1.0** (key absent): every existing machine file, golden anchor and patient result is
+  bit-identical, because multiplying by exactly 1.0 is bit-exact at every step of the dose math.
+* **Validation**: the loader rejects a value outside **[0.5, 2.0]** with an error naming the file and the
+  key. The realistic failure modes are a decimal-place slip (0.0876 for 0.876, which would silently scale
+  every dose by an order of magnitude), a zero or negative output, and a non-numeric value — the last two
+  are caught by the range gate and a `type_error` wrapper respectively. `NaN`/`Infinity` never reach the
+  gate from a file: strict `json::parse` rejects both literals with `parse_error.101` before any key is
+  read. The gate still tests finiteness because `MachineData` can be populated programmatically, bypassing
+  the parser.
+* **Semantics**: the factor multiplies every gray the dose engine produces — optimization objectives,
+  delivered VMAT dose, SMLC deliverable dose and the direct-deposition path alike — because the
+  objectives are in Gy against a prescription in Gy, so a wrong Gy/MU makes the optimizer converge to
+  the wrong absolute dose too. It never touches the MU bookkeeping: `machineMuPerWeight()`, reported
+  MU, delivery timing, the DICOM meterset values and the leaf-speed/MU-rate bounds stay in machine MU.
+  See [Dose Calculation Module](dose.md#absolute-mu-calibration) for where it is applied.
+
+A value other than 1.0 is a **commissioning measurement**, not a tuning knob: it should come from a
+calibrated ionization-chamber output measurement of that beam. The shipped machine files omit the key
+(= 1.0); the 0.876 inferred for a 2004-era 6 MV SRS beam during an audit is *not* a recommendation to
+ship it.
 
 #### MLC section
 

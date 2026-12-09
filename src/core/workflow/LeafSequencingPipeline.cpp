@@ -75,7 +75,8 @@ LeafSequencingPipelineResult LeafSequencingPipeline::run(
     // segment MU, so no extra input is needed here.
     const double leafTransmission = mlc.effectiveLeafTransmission();
     auto delResult = DeliverableDoseCalculator::compute(
-        result.beamSequences, stf, doseOp, mlc, doseGrid, leafTransmission);
+        result.beamSequences, stf, doseOp, mlc, doseGrid, leafTransmission,
+        plan.getMachine().getData().outputCGyPerMU);
     result.deliverableWeights = std::move(delResult.deliverableWeights);
     result.deliverableDose = std::move(delResult.dose);
 

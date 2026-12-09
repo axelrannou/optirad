@@ -56,13 +56,19 @@ public:
     /// Nothing differentiates this dose (step-and-shoot sequencing is not part of a gradient), so no
     /// (1 - T) gradient term is needed; if a gradient consumer is ever added, it must scale the w_del
     /// term by (1 - T) and the T * MU_beam term by d(T * MU_beam)/d(input).
+    /// `outputCGyPerMU` is the machine's absolute output calibration (MachineData::outputCGyPerMU, default
+    /// 1.0). It is reported in the provenance log only: the dose itself is materialized by `doseOp`, which
+    /// already applies the factor inside the engine, so the calculator must not apply it a second time.
+    /// It is an explicit argument — same convention as `leafTransmission` — so the caller states what it
+    /// validated and the log records the factor that was in force for the run.
     static DeliverableDoseResult compute(
         const std::vector<LeafSequenceResult>& beamSequences,
         const Stf& stf,
         const IDoseOperator& doseOp,
         const MachineGeometry& mlc,
         const Grid& doseGrid,
-        double leafTransmission = 0.0);
+        double leafTransmission = 0.0,
+        double outputCGyPerMU = 1.0);
 };
 
 } // namespace optirad

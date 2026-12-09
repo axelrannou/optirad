@@ -88,8 +88,13 @@ void refineLeaves(ArcPipelineResult& result, const Plan& plan, const PatientData
     if (!std::isfinite(leafTransmission) || leafTransmission < 0.0 || leafTransmission >= 1.0)
         throw std::invalid_argument("ArcPipeline: machine '" + plan.getMachine().getName() +
             "' leaf transmission (MLC.leaf_transmission) must be finite and in [0, 1)");
+    // Same reasoning as the delivered-dose line: the absolute output factor scales every Gy the run
+    // produces, including the deliverable dose this model feeds into the DAO objectives, so the log must
+    // record it while the machine file that carried it may still be edited afterwards. Reported, not
+    // applied: the dose operator already applies it inside the engine.
     Logger::info("ArcPipeline: DAO deliverable-dose model uses leaf transmission T=" +
-                 std::to_string(leafTransmission) + " (machine '" + plan.getMachine().getName() + "')");
+                 std::to_string(leafTransmission) + " (machine '" + plan.getMachine().getName() +
+                 "', output_cGy_per_MU=" + std::to_string(plan.getMachine().getData().outputCGyPerMU) + ")");
     const double resolution = mlc.leafPositionResolution;
     auto snap = [resolution](double position) {
         return resolution > 0.0 ? std::round(position / resolution) * resolution : position;
@@ -954,6 +959,11 @@ void ArcPipeline::computeDeliveredDose(ArcPipelineResult& result,
                  std::to_string(leafTransmission) + " (machine '" + plan.getMachine().getName() +
                  "', leaf_transmission=" + std::to_string(geometry.leafTransmission) +
                  ", apply_leaf_transmission=" + (geometry.applyLeafTransmission ? "true" : "false") + ")");
+    // Same reasoning as the transmission line: the absolute output factor scales every Gy in the run,
+    // so the log must record it while the machine file that carried it may still be edited afterwards.
+    Logger::info("ArcPipeline: machine output calibration output_cGy_per_MU=" +
+                 std::to_string(plan.getMachine().getData().outputCGyPerMU) + " (machine '" +
+                 plan.getMachine().getName() + "')");
     const std::vector<double> weights = bixelWeights(*result.controlPointStf, result.sequence,
                                                      config.integrateLeafMotion, leafTransmission);
     // Domain-covered fluence model over the external body: the delivered dose is the device-side

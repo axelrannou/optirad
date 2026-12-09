@@ -14,7 +14,8 @@ DeliverableDoseResult DeliverableDoseCalculator::compute(
     const IDoseOperator& doseOp,
     const MachineGeometry& mlc,
     const Grid& doseGrid,
-    double leafTransmission) {
+    double leafTransmission,
+    double outputCGyPerMU) {
 
     // NaN comparisons are all false: without the finite check a NaN would silently propagate into the
     // weights. MachineLoader gates machine files at load; this is the second line (same as ArcPipeline).
@@ -23,11 +24,15 @@ DeliverableDoseResult DeliverableDoseCalculator::compute(
                                     std::to_string(leafTransmission));
     // Logged unconditionally, as the VMAT path does. All three values go in the line because a run log is
     // often the only surviving per-plan record (machine files get edited afterwards): "T = 0" alone cannot
-    // distinguish a machine with no leakage from one whose 1.8 % the user chose not to model.
+    // distinguish a machine with no leakage from one whose 1.8 % the user chose not to model. The absolute
+    // output calibration goes in the same line for the same reason — it scales every Gy the run produces,
+    // and it is reported, not applied: `doseOp` already applies it inside the engine, so applying it here
+    // too would double-count it.
     Logger::info("DeliverableDoseCalculator: SMLC deliverable dose uses leaf transmission T=" +
                  std::to_string(leafTransmission) + " (machine leaf_transmission=" +
                  std::to_string(mlc.leafTransmission) +
-                 ", apply_leaf_transmission=" + (mlc.applyLeafTransmission ? "true" : "false") + ")");
+                 ", apply_leaf_transmission=" + (mlc.applyLeafTransmission ? "true" : "false") +
+                 ", output_cGy_per_MU=" + std::to_string(outputCGyPerMU) + ")");
 
     DeliverableDoseResult result;
     size_t totalBixels = doseOp.getNumBixels();

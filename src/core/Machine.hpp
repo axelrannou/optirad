@@ -53,6 +53,14 @@ struct MachineData {
     double extraAttenuation = 0.0;          // 1/mm
     double extraAttenuationRefDepth = 15.0; // mm
 
+    /// Absolute machine output: dose in cGy delivered by 1 MU at the reference depth and field, divided by the
+    /// 1 cGy/MU the unit-integral kernels assume. The pencil-beam model is normalized so 1 MU = 1 cGy at
+    /// reference by construction (machineMuPerWeight gives 100 MU per weight unit at SAD = 1000 mm); beams
+    /// commissioned to a different output need this factor. It multiplies every Gy the dose engine produces —
+    /// optimization objectives and delivered dose alike — never the MU bookkeeping (weight conversion, DICOM
+    /// MUs, delivery timing). Default 1.0 is exact and leaves all results bit-identical.
+    double outputCGyPerMU = 1.0;
+
     /// Relative primary fluence of a bixel centred `radiusMm` from the beam axis in the isocenter plane.
     double relativeFluence(double radiusMm) const;
     /// Depth-dose correction factor at radiological depth `radDepthMm`.

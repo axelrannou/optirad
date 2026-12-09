@@ -82,19 +82,34 @@ Machine MachineLoader::loadFromFile(const std::string& filePath) {
     if (j.contains("machine")) {
         // Get the directory containing the JSON file for IAEA file discovery
         std::string jsonDir = fs::path(filePath).parent_path().string();
-        loadPhaseSpaceMachine(j, jsonDir, machine);
+        loadPhaseSpaceMachine(j, jsonDir, machine, filePath);
     } else {
         loadGenericMachine(j, machine, filePath);
     }
 
-    // Primary gate for MLC.leaf_transmission: get<double>() accepts NaN/Infinity literals, whose range
-    // comparisons are all false and would silently disable the transmission model downstream. Reject here,
-    // where the file name is known, so a bad machine file fails at load.
+    // Primary gate for MLC.leaf_transmission. Strict json::parse already rejects NaN/Infinity literals with
+    // parse_error.101, so a bad literal never reaches this check from a file; the finiteness test is here
+    // because MachineGeometry can also be populated programmatically (GUI, in-code defaults, non-strict
+    // parsing), where a NaN's range comparisons are all false and would silently disable the transmission
+    // model downstream. Reject here, where the file name is known, so a bad machine file fails at load.
     const double leafTransmission = machine.getGeometry().leafTransmission;
     if (std::isnan(leafTransmission) || std::isinf(leafTransmission) ||
         leafTransmission < 0.0 || leafTransmission >= 1.0) {
         throw std::runtime_error("MachineLoader: invalid MLC.leaf_transmission value in " + filePath +
             " (must be finite and in [0, 1), e.g. 0.018 for 1.8 % primary transmission at 6 MV)");
+    }
+
+    // Primary gate for the absolute MU calibration, same style as leaf_transmission. Strict json::parse
+    // rejects NaN/Infinity literals with parse_error.101, so a bad literal never reaches this check from a
+    // file; the finiteness test is here because MachineData can also be populated programmatically (GUI,
+    // in-code defaults, non-strict parsing), where a NaN's comparisons are all false. The range is the real
+    // protection: a stray decimal-place error (0.0876 instead of 0.876) would silently scale every dose by
+    // an order of magnitude. Absent key = 1.0, so every shipped machine file passes.
+    const double outputCGyPerMU = machine.getData().outputCGyPerMU;
+    if (std::isnan(outputCGyPerMU) || std::isinf(outputCGyPerMU) ||
+        outputCGyPerMU < 0.5 || outputCGyPerMU > 2.0) {
+        throw std::runtime_error("MachineLoader: invalid output_cGy_per_MU value in " + filePath +
+            " (must be finite and in [0.5, 2.0] cGy/MU; omit the key for a beam commissioned to 1 cGy/MU)");
     }
 
     Logger::info("Machine '" + machine.getName() + "' loaded successfully (" +
@@ -138,6 +153,14 @@ void MachineLoader::loadGenericMachine(const json& j, Machine& machine, const st
         if (jd.contains("extraAttenuation")) data.extraAttenuation = jd["extraAttenuation"].get<double>();
         if (jd.contains("extraAttenuationRefDepth"))
             data.extraAttenuationRefDepth = jd["extraAttenuationRefDepth"].get<double>();
+        if (jd.contains("output_cGy_per_MU")) {
+            try {
+                data.outputCGyPerMU = jd["output_cGy_per_MU"].get<double>();
+            } catch (const json::type_error& e) {
+                throw std::runtime_error("MachineLoader: 'data.output_cGy_per_MU' in " + filePath +
+                    " must be a number (cGy per MU at reference, e.g. 0.876): " + e.what());
+            }
+        }
 
         if (jd.contains("betas") && jd["betas"].is_array()) {
             const auto& jb = jd["betas"];
@@ -270,7 +293,8 @@ void MachineLoader::loadGenericMachine(const json& j, Machine& machine, const st
 
 void MachineLoader::loadPhaseSpaceMachine(const json& j,
                                            const std::string& jsonDir,
-                                           Machine& machine) {
+                                           Machine& machine,
+                                           const std::string& filePath) {
     const auto& jm = j["machine"];
 
     // ── Meta ──
@@ -346,6 +370,19 @@ void MachineLoader::loadPhaseSpaceMachine(const json& j,
                 geom.leafWidths.push_back(w.get<double>());
             }
         }
+    }
+
+    // Absolute MU calibration lives with the other beam properties of this schema; MachineData keeps its
+    // defaults otherwise. The range gate in loadFromFile covers both schemas.
+    if (jm.contains("output_cGy_per_MU")) {
+        MachineData data = machine.getData();
+        try {
+            data.outputCGyPerMU = jm["output_cGy_per_MU"].get<double>();
+        } catch (const json::type_error& e) {
+            throw std::runtime_error("MachineLoader: 'machine.output_cGy_per_MU' in " + filePath +
+                " must be a number (cGy per MU at reference, e.g. 0.876): " + e.what());
+        }
+        machine.setData(data);
     }
 
     // Beam energy / dose rate
