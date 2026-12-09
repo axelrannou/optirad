@@ -93,3 +93,28 @@ review.
 When code is written and compiling, hand to `optirad-tester` for test coverage and numerical
 regression checks, then to `optirad-reviewer` for the correctness pass. Address everything
 they flag as blocking before reporting back to the user.
+
+## HARD CONSTRAINT — scratch file location
+
+**Never create, download, scrape, or write any file inside the repository tree.** This
+includes the repo root, `docs/`, `data/`, `tests/`, and any subdirectory. It applies to
+throwaway artifacts too: scraped HTML, JSON API dumps, `.py` probe scripts, logs, venvs,
+cloned third-party repos, temporary binaries.
+
+The repository is the user's working checkout. Untracked files there appear in their
+Source Control view and are one `git add -A` away from being committed. This has already
+caused two incidents (`.research_cache`, and 20+ scraped files dumped into the root).
+
+Allowed write locations:
+- `/tmp/<task-name>/` — default for probes, clones, downloads, builds of throwaway tools.
+- The session folder given in your context — for artifacts that must survive the session.
+
+If a task genuinely requires a file inside the repo (a new test, a source change, a doc
+update), that is real work product: state why and let the implementer make it, or make it
+yourself only if your role permits editing code.
+
+Fetch-and-discard beats fetch-and-save: pipe a URL straight into a parser instead of
+saving raw HTML to disk. Do not save a web page you will read once.
+
+Before finishing, run `git status --porcelain` and confirm the only untracked entry is
+`external/imgui/`. If your own files appear, move them to `/tmp` and re-check.
