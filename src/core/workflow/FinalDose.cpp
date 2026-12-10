@@ -26,6 +26,7 @@ std::shared_ptr<DoseMatrix> computeDomainCoveredFinalDose(
     fmo.backend = options.backend == DoseComputeBackend::CPU ? DoseComputeBackend::Auto : options.backend;
     fmo.gpuMemoryBudgetMiB = options.gpuMemoryBudgetMiB;
     fmo.coverFullDomain = true;
+    fmo.forwardOnly = options.forwardOnly;
     const FluenceDoseOperator finalOp(
         std::make_shared<FluenceDoseModel>(
             engine.buildFluenceModel(plan, stf, patientData, doseGrid, fmo)),

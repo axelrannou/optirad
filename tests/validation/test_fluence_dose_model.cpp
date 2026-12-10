@@ -573,8 +573,175 @@ TEST(CudaFluenceTest, ForwardAndAdjointMatchCpuWithAsymmetricKernels) {
     EXPECT_FALSE(streamed.cudaGeometryResident());
     verify(gpu);
     verify(streamed);
+    // Budget-too-small must throw on a fresh (pre-enableCuda) model: on an already-enabled one the
+    // spectra-release guard rejects the re-enable first, as a no-op that keeps the live backend.
+    auto tooSmall = cpu;
+    EXPECT_THROW(tooSmall.enableCuda(1), std::runtime_error);
+    EXPECT_FALSE(tooSmall.usesCuda());
+    // Re-enabling an already-enabled model still throws (the spectra guard) but is now a no-op:
+    // the live backend survives the rejected call.
     EXPECT_THROW(streamed.enableCuda(1), std::runtime_error);
-    EXPECT_FALSE(streamed.usesCuda());
+    EXPECT_TRUE(streamed.usesCuda());
+#endif
+}
+
+// F1: a forward-only backend (no adjoint CSR, no streamed-mode duplicate host records) must
+// gather bitwise-identical dose to the full backend, resident and streamed alike, and must
+// reject every gradient entry point with std::logic_error. The record fingerprint of the
+// resident forward-only model is unchanged (its build-order records are untouched); the
+// streamed one shares the voxel-ordered copy with the backend, so its fingerprint permutes
+// while the gather order (and therefore the dose bits) stays identical.
+TEST(CudaFluenceTest, ForwardOnlyBackendIsBitwiseIdenticalAndRejectsGradients) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled";
+#else
+    FluenceDoseModel base(6, 8, 1.0, 1.0);
+    std::array<std::vector<double>, 3> kernel;
+    for (size_t component = 0; component < 3; ++component) {
+        kernel[component].resize(9);
+        for (size_t index = 0; index < 9; ++index)
+            kernel[component][index] = (index + 1.0) * (component + 1.0) / 31.0;
+    }
+    base.addKernel(0, kernel, 3);
+    for (auto& table : kernel) std::reverse(table.begin(), table.end());
+    base.addKernel(1, kernel, 3);
+    std::vector<FluenceDoseModel::VoxelRecord> records;
+    for (uint32_t index = 0; index < 24; ++index)
+        records.push_back({index % 6, 0.25f + index % 7, 1.75f + index % 5,
+            {0.7f - 0.02f * index, 0.2f + 0.01f * index, 0.1f}});
+    base.addBeam(0, records);
+    base.addBeam(1, records);
+    base.addBeam(0, {});
+    const auto baseHash = base.recordHash();
+
+    auto full = base;
+    full.enableCuda(0);
+    ASSERT_TRUE(full.cudaGeometryResident());
+    auto forward = base;
+    forward.enableCuda(0, /*forwardOnly=*/true);
+    ASSERT_TRUE(forward.cudaGeometryResident());
+    EXPECT_EQ(forward.recordHash(), baseHash);   // resident: model records untouched
+
+    std::vector<std::vector<float>> images(3, std::vector<float>(64));
+    for (size_t beam = 0; beam < images.size(); ++beam)
+        for (size_t pixel = 0; pixel < 64; ++pixel)
+            images[beam][pixel] = static_cast<float>(std::sin(0.17 * pixel + beam));
+    const auto fullDose = full.computeDose(images);
+    const auto forwardDose = forward.computeDose(images);
+    ASSERT_EQ(forwardDose.size(), fullDose.size());
+    EXPECT_EQ(0, std::memcmp(forwardDose.data(), fullDose.data(),
+        forwardDose.size() * sizeof(double))) << "resident forward-only dose differs";
+
+    // Gradients must fail loudly on the forward-only model (programmer error, not silent-wrong).
+    const std::vector<double> gradient{1.0, -0.2, 0.7, -0.5, 0.1, 0.4};
+    EXPECT_THROW(forward.computeGradient(gradient), std::logic_error);
+    EXPECT_NO_THROW(full.computeGradient(gradient));
+
+    // Streamed mode: size the budget to fit one beam's records but not both. The full model's
+    // device bytes include the eagerly built CSRs; the forward-only model's do not.
+    const size_t recordBytes = records.size() * sizeof(FluenceDoseModel::VoxelRecord);
+    const size_t csrBytes = 2 * ((64 + 1) + 4 * records.size()) * sizeof(uint32_t);
+    auto fullStreamed = base;
+    fullStreamed.enableCuda(full.cudaMemoryBytes() - 2 * recordBytes - csrBytes + recordBytes + 64);
+    ASSERT_FALSE(fullStreamed.cudaGeometryResident());
+    auto forwardStreamed = base;
+    forwardStreamed.enableCuda(forward.cudaMemoryBytes() - 2 * recordBytes + recordBytes + 64,
+        /*forwardOnly=*/true);
+    ASSERT_FALSE(forwardStreamed.cudaGeometryResident());
+    const auto fullStreamedDose = fullStreamed.computeDose(images);
+    const auto forwardStreamedDose = forwardStreamed.computeDose(images);
+    ASSERT_EQ(forwardStreamedDose.size(), fullStreamedDose.size());
+    EXPECT_EQ(0, std::memcmp(forwardStreamedDose.data(), fullStreamedDose.data(),
+        forwardStreamedDose.size() * sizeof(double))) << "streamed forward-only dose differs";
+    EXPECT_EQ(0, std::memcmp(forwardStreamedDose.data(), fullDose.data(),
+        fullDose.size() * sizeof(double))) << "streamed vs resident forward-only";
+    // The streamed forward-only model shares the voxel-ordered records with its backend: exactly
+    // one host copy survives (the build-order copy was released when the shared_ptr was replaced).
+    EXPECT_NE(forwardStreamed.recordHash(), baseHash);
+    EXPECT_THROW(forwardStreamed.computeGradient(gradient), std::logic_error);
+#endif
+}
+
+// F1, DAO entry points: FluenceDoseOperator routes gradients through the backend's bixel
+// accumulateBixelGradient/evaluateObjectives, so a forward-only model must reject them there too
+// (the value-only objective evaluation must still work).
+TEST(CudaFluenceTest, ForwardOnlyOperatorRejectsGradientEntryPoints) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled";
+#else
+    ModelFixture fixture;
+    FluenceModelOptions options;
+    options.forwardOnly = true;
+    auto model = std::make_shared<FluenceDoseModel>(fixture.engine.buildFluenceModel(
+        *fixture.built.plan, *fixture.built.stf, *fixture.patient, *fixture.grid, options));
+    ASSERT_TRUE(model->usesCuda());
+    FluenceDoseOperator op(model, std::make_shared<Stf>(*fixture.built.stf));
+
+    const auto dose = op.computeDose(fixture.weights);   // forward path stays alive
+    ASSERT_EQ(dose.size(), op.getNumVoxels());
+    std::vector<double> gradient(op.getNumBixels(), 0.0);
+    EXPECT_THROW(op.accumulateTransposeProduct(dose, gradient), std::logic_error);
+
+    DoseObjectiveSpec objective;
+    objective.type = 0;
+    objective.threshold = 1.0;
+    objective.indices.resize(op.getNumVoxels());
+    std::iota(objective.indices.begin(), objective.indices.end(), size_t{0});
+    double value = 0.0;
+    std::vector<double> objGradient;
+    EXPECT_THROW(op.evaluateObjectives(fixture.weights, {objective}, value, objGradient, true),
+        std::logic_error);
+    EXPECT_NO_THROW(op.evaluateObjectives(fixture.weights, {objective}, value, objGradient, false));
+    EXPECT_TRUE(objGradient.empty());
+#endif
+}
+
+// F3: enabling CUDA releases the host kernel spectra (6 * n^2 doubles per distinct kernel), so
+// memoryBytes() drops by exactly that amount, the CPU reference paths on that model throw, and a
+// copy taken before enableCuda keeps working as the reference.
+TEST(CudaFluenceTest, EnablingCudaReleasesHostSpectra) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled";
+#else
+    FluenceDoseModel cpu(6, 8, 1.0, 1.0);
+    std::array<std::vector<double>, 3> kernel;
+    for (size_t component = 0; component < 3; ++component) {
+        kernel[component].resize(9);
+        for (size_t index = 0; index < 9; ++index)
+            kernel[component][index] = (index + 1.0) * (component + 1.0) / 31.0;
+    }
+    cpu.addKernel(0, kernel, 3);
+    cpu.addKernel(1, kernel, 3);
+    std::vector<FluenceDoseModel::VoxelRecord> records;
+    for (uint32_t voxel = 0; voxel < 6; ++voxel)
+        records.push_back({voxel, 0.25f + voxel, 6.75f - voxel, {0.7f, 0.2f, 0.1f}});
+    cpu.addBeam(0, records);
+    ASSERT_FALSE(cpu.hostSpectraReleased());
+
+    auto gpu = cpu;
+    const size_t before = gpu.memoryBytes();
+    const size_t spectraBytes = 2 * 6 * 8 * 8 * sizeof(double);   // 2 kernels * 6 * n^2 doubles
+    ASSERT_GE(before, spectraBytes);
+    gpu.enableCuda(0);
+    EXPECT_TRUE(gpu.hostSpectraReleased());
+    EXPECT_EQ(gpu.memoryBytes(), before - spectraBytes);
+    EXPECT_FALSE(cpu.hostSpectraReleased());
+    EXPECT_EQ(cpu.memoryBytes(), before);   // the reference copy is untouched
+
+    std::vector<std::vector<float>> images(1, std::vector<float>(64));
+    for (size_t pixel = 0; pixel < 64; ++pixel)
+        images[0][pixel] = static_cast<float>(std::sin(0.17 * pixel));
+    const auto reference = cpu.computeDose(images);
+    const auto cuda = gpu.computeDose(images);
+    ASSERT_EQ(cuda.size(), reference.size());
+    for (size_t voxel = 0; voxel < cuda.size(); ++voxel)
+        EXPECT_NEAR(cuda[voxel], reference[voxel], 2e-6);
+    // The dead CPU paths fail loudly instead of reading empty tables.
+    std::vector<float> out;
+    std::vector<double> scratch(cuda.size());
+    EXPECT_THROW(gpu.addBeamDose(0, images[0], scratch.data()), std::logic_error);
+    EXPECT_THROW(gpu.beamGradient(0, reference.data(), out), std::logic_error);
+    EXPECT_THROW(gpu.enableCuda(0), std::runtime_error);   // cannot rebuild without spectra
 #endif
 }
 

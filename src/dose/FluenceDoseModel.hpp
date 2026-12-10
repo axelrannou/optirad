@@ -35,6 +35,13 @@ struct FluenceModelOptions {
     /// still excludes voxels outside the body (where the direct dose is zero too), so the final dose
     /// of a plan is the device-side gather instead of a full ray re-trace.
     bool coverFullDomain = false;
+    /// Build the CUDA backend without the adjoint-only structures: no device scatter CSR and, in
+    /// streamed mode, no retained host record copy (the per-call upload reads the model's own
+    /// voxel-ordered records instead). Any gradient call on such a model throws std::logic_error.
+    /// The gather is bitwise identical to the full model, so only the delivered-dose path
+    /// (computeDomainCoveredFinalDose, which never computes gradients) may set it; the DAO path
+    /// keeps the default false.
+    bool forwardOnly = false;
 };
 
 /// Matrix-free pencil beam dose: no Dij is stored.
@@ -74,8 +81,15 @@ public:
     /// keeps a CPU-only state. The CPU FFT paths below remain compiled and callable so tests can
     /// use them as the reference implementation; production entry points go through
     /// FluenceDoseOperator, which refuses a model without this backend.
-    void enableCuda(size_t memoryBudgetBytes = 0);
+    /// forwardOnly skips the adjoint-only device scatter CSR and the streamed-mode host record
+    /// copy; gradients then throw std::logic_error (see FluenceModelOptions::forwardOnly). On
+    /// success the host kernel spectra are released (they live on the device now), so the CPU
+    /// reference paths stop working on this model and CUDA cannot be re-enabled on it.
+    void enableCuda(size_t memoryBudgetBytes = 0, bool forwardOnly = false);
     bool usesCuda() const { return m_cuda != nullptr; }
+    /// True once the host kernel spectra have been released after the CUDA upload; the CPU
+    /// reference paths (addBeamDose/beamGradient) then throw instead of reading empty tables.
+    bool hostSpectraReleased() const { return m_spectraReleased; }
     size_t cudaMemoryBytes() const;
     bool cudaGeometryResident() const;
 
@@ -142,11 +156,15 @@ private:
     double m_boxMm;
     std::unordered_map<size_t, size_t> m_kernelSlot;
     std::vector<Spectrum> m_spectra;
-    struct BeamRecords { size_t kernelSlot; std::vector<VoxelRecord> records; };
+    // Records are shared-ownership so the CUDA backend can hold the voxel-ordered copy that the
+    // model itself uses (forwardOnly streamed mode) without a second host copy, and so a copied or
+    // moved model keeps pointing at the same record bytes.
+    struct BeamRecords { size_t kernelSlot; std::shared_ptr<const std::vector<VoxelRecord>> records; };
     std::vector<BeamRecords> m_beams;
     std::vector<uint8_t> m_rowMask;
     bool m_coversDoseDomain = false;
     bool m_excludeExternal = true;   // DoseCalcOptions::excludeExternal at build time
+    bool m_spectraReleased = false;  // host spectra freed after the CUDA upload (F3)
     MachineData m_profile;
 };
 

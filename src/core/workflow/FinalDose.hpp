@@ -21,6 +21,12 @@ struct FinalDoseOptions {
     double pixelMm = 1.5;            // fluence pixel size, same as the model the plan was optimized with
     DoseComputeBackend backend = DoseComputeBackend::Auto;
     size_t gpuMemoryBudgetMiB = 0;   // 0 = automatic (fraction of free device memory)
+    /// Build the CUDA backend in forward-only mode: skip the adjoint-only scatter CSR (~40 MiB per
+    /// beam) and the streamed-mode duplicate host records. The delivered-dose path is a single
+    /// forward gather and never requests gradients, so those structures are dead weight (they OOM'd
+    /// a 374-beam clinical case). Dose results are bitwise identical; gradient calls on such a
+    /// model throw std::logic_error. Set false only if a caller needs gradients from this model.
+    bool forwardOnly = true;
 };
 
 /// Final dose of a plan as a single device-side gather over a domain-covered matrix-free fluence

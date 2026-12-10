@@ -795,7 +795,7 @@ FluenceDoseModel PencilBeamEngine::buildFluenceModel(
     // a host-only model as the test reference; it is never accepted by FluenceDoseOperator's default
     // (production) mode.
     if (options.backend != DoseComputeBackend::CPU)
-        model.enableCuda(options.gpuMemoryBudgetMiB * size_t(1024 * 1024));
+        model.enableCuda(options.gpuMemoryBudgetMiB * size_t(1024 * 1024), options.forwardOnly);
     Logger::info("PencilBeamEngine: model preparation completed in " + std::to_string(
         std::chrono::duration<double>(std::chrono::steady_clock::now() - modelStart).count()) + "s");
     return model;

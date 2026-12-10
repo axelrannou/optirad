@@ -188,6 +188,29 @@ Auto, so the test-only reference backend can never reach a production final dose
 `calculateDoseDirect()` is CUDA-only as well (it forces GPU radiological-depth tracing internally
 and restores the caller's options afterwards).
 
+Two memory wins keep the delivered-dose path lean (`test_fluence_dose_model`,
+`CudaFluenceTest.ForwardOnlyBackendIsBitwiseIdenticalAndRejectsGradients` and
+`CudaFluenceTest.EnablingCudaReleasesHostSpectra`):
+
+- **Forward-only backend** (`FluenceModelOptions::forwardOnly`, set by `FinalDoseOptions::forwardOnly`,
+  default true in `computeDomainCoveredFinalDose`): the delivered dose is a single forward gather and
+  never asks for a gradient, so the adjoint-only structures are dead weight. `FinalDoseOptions` is
+  default-constructed by most workflow callers, so *future* final-dose call sites inherit
+  forward-only automatically; a caller that needs gradients from a final-dose model must set
+  `forwardOnly = false` explicitly. The device scatter CSR
+  (~16 B per record, ~40 MiB per beam at patient scale — this OOM'd a 374-beam case) is not built, and
+  in streamed mode the voxel-ordered records are *shared* with the model (`BeamRecords::records` is a
+  `shared_ptr<const vector<VoxelRecord>>`) instead of being retained twice on the host. Any gradient
+  entry point on such a model throws `std::logic_error` rather than reading an absent CSR. The gather
+  is bitwise identical to the full backend (resident and streamed), so the flag changes memory, not
+  math; the DAO/optimize-loop path keeps the default `false`.
+- **Host spectra released after upload**: the kernel spectra (6 · n² doubles per distinct kernel) are
+  uploaded once at `enableCuda()` and only the CPU reference paths read them afterwards, so a model
+  with a live CUDA backend swap-clears them and sets `hostSpectraReleased()`. The CPU reference paths
+  on that model then throw `std::logic_error` and CUDA cannot be re-enabled on it (it would need the
+  spectra to rebuild); the CPU-vs-CUDA tests keep their reference in a model copy taken *before*
+  `enableCuda()`, which is unaffected.
+
 The voxel records themselves are built on the host: per-beam preparation (BEV geometry,
 radiological-depth trace via `CudaRayTracer`, record math) is embarrassingly parallel and runs
 under `#pragma omp parallel for schedule(dynamic, 1)` (honoring `DoseCalcOptions::numThreads`);
@@ -196,7 +219,9 @@ beam-major, so the record arrays are bitwise identical to a serial build regardl
 count. `FluenceDoseModel::recordHash()` (FNV-1a over kernel slots and record bytes, in beam order)
 fingerprints this and is asserted stable across calls and thread counts in
 `test_fluence_dose_model` (`RecordBuildDeterminism`). Records are uploaded to the device once, at
-`enableCuda()`; the build phase stays on the host.
+`enableCuda()`; the build phase stays on the host. One exception: a forward-only *streamed* model
+shares the backend's voxel-ordered records (see below), which permutes that model's `recordHash()`
+after `enableCuda()` — the gather order, and therefore the dose bits, are unchanged.
 
 `CudaRayTracer::depths()` is thread-safe and allocation-free in steady state: each calling thread
 gets a private slot (created lazily under a mutex that is never held across a kernel launch) with
@@ -250,6 +275,7 @@ is now fixed by construction:
   `enableCuda()`, where it throws with the memory numbers instead of aborting an optimization
   mid-run; the
   cost (a few hundred ms on a 36-beam arc stage) is logged and gated on actual free device memory.
+  A forward-only backend (`FluenceModelOptions::forwardOnly`, see above) skips it entirely.
   `scatterGradient` reduces one pixel per warp: lanes take the row's entries in a fixed
   strided order and a fixed 5-step shuffle butterfly folds the three component partials, writing
   each pixel of all three planes in one launch (the atomic version launched one kernel per

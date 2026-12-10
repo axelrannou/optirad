@@ -298,6 +298,9 @@ struct CudaFluenceBackend::Impl {
     size_t width = 0, pixels = 0, voxels = 0, bytes = 0;
     int device = 0;
     bool resident = false;
+    // Forward-only mode (delivered-dose path): no adjoint CSR, no streamed-mode host copy beyond
+    // the one shared with the model; gradient entry points throw. See FluenceModelOptions::forwardOnly.
+    bool forwardOnly = false;
     size_t budget = 0;
     FftPlan plan;
     DeviceBuffer<unsigned char> fftWorkspace;
@@ -310,7 +313,9 @@ struct CudaFluenceBackend::Impl {
     // allocation failures surface at construction where the model can fall back to CPU.
     struct BeamInfo {
         size_t slot = 0, offset = 0, count = 0;
-        std::vector<FluenceDoseModel::VoxelRecord> hostRecords;
+        // Streamed mode: per-call upload source. Shared ownership lets forward-only mode share the
+        // voxel-ordered records with the model instead of keeping a second copy alive.
+        std::shared_ptr<const std::vector<FluenceDoseModel::VoxelRecord>> hostRecords;
         DeviceBuffer<uint32_t> scatterOffsets, scatterIndices;
     };
     std::vector<BeamInfo> beams;
@@ -376,7 +381,7 @@ struct CudaFluenceBackend::Impl {
 
     const FluenceDoseModel::VoxelRecord* records(const BeamInfo& beam) {
         if (!resident && beam.count)
-            checkCuda(cudaMemcpy(geometry.data, beam.hostRecords.data(),
+            checkCuda(cudaMemcpy(geometry.data, beam.hostRecords->data(),
                 beam.count * sizeof(FluenceDoseModel::VoxelRecord), cudaMemcpyHostToDevice));
         return geometry.data ? geometry.data + (resident ? beam.offset : 0) : nullptr;
     }
@@ -401,6 +406,10 @@ struct CudaFluenceBackend::Impl {
     }
 
     void adjoint(BeamInfo& beam) {
+        if (forwardOnly)
+            throw std::logic_error("CUDA: adjoint gradient requested on a forward-only backend "
+                "(the scatter CSR was never built); this is a programming error, the delivered-dose "
+                "path must not request gradients");
         const auto* recordData = records(beam);
         checkCuda(cudaMemset(input.data, 0, pixels * sizeof(cufftDoubleComplex)));
         scatterGradient<<<blocks(32 * pixels), 256>>>(beam.scatterOffsets.data, beam.scatterIndices.data,
@@ -440,9 +449,11 @@ struct CudaFluenceBackend::BixelLayout {
     ~BixelLayout() { cudaSetDevice(device); }
 };
 
-CudaFluenceBackend::CudaFluenceBackend(const FluenceDoseModel& model, size_t memoryBudgetBytes)
+CudaFluenceBackend::CudaFluenceBackend(FluenceDoseModel& model, size_t memoryBudgetBytes,
+                                       bool forwardOnly)
     : m_impl(std::make_unique<Impl>()) {
     auto& state = *m_impl;
+    state.forwardOnly = forwardOnly;
     checkCuda(cudaGetDevice(&state.device));
     state.width = model.m_n;
     state.pixels = model.imagePixels();
@@ -466,8 +477,8 @@ CudaFluenceBackend::CudaFluenceBackend(const FluenceDoseModel& model, size_t mem
         3 * state.pixels * sizeof(float) + state.voxels * sizeof(double);
     size_t totalRecords = 0, maxRecords = 0;
     for (const auto& beam : model.m_beams) {
-        totalRecords += beam.records.size();
-        maxRecords = std::max(maxRecords, beam.records.size());
+        totalRecords += beam.records->size();
+        maxRecords = std::max(maxRecords, beam.records->size());
     }
     if (fixedBytes > budget || maxRecords > (budget - fixedBytes) / sizeof(FluenceDoseModel::VoxelRecord)) {
         const size_t needBytes = fixedBytes + maxRecords * sizeof(FluenceDoseModel::VoxelRecord);
@@ -503,25 +514,41 @@ CudaFluenceBackend::CudaFluenceBackend(const FluenceDoseModel& model, size_t mem
     // costs a host counting sort per beam and no extra device memory.
     const auto csrStart = std::chrono::steady_clock::now();
     size_t offset = 0;
-    for (const auto& beam : model.m_beams) {
+    for (size_t beamIndex = 0; beamIndex < model.m_beams.size(); ++beamIndex) {
+        const auto& beam = model.m_beams[beamIndex];
         Impl::BeamInfo info;
         info.slot = beam.kernelSlot;
         info.offset = offset;
-        info.count = beam.records.size();
+        info.count = beam.records->size();
         // Reject out-of-range voxels here: gatherDose writes dose[voxel] without bounds checks, and
         // permuteByVoxel sizes its host histogram by the largest voxel id, so one corrupt record
         // would otherwise mean an out-of-bounds write or a huge allocation.
-        for (const auto& record : beam.records)
+        for (const auto& record : *beam.records)
             if (static_cast<size_t>(record.voxel) >= state.voxels)
                 throw std::invalid_argument("CUDA: dose record references a voxel outside the model");
-        auto ordered = permuteByVoxel(beam.records);
-        state.buildScatterCsr(info, ordered);
+        auto ordered = permuteByVoxel(*beam.records);
+        // The adjoint CSR is only ever read by Impl::adjoint; forward-only mode skips its ~40 MiB
+        // per beam entirely (this is what OOM'd the 374-beam clinical case).
+        if (!state.forwardOnly) state.buildScatterCsr(info, ordered);
         if (state.resident && info.count)
             checkCuda(cudaMemcpy(state.geometry.data + offset, ordered.data(),
                 info.count * sizeof(FluenceDoseModel::VoxelRecord), cudaMemcpyHostToDevice));
-        if (!state.resident) info.hostRecords = std::move(ordered);
+        if (!state.resident) {
+            if (state.forwardOnly) {
+                // Streamed + forward-only: the model never needs its build-order records again
+                // (CPU paths are dead once CUDA is live), so share the voxel-ordered copy instead
+                // of keeping both. Impl::records() then uploads from the same vector the model
+                // counts in memoryBytes().
+                model.m_beams[beamIndex].records =
+                    std::make_shared<const std::vector<FluenceDoseModel::VoxelRecord>>(std::move(ordered));
+                info.hostRecords = model.m_beams[beamIndex].records;
+            } else {
+                info.hostRecords = std::make_shared<const std::vector<FluenceDoseModel::VoxelRecord>>(
+                    std::move(ordered));
+            }
+        }
         state.beams.push_back(std::move(info));
-        offset += beam.records.size();
+        offset += beam.records->size();
     }
     // The loop also builds the adjoint CSRs; subtract their tracked time so the gather line stays honest.
     const long long loopMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -654,6 +681,9 @@ void CudaFluenceBackend::Impl::bixelAdjoint(BixelLayout& layout) {
 void CudaFluenceBackend::accumulateBixelGradient(BixelLayout& layout, const std::vector<double>& voxelGradient,
                                                std::vector<double>& gradient) {
     auto& state = *m_impl;
+    if (state.forwardOnly)
+        throw std::logic_error("CUDA: bixel gradient requested on a forward-only backend (the "
+            "scatter CSR was never built); this is a programming error");
     std::lock_guard<std::mutex> guard(state.mutex);
     checkCuda(cudaSetDevice(state.device));
     if (voxelGradient.size() != state.voxels || gradient.size() != layout.count)
@@ -670,6 +700,9 @@ bool CudaFluenceBackend::evaluateObjectives(BixelLayout& layout, const std::vect
     const std::vector<DoseObjectiveSpec>& objectives, double& value, std::vector<double>& gradient,
     bool needGradient) {
     auto& state = *m_impl;
+    if (needGradient && state.forwardOnly)
+        throw std::logic_error("CUDA: objective gradient requested on a forward-only backend (the "
+            "scatter CSR was never built); this is a programming error");
     std::lock_guard<std::mutex> guard(state.mutex);
     checkCuda(cudaSetDevice(state.device));
     bool cached = layout.objectives && layout.objectives->indices.size() == objectives.size();
@@ -786,6 +819,10 @@ std::vector<double> CudaFluenceBackend::computeDose(const std::vector<std::vecto
 
 std::vector<std::vector<float>> CudaFluenceBackend::computeGradient(const std::vector<double>& voxelGradient) {
     auto& state = *m_impl;
+    if (state.forwardOnly)
+        throw std::logic_error("CUDA: gradient requested on a forward-only backend (the scatter CSR "
+            "was never built); this is a programming error, the delivered-dose path must not "
+            "request gradients");
     std::lock_guard<std::mutex> guard(state.mutex);
     checkCuda(cudaSetDevice(state.device));
     checkCuda(cudaMemcpy(state.dose.data, voxelGradient.data(), state.voxels * sizeof(double), cudaMemcpyHostToDevice));

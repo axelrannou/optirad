@@ -114,6 +114,11 @@ FluenceDoseModel::FluenceDoseModel(size_t numVoxels, size_t imageSize, double pi
 
 void FluenceDoseModel::addKernel(size_t kernelIdx, const std::array<std::vector<double>, 3>& table,
                                  size_t tableSize) {
+    // Adding to a model whose spectra were released would leave it unable to compute anything: the
+    // CPU paths are dead and enableCuda() cannot rebuild the backend without the spectra.
+    if (m_spectraReleased)
+        throw std::logic_error("FluenceDoseModel: cannot add a kernel after CUDA released the host "
+            "spectra; build the model before enabling CUDA");
     m_cuda.reset();
     if (tableSize % 2 == 0 || tableSize > m_n)
         throw std::invalid_argument("FluenceDoseModel: kernel table must be odd and fit the image");
@@ -145,10 +150,14 @@ void FluenceDoseModel::addKernel(size_t kernelIdx, const std::array<std::vector<
 }
 
 void FluenceDoseModel::addBeam(size_t kernelIdx, std::vector<VoxelRecord> records) {
+    if (m_spectraReleased)
+        throw std::logic_error("FluenceDoseModel: cannot add a beam after CUDA released the host "
+            "spectra; build the model before enabling CUDA");
     m_cuda.reset();
     auto it = m_kernelSlot.find(kernelIdx);
     if (it == m_kernelSlot.end()) throw std::invalid_argument("FluenceDoseModel: unknown kernel");
-    m_beams.push_back({it->second, std::move(records)});
+    m_beams.push_back({it->second,
+        std::make_shared<const std::vector<VoxelRecord>>(std::move(records))});
 }
 
 uint64_t FluenceDoseModel::recordHash() const {
@@ -159,29 +168,45 @@ uint64_t FluenceDoseModel::recordHash() const {
     };
     for (const auto& beam : m_beams) {
         mix(reinterpret_cast<const unsigned char*>(&beam.kernelSlot), sizeof(size_t));
-        if (!beam.records.empty())   // data() may be null for empty records
-            mix(reinterpret_cast<const unsigned char*>(beam.records.data()),
-                beam.records.size() * sizeof(VoxelRecord));
+        if (!beam.records->empty())   // data() may be null for empty records
+            mix(reinterpret_cast<const unsigned char*>(beam.records->data()),
+                beam.records->size() * sizeof(VoxelRecord));
     }
     return hash;
 }
 
 size_t FluenceDoseModel::memoryBytes() const {
     size_t bytes = m_spectra.size() * 6 * m_n * m_n * sizeof(double);
-    for (const auto& b : m_beams) bytes += b.records.capacity() * sizeof(VoxelRecord);
+    for (const auto& b : m_beams) bytes += b.records->capacity() * sizeof(VoxelRecord);
     return bytes;
 }
 
-void FluenceDoseModel::enableCuda(size_t memoryBudgetBytes) {
+void FluenceDoseModel::enableCuda(size_t memoryBudgetBytes, bool forwardOnly) {
+    // Rejected re-enable must be a no-op: the guard runs before m_cuda.reset() so a live backend
+    // survives the throw.
+    if (m_spectraReleased)
+        throw std::runtime_error("FluenceDoseModel: CUDA cannot be (re)enabled after a previous "
+            "enablement released the host kernel spectra needed to rebuild the backend");
     m_cuda.reset();
 #ifdef OPTIRAD_HAS_CUDA
     // CUDA is required: any failure propagates as an exception with the memory numbers from the
     // backend. There is no CPU compute fallback (the warn-and-continue path was removed).
-    m_cuda = std::make_shared<CudaFluenceBackend>(*this, memoryBudgetBytes);
+    // Mutates the model in forward-only streamed mode: shares the voxel-ordered records with the
+    // backend (see CudaFluenceBackend ctor).
+    m_cuda = std::make_shared<CudaFluenceBackend>(*this, memoryBudgetBytes, forwardOnly);
+    // The spectra are uploaded once and only the CPU reference paths read them afterwards; with a
+    // live CUDA backend they are dead weight (6 * n^2 doubles per distinct kernel), so release
+    // them. The CPU reference paths then throw (see addBeamDose); CPU-vs-CUDA tests keep their
+    // reference in a separate model copy, which never enables CUDA.
+    const size_t spectraBytes = m_spectra.size() * 6 * m_n * m_n * sizeof(double);
+    std::vector<Spectrum>().swap(m_spectra);
+    m_spectraReleased = true;
     Logger::info("FluenceDoseModel: CUDA enabled, " + std::to_string(cudaMemoryBytes() / (1024 * 1024)) +
-        " MiB, geometry " + (cudaGeometryResident() ? "resident" : "streamed per beam"));
+        " MiB, geometry " + (cudaGeometryResident() ? "resident" : "streamed per beam") +
+        (forwardOnly ? ", forward-only (no adjoint CSR)" : "") + ", host spectra released (" +
+        std::to_string(spectraBytes / (1024 * 1024)) + " MiB)");
 #else
-    (void)memoryBudgetBytes;
+    (void)memoryBudgetBytes; (void)forwardOnly;
     throw std::runtime_error("FluenceDoseModel: OptiRad requires CUDA for dose calculation, but "
         "CUDA support was not built (configure OPTIRAD_ENABLE_CUDA=ON)");
 #endif
@@ -272,6 +297,9 @@ void FluenceDoseModel::gatherBixels(const Beam& beam, const std::vector<float>& 
 void FluenceDoseModel::addBeamDose(size_t beam, const std::vector<float>& fluence, double* dose) const {
     const auto& br = m_beams.at(beam);
     if (fluence.size() != m_n * m_n) throw std::invalid_argument("FluenceDoseModel: bad fluence image size");
+    if (m_spectraReleased)
+        throw std::logic_error("FluenceDoseModel: CPU reference dose unavailable, the host kernel "
+            "spectra were released when CUDA was enabled on this model");
     const Spectrum& spec = m_spectra[br.kernelSlot];
     Workspace& ws = workspace(m_n);
     const size_t total = m_n * m_n;
@@ -288,7 +316,7 @@ void FluenceDoseModel::addBeamDose(size_t beam, const std::vector<float>& fluenc
         for (size_t p = 0; p < total; ++p) ws.g[k][p] = static_cast<float>(ws.b[p].r);
     }
 
-    for (const auto& rec : br.records) {
+    for (const auto& rec : *br.records) {
         const double v = rec.d[0] * sampleBilinear(ws.g[0].data(), m_n, rec.fx, rec.fz) +
                          rec.d[1] * sampleBilinear(ws.g[1].data(), m_n, rec.fx, rec.fz) +
                          rec.d[2] * sampleBilinear(ws.g[2].data(), m_n, rec.fx, rec.fz);
@@ -298,6 +326,9 @@ void FluenceDoseModel::addBeamDose(size_t beam, const std::vector<float>& fluenc
 
 void FluenceDoseModel::beamGradient(size_t beam, const double* voxelGrad, std::vector<float>& fluenceGrad) const {
     const auto& br = m_beams.at(beam);
+    if (m_spectraReleased)
+        throw std::logic_error("FluenceDoseModel: CPU reference gradient unavailable, the host kernel "
+            "spectra were released when CUDA was enabled on this model");
     const Spectrum& spec = m_spectra[br.kernelSlot];
     Workspace& ws = workspace(m_n);
     const size_t total = m_n * m_n;
@@ -305,7 +336,7 @@ void FluenceDoseModel::beamGradient(size_t beam, const double* voxelGrad, std::v
     std::fill(ws.b.begin(), ws.b.end(), C{0.0, 0.0});
     for (size_t k = 0; k < 3; ++k) {
         std::fill(ws.a.begin(), ws.a.end(), C{0.0, 0.0});
-        for (const auto& rec : br.records) {
+        for (const auto& rec : *br.records) {
             const double gv = voxelGrad[rec.voxel] * rec.d[k];
             if (gv == 0.0) continue;
             const size_t ix = static_cast<size_t>(rec.fx), iz = static_cast<size_t>(rec.fz);
