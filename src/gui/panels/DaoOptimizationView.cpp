@@ -8,6 +8,9 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#if defined(__gnu_linux__)
+#include <malloc.h>  // malloc_trim (glibc extension)
+#endif
 
 namespace optirad {
 
@@ -136,6 +139,13 @@ void DaoOptimizationView::start(std::vector<ObjectiveSpec> specs, const Optimiza
             m_pending.reset();
         }
         m_done = true;
+#if defined(__gnu_linux__)
+        // The DAO run frees a lot of short-lived heap (multi-GB with the OpenMP engine); glibc
+        // keeps the freed memory in its arenas, so RSS stays pinned long after the optimization.
+        // Hand it back now that the result is stored and the worker's temporaries are gone.
+        // Allocator hint only - no effect on results, and skipped on non-glibc platforms.
+        malloc_trim(0);
+#endif
     });
 }
 

@@ -8,6 +8,9 @@
 #include <imgui.h>
 #include <chrono>
 #include <cstdio>
+#if defined(__gnu_linux__)
+#include <malloc.h>  // malloc_trim (glibc extension)
+#endif
 
 namespace optirad {
 
@@ -482,6 +485,13 @@ void ImportedPlanDoseView::start(const GuiAppState::DaoDoseSettings& dose) {
             m_pending.reset();
         }
         m_done = true;
+#if defined(__gnu_linux__)
+        // The dose build frees a lot of short-lived heap (multi-GB with the OpenMP engine); glibc
+        // keeps the freed memory in its arenas, so RSS stays pinned long after the run. Hand it
+        // back now that the result is stored and the worker's temporaries are gone. Allocator hint
+        // only - no effect on results, and skipped on non-glibc platforms.
+        malloc_trim(0);
+#endif
     });
 }
 

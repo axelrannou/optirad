@@ -185,7 +185,11 @@ Shown in the Planning panel when an RTPLAN was imported with the patient.
 
 - **"Compute dose from RTPLAN leaves"** builds the delivered dose of the imported plan's own
   leaf positions and MU (no optimization) on the RTDOSE grid (or the DAO dose settings' grid) and
-  installs it as a selectable dose named `RTPLAN <label> (recomputed)`.
+  installs it as a selectable dose named `RTPLAN <label> (recomputed)`. When the dose worker
+  finishes (here and in the DAO view), it calls glibc `malloc_trim(0)` so the multi-GB of freed
+  heap from the OpenMP dose build is returned to the OS instead of sitting in malloc arenas;
+  setting `MALLOC_ARENA_MAX` in a launch script can further reduce arena growth but is a
+  deployment choice, not an app setting.
 - **Effective output calibration (from RTDOSE).** When the recomputation finishes and an imported
   RTDOSE is available, the panel shows a diagnostic estimate of the effective output calibration:
   the median of the vendor/OptiRad dose ratios over the high-dose, low-gradient voxels of the vendor
