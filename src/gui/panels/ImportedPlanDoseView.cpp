@@ -2,6 +2,7 @@
 #include "../Layout.hpp"
 #include "Theme.hpp"
 #include "core/workflow/ImportedPlanConverter.hpp"
+#include "core/workflow/PlanAnalysis.hpp"
 #include "core/workflow/PlanBuilder.hpp"
 #include "utils/Logger.hpp"
 #include <imgui.h>
@@ -91,6 +92,20 @@ void ImportedPlanDoseView::installPrepared(GuiAppState& state, int importedDoseI
 
 void ImportedPlanDoseView::render(const GuiAppState::DaoDoseSettings& dose) {
     const ImportedPlan* imported = m_state.patientData ? m_state.patientData->getImportedPlan() : nullptr;
+
+    // The calibration state belongs to the patient it was estimated for. A new patient (or a reloaded
+    // one: the shared_ptr identity changes on every import) invalidates it, so a factor from patient A
+    // can never be shown - or applied - against patient B's RTDOSE. (While the worker runs, imports
+    // are blocked by taskRunning, so the worker's writes to m_calib/m_gate cannot race this reset.)
+    if (!m_running && m_state.patientData.get() != m_calibPatient) {
+        m_calibPatient = m_state.patientData.get();
+        m_calib.reset();
+        m_gate.reset();
+        m_pendingScaled.reset();
+        m_lastApplied = false;
+        m_appliedFactor = 1.0;
+    }
+
     if (!imported || imported->beams.empty()) return;
 
     if (!m_state.importedPlan) {
@@ -134,20 +149,108 @@ void ImportedPlanDoseView::render(const GuiAppState::DaoDoseSettings& dose) {
             m_done = false;
             m_state.taskRunning = false;
             if (m_pending && m_pendingPlan == m_state.importedPlan) {
-                const std::string name = "RTPLAN " + (imported->label.empty() ? std::string("dose") : imported->label) +
-                                         " (recomputed)";
-                const int doseId = m_state.doseStore.addDose(name, m_pending->dose, m_pendingGrid);
+                const std::string base = "RTPLAN " +
+                    (imported->label.empty() ? std::string("dose") : imported->label) + " (recomputed)";
+                // m_pending is always the UNSCALED result; when the scaling was applied, m_pendingScaled
+                // holds the scaled copy and is installed second, so it ends up selected. The unscaled
+                // cube stays selectable (views, gamma, DVH) next to the one the user opted into.
+                const int doseId = m_state.doseStore.addDose(base, m_pending->dose, m_pendingGrid);
                 m_state.dosePlans[doseId] = m_pendingPlan;
                 m_state.arcCache[doseId] = {m_pending, -1};
+                m_state.invalidateStatsCache(doseId);
+                if (m_pendingScaled) {
+                    char scaledName[160];
+                    snprintf(scaledName, sizeof(scaledName), "%s scaled x%.4f", base.c_str(),
+                             m_appliedFactor);
+                    const int scaledId = m_state.doseStore.addDose(scaledName, m_pendingScaled->dose,
+                                                                   m_pendingGrid);
+                    m_state.dosePlans[scaledId] = m_pendingPlan;
+                    m_state.arcCache[scaledId] = {m_pendingScaled, -1};
+                    m_state.invalidateStatsCache(scaledId);
+                    m_lastApplied = true;
+                }
                 m_state.syncSelectedDose();
                 m_state.optimizationJustFinished = true;
             }
             m_pending.reset();
+            m_pendingScaled.reset();
             m_pendingGrid.reset();
             m_pendingPlan.reset();
         }
     } else if (!m_status.empty()) {
         ImGui::TextColored(m_failed ? getThemeColors().failText : getThemeColors().passText, "%s", m_status.c_str());
+    }
+
+    // Not while the worker runs: it owns m_gate and m_calib until it is joined.
+    if (!m_running && imported->hasArcs() && m_state.importedPlan) renderCalibration(*imported);
+}
+
+//  Effective output calibration block: the diagnostic estimate, the integrity-gate refusal with its
+//  reason, the opt-in checkbox and the warning that comes with it. See EffectiveOutputCalibration for
+//  what the number means and why it is never written to the machine definition.
+void ImportedPlanDoseView::renderCalibration(const ImportedPlan& imported) {
+    if (!m_gate && !m_calib) return;  // no RTDOSE at the last computation, or none computed yet
+
+    ImGui::Separator();
+    ImGui::TextUnformatted("Effective output calibration (from RTDOSE)");
+
+    if (m_gate && !m_gate->usable) {
+        ImGui::TextColored(getThemeColors().failText, "The RTDOSE cannot be used: %s", m_gate->reason.c_str());
+        return;
+    }
+
+    if (!m_calib) {
+        ImGui::TextDisabled("Run \"Compute dose from RTPLAN leaves\" to estimate it from the imported RTDOSE.");
+        return;
+    }
+    if (!m_calib->ok) {
+        ImGui::TextColored(getThemeColors().warningText, "No estimate: %s", m_calib->problem.c_str());
+        return;
+    }
+
+    char line[192];
+    snprintf(line, sizeof(line), "Calibration from RTDOSE: %.4f  (n=%zu voxels, MAD=%.4f, IQR=%.4f)",
+             m_calib->factor, m_calib->nVoxels, m_calib->mad, m_calib->iqr);
+    // A poor fit is still reported - the number and its spread are information - but it is not
+    // presented as trustworthy: a structurally mismatched pair (partial or boost RTDOSE grid, wrong
+    // plan) yields a median that averages over a distribution with no single scale, and applying it
+    // measurably degrades the agreement instead of improving it.
+    ImGui::TextColored(m_calib->poorFit ? getThemeColors().warningText : getThemeColors().passText,
+                       "%s", line);
+    if (ImGui::IsItemHovered()) {
+        char tip[768];
+        snprintf(tip, sizeof(tip),
+                 "%s\n\nVendor dose >= %.0f%% of its max: %zu voxels; %zu survived the gradient exclusion.\n"
+                 "Ratio quartiles: p25=%.4f  median=%.4f  p75=%.4f\n"
+                 "Source: RTDOSE %s referencing RTPLAN %s\n\n"
+                 "Diagnostic only: OptiRad's dose is unchanged unless the checkbox below is on.",
+                 EffectiveOutputCalibration::describeSelection({}).c_str(),
+                 100.0 * EffectiveOutputCalibration::Options{}.highDoseFraction, m_calib->nHighDose,
+                 m_calib->nVoxels, m_calib->p25, m_calib->factor, m_calib->p75,
+                 m_state.dicomContext.rtDoseSOPInstanceUID.c_str(),
+                 imported.sopInstanceUID.c_str());
+        ImGui::SetTooltip("%s", tip);
+    }
+    if (m_calib->poorFit)
+        ImGui::TextColored(getThemeColors().warningText,
+                           "Poor fit quality (MAD > 2.5%% or IQR > 5%% of the factor) - inspect before applying.");
+
+    ImGui::Checkbox("Apply RTDOSE-derived scaling to this session", &m_applyScaling);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Multiply the recomputed dose by the factor above.\n"
+                          "Session-scoped: the machine definition is not modified.\n"
+                          "Applies to the next computation; both the unscaled and the\n"
+                          "scaled dose are installed in the dose list.%s",
+                          m_calib->poorFit ? "\n\nThe current fit quality is poor: applying it may\n"
+                                             "make the agreement worse, not better." : "");
+
+    if (m_applyScaling) {
+        ImGui::TextColored(getThemeColors().warningText,
+                           "Absolute dose is now calibrated against this RTDOSE - comparisons against it can\n"
+                           "validate SHAPE only, not absolute output.");
+        if (m_lastApplied)
+            ImGui::TextColored(getThemeColors().warningText, "Applied to the installed dose: x%.4f",
+                               m_appliedFactor);
     }
 }
 
@@ -176,7 +279,30 @@ void ImportedPlanDoseView::start(const GuiAppState::DaoDoseSettings& dose) {
     m_pendingPlan = m_state.importedPlan;
     auto delivery = m_state.importedDelivery;
 
-    m_thread = std::thread([this, cfg, resolution, patient, delivery]() {
+    // Drop the previous run's calibration before launching: until this worker fills it again, the
+    // panel must show nothing rather than the last patient's factor.
+    m_calib.reset();
+    m_gate.reset();
+    m_pendingScaled.reset();
+    m_lastApplied = false;
+    m_appliedFactor = 1.0;
+    m_calibPatient = m_state.patientData.get();
+
+    // Everything the calibration needs is captured on the GUI thread: the worker must not touch the
+    // DoseStore. The imported RTDOSE is the entry PatientPanel installs under this name; if the user
+    // renamed it, there is simply no reference dose to estimate against.
+    std::shared_ptr<DoseMatrix> vendorDose;
+    for (const auto& entry : m_state.doseStore.getEntries())
+        if (entry.name == "Imported (DICOM)" && entry.dose) vendorDose = entry.dose;
+    if (!vendorDose)
+        Logger::info("EffectiveOutputCalibration: no imported RTDOSE entry found for calibration "
+                     "(none imported, or the \"Imported (DICOM)\" dose was renamed or removed)");
+    const DicomContext context = m_state.dicomContext;
+    const ImportedPlan importedCopy = *m_state.patientData->getImportedPlan();
+    const bool applyScaling = m_applyScaling;
+
+    m_thread = std::thread([this, cfg, resolution, patient, delivery, vendorDose, context,
+                            importedCopy, applyScaling]() {
         try {
             const Plan& plan = *m_pendingPlan;
             m_pendingGrid = std::make_shared<Grid>(Grid::createDoseGrid(patient->getGrid(), resolution));
@@ -186,6 +312,48 @@ void ImportedPlanDoseView::start(const GuiAppState::DaoDoseSettings& dose) {
                                                   std::lock_guard<std::mutex> lock(m_mutex);
                                                   m_stage = stage;
                                               });
+
+            // Effective output calibration against the vendor RTDOSE: gate first, then the median-ratio
+            // fit on the unscaled dose. The estimate itself never modifies anything; the factor is
+            // applied below only while the checkbox is on, and the log records it either way.
+            if (vendorDose) {
+                const auto gate = EffectiveOutputCalibration::checkVendorRtDose(context, importedCopy);
+                if (!gate.usable) {
+                    m_gate = gate;
+                } else {
+                    const auto est = EffectiveOutputCalibration::estimate(*vendorDose, *result->dose);
+                    m_gate = gate;
+                    m_calib = est;
+                    const std::string src = " (RTDOSE " + context.rtDoseSOPInstanceUID + ", RTPLAN " +
+                                            importedCopy.sopInstanceUID + ")";
+                    if (!est.ok) {
+                        Logger::info("EffectiveOutputCalibration: no estimate from the imported RTDOSE: " +
+                                     est.problem + src);
+                    } else {
+                        Logger::info("EffectiveOutputCalibration: factor=" + std::to_string(est.factor) +
+                                     " from " + std::to_string(est.nVoxels) + " voxels (MAD=" +
+                                     std::to_string(est.mad) + ", IQR=" + std::to_string(est.iqr) +
+                                     (est.poorFit ? ", poor fit" : "") + "), applied=" +
+                                     (applyScaling ? "true" : "false") + src + " | estimator: " +
+                                     EffectiveOutputCalibration::describeSelection({}));
+                        if (applyScaling) {
+                            // The unscaled cube is kept as the primary result and the scaled one is a
+                            // copy, so both are installed: the user can compare or revert without
+                            // recomputing. The history is the same run's, not worth duplicating.
+                            const double f = est.factor;
+                            auto scaled = std::make_shared<ArcPipelineResult>(*result);
+                            scaled->progressHistory.clear();
+                            scaled->dose = std::make_shared<DoseMatrix>(*result->dose);
+                            for (size_t i = 0; i < scaled->dose->size(); ++i) scaled->dose->data()[i] *= f;
+                            scaled->stats = PlanAnalysis::computeStats(*scaled->dose, *patient, *m_pendingGrid,
+                                                                       plan.getPrescribedDose());
+                            m_pendingScaled = std::move(scaled);
+                            m_appliedFactor = f;
+                        }
+                    }
+                }
+            }
+
             const auto& seq = result->sequence;
             char buf[256];
             snprintf(buf, sizeof(buf), "%zu control points | %.0f MU/fraction | %.0f s delivery",

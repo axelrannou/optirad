@@ -3,9 +3,11 @@
 #include "../AppState.hpp"
 #include "core/workflow/ArcPipeline.hpp"
 #include "core/workflow/PlanBuilder.hpp"
+#include "validation/EffectiveOutputCalibration.hpp"
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -40,6 +42,7 @@ public:
 
 private:
     void start(const GuiAppState::DaoDoseSettings& dose);
+    void renderCalibration(const ImportedPlan& imported);
 
     GuiAppState& m_state;
     bool m_useRtDoseGrid = true;
@@ -55,7 +58,20 @@ private:
     // Worker results, installed on the GUI thread
     std::shared_ptr<Plan> m_pendingPlan;
     std::shared_ptr<ArcPipelineResult> m_pending;
+    std::shared_ptr<ArcPipelineResult> m_pendingScaled;  // scaled copy, installed alongside m_pending
     std::shared_ptr<Grid> m_pendingGrid;
+    double m_appliedFactor = 1.0;                    // the factor m_pendingScaled refers to
+    bool m_lastApplied = false;                      // the installed dose carries the factor
+
+    // Effective output calibration from the loaded vendor RTDOSE. The estimate runs automatically in
+    // the compute worker (diagnostic only); the factor is applied to the recomputed dose while
+    // m_applyScaling is set, for that computation only. Session-scoped: never written to a machine file.
+    // All of it is patient-scoped: start() resets it before each run and render() resets it when the
+    // patient changes, so a stale factor can never be shown next to another patient's RTDOSE.
+    bool m_applyScaling = false;
+    const void* m_calibPatient = nullptr;            // patient the calibration state below belongs to
+    std::optional<EffectiveOutputCalibration::Estimate> m_calib;
+    std::optional<EffectiveOutputCalibration::Integrity> m_gate;
 };
 
 } // namespace optirad

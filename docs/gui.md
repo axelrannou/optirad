@@ -30,6 +30,7 @@ The GUI module provides a modern Dear ImGui-based graphical interface for intera
 | `DoseStatsPanel.hpp/cpp` | Plan analysis statistics table |
 | `DVHPanel.hpp/cpp` | Dedicated DVH panel with comparison overlay |
 | `LeafSequencingPanel.hpp/cpp` | Leaf sequencing controls and deliverable-dose results |
+| `panels/ImportedPlanDoseView.hpp/cpp` | Imported RTPLAN summary, dose recomputation from its leaves, RTDOSE output calibration |
 | `BeamPanel.hpp/cpp` | Beam information display |
 | `LogPanel.hpp/cpp` | Log message viewer |
 
@@ -177,6 +178,46 @@ class IPanel {
   - Color indicators
   - Type labels (TARGET/OAR/EXTERNAL)
   - Contour/voxel counts
+
+### ImportedPlanDoseView
+
+Shown in the Planning panel when an RTPLAN was imported with the patient.
+
+- **"Compute dose from RTPLAN leaves"** builds the delivered dose of the imported plan's own
+  leaf positions and MU (no optimization) on the RTDOSE grid (or the DAO dose settings' grid) and
+  installs it as a selectable dose named `RTPLAN <label> (recomputed)`.
+- **Effective output calibration (from RTDOSE).** When the recomputation finishes and an imported
+  RTDOSE is available, the panel shows a diagnostic estimate of the effective output calibration:
+  the median of the vendor/OptiRad dose ratios over the high-dose, low-gradient voxels of the vendor
+  grid (`EffectiveOutputCalibration`, `src/validation/`), with the number of voxels used and the fit
+  quality (MAD and IQR). It is *diagnostic only* — OptiRad's dose is unchanged — unless the
+  **"Apply RTDOSE-derived scaling to this session"** checkbox is on, in which case **both** doses are
+  installed: the unscaled `RTPLAN <label> (recomputed)` and a `... scaled x0.8909` copy, so the
+  original stays selectable for views, gamma and DVH without recomputing. The machine definition is
+  never written to. Applying it is warned about in the panel: absolute dose is then calibrated
+  against that RTDOSE, so comparisons against it validate shape only, not absolute output.
+- **Fit-quality gate.** A well-determined calibration is a *constant* ratio, so the spread of the
+  surviving ratios is small (MAD at the 0.5 % level on a matched pair). When MAD > 2.5 % or IQR > 5 %
+  of the factor, the estimate is shown in amber with "poor fit quality — inspect before applying":
+  a structurally mismatched pair (a partial or boost-only RTDOSE grid, a different plan, a wrong
+  machine model) still yields a median, but one that averages over a distribution with no single
+  scale — applying it measurably *degrades* the agreement. The checkbox remains user-selectable; the
+  number is simply not presented as trustworthy.
+- **Integrity gate.** Before estimating anything, the RTDOSE is checked (PHYSICAL dose type, GY dose
+  units, PLAN summation, present and finite `DoseGridScaling`, `ReferencedRTPlanSequence` matching the
+  imported RTPLAN's SOPInstanceUID, consistent FrameOfReferenceUID). A refusal is shown with its
+  reason — an RTDOSE referencing another plan (e.g. a MIM subtraction file) is not this plan's dose,
+  and a ratio against it would be meaningless, not merely inaccurate. The calibration state is
+  patient-scoped: loading another patient clears it, so a factor from one patient can never be shown
+  or applied against another's RTDOSE.
+- **Provenance.** Every estimate is logged with the factor, its source (RTDOSE SOPInstanceUID and
+  RTPLAN UID), whether it was applied, the fit-quality verdict, and the selection rule, so a run log
+  answers "was this dose calibrated against the same file it is later compared to?".
+- **What the number means on real data.** It is *metric-dependent*, and the spread is information:
+  on Burdenko-001 the median-ratio fit over the high-dose region gives **≈0.891** on the current
+  tree, the iso-point ratio gives **0.880**, and both lie inside the fitted IQR (per-slice medians
+  range 0.884–0.904). Expect **≈0.88–0.89** for that pair depending on the metric quoted — 0.876
+  (an independent audit's inference) is not the target of this estimator.
 
 ### PlanningPanel
 

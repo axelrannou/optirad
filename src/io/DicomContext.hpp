@@ -15,6 +15,19 @@ struct DicomContext {
     // RT Struct SOP Instance UID — to populate the Referenced Structure Set Sequence
     std::string rtStructSOPInstanceUID;
 
+    // RT Dose identity and integrity (filled when an RTDOSE is imported; empty otherwise). These
+    // let a comparison against the vendor dose be *gated* before it is trusted: an RTDOSE whose
+    // ReferencedRTPlanSequence points at another plan (a MIM subtraction file, for instance) is not
+    // the dose of the plan being recomputed, and a ratio against it is meaningless, not inaccurate.
+    std::string rtDoseSOPInstanceUID;
+    std::string rtDoseFrameOfReferenceUID;
+    std::string rtDoseReferencedRTPlanUID;   // first ReferencedRTPlanSequence item
+    std::string rtDoseDoseType;              // PHYSICAL, REFLECTED, ...
+    std::string rtDoseDoseUnits;             // GY (what OptiRad reads the pixels as), otherwise the values are not Gy
+    std::string rtDoseDoseSummationType;     // PLAN, BEAM, FRACTION, IORT, ...
+    bool   rtDoseHasDoseGridScaling = false;  // false when the tag is absent (the importer's 1.0 is a default)
+    double rtDoseDoseGridScaling = 1.0;
+
     // Study date/time (from CT, YYYYMMDD / HHMMSS)
     std::string studyDate;
     std::string studyTime;

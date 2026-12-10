@@ -830,7 +830,31 @@ std::pair<std::shared_ptr<DoseMatrix>, std::shared_ptr<Grid>> DicomImporter::imp
 
     // Dose grid scaling factor
     Float64 doseGridScaling = 1.0;
-    ds->findAndGetFloat64(DCM_DoseGridScaling, doseGridScaling);
+    const bool hasDoseGridScaling = ds->findAndGetFloat64(DCM_DoseGridScaling, doseGridScaling).good();
+
+    // Identity and integrity attributes, kept for the RTDOSE comparison gate (see DicomContext and
+    // EffectiveOutputCalibration::checkVendorRtDose). The dose values themselves are already loaded
+    // with the 1.0 default when DoseGridScaling is missing; the gate is what stops that silent
+    // default from being trusted as a calibration reference.
+    m_context.rtDoseSOPInstanceUID = readString(ds, DCM_SOPInstanceUID);
+    m_context.rtDoseFrameOfReferenceUID = readString(ds, DCM_FrameOfReferenceUID);
+    m_context.rtDoseDoseType = readString(ds, DCM_DoseType);
+    m_context.rtDoseDoseUnits = readString(ds, DCM_DoseUnits);
+    m_context.rtDoseDoseSummationType = readString(ds, DCM_DoseSummationType);
+    m_context.rtDoseHasDoseGridScaling = hasDoseGridScaling;
+    m_context.rtDoseDoseGridScaling = doseGridScaling;
+    m_context.rtDoseReferencedRTPlanUID.clear();
+    const auto refPlans = sequenceItems(ds, DCM_ReferencedRTPlanSequence);
+    if (refPlans.size() > 1)
+        Logger::warn("RT Dose: " + std::to_string(refPlans.size()) +
+                     " referenced RT Plans; only the first is used for the integrity check");
+    if (!refPlans.empty())
+        m_context.rtDoseReferencedRTPlanUID = readString(refPlans.front(), DCM_ReferencedSOPInstanceUID);
+    Logger::info("RT Dose: DoseType=" + (m_context.rtDoseDoseType.empty() ? std::string("<absent>") : m_context.rtDoseDoseType) +
+                 ", DoseSummationType=" +
+                 (m_context.rtDoseDoseSummationType.empty() ? std::string("<absent>") : m_context.rtDoseDoseSummationType) +
+                 ", referenced plan UID=" +
+                 (m_context.rtDoseReferencedRTPlanUID.empty() ? std::string("<none>") : m_context.rtDoseReferencedRTPlanUID));
 
     // BitsAllocated determines pixel word size (typically 32 for RT Dose)
     Uint16 bitsAllocated = 32;

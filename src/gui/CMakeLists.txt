@@ -73,6 +73,7 @@ target_link_libraries(optirad_gui PUBLIC
     optirad_geometry
     optirad_optimization
     optirad_phsp
+    optirad_validation
     imgui
     OpenGL::GL
     glfw

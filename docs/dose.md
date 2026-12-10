@@ -144,6 +144,12 @@ Both multiplications are by exactly 1.0 for every shipped machine (IEEE `x * 1.0
 bytes — the hash is expected to move. Reported MU, delivery timing and exported DICOM meterset values
 are machine MU and are **not** scaled: the calibration is a dose property, not an MU property.
 
+`output_cGy_per_MU` is machine-level and comes from commissioning. A weaker, plan-level quantity — the
+factor that would have made OptiRad reproduce a specific vendor RTDOSE — is estimated separately as the
+*effective output calibration* (`EffectiveOutputCalibration`, `src/validation/`, shown in the imported
+RTPLAN panel; see [GUI Module](gui.md#importedplandoseview)). It is never written into a machine file
+and never applied by the engine: it is a property of the plan/vendor-dose pair, not of the machine.
+
 ### DoseEngineFactory
 
 ```cpp

@@ -302,6 +302,16 @@ target_include_directories(test_gamma_analysis PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_gamma_analysis PRIVATE optirad_validation GTest::gtest GTest::gtest_main)
 add_test(NAME GammaAnalysisTest COMMAND test_gamma_analysis)
 
+add_executable(test_effective_output_calibration
+    validation/test_effective_output_calibration.cpp
+)
+target_include_directories(test_effective_output_calibration PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_effective_output_calibration PRIVATE optirad_validation GTest::gtest GTest::gtest_main)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(test_effective_output_calibration PRIVATE OpenMP::OpenMP_CXX)
+endif()
+add_test(NAME EffectiveOutputCalibrationTest COMMAND test_effective_output_calibration)
+
 add_executable(test_water_phantom
     validation/test_water_phantom.cpp
 )

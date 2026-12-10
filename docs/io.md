@@ -120,6 +120,15 @@ caches RTDOSE for `takeImportedDose()`. Next,
 `importRTPlan()` reads the optional plan. The optional status callbacks describe
 the current operation; stages without measurable progress use animated bars.
 
+When an RTDOSE is imported, `DicomContext` also records its identity and integrity attributes —
+`rtDoseSOPInstanceUID`, `rtDoseFrameOfReferenceUID`, `rtDoseReferencedRTPlanUID`,
+`rtDoseDoseType`, `rtDoseDoseUnits`, `rtDoseDoseSummationType`, and `rtDoseDoseGridScaling` together
+with `rtDoseHasDoseGridScaling` (false when the tag is absent, since the importer's 1.0 is only a
+default). These feed the RTDOSE integrity gate of `EffectiveOutputCalibration`
+(`src/validation/`), which refuses to treat an RTDOSE that references a different plan, has a
+non-PHYSICAL dose type, dose units other than GY, or lacks `DoseGridScaling` as a calibration
+reference.
+
 #### Conditional Compilation
 
 When DCMTK is not available (`OPTIRAD_HAS_DCMTK` not defined), the importer provides stub implementations that log an error and return nullptr.
