@@ -269,6 +269,137 @@ TEST(RTPlanImportTest, ContextCarriesCtPatientPosition) {
 }
 
 // ============================================================================
+// Fraction-count cross-check (Burdenko-019 class): warning-only, no behaviour change
+// ============================================================================
+
+namespace {
+
+// Exports a plan with the given fraction count and prescription, patches the exported file's
+// first FractionGroupSequence item with a DosePerFraction (300A,0087) value when non-null, and
+// returns the importer's verdict. DosePerFraction is absent from this DCMTK's dictionary, so it
+// is written by raw tag with an explicit VR, mirroring how the importer reads it back.
+std::shared_ptr<ImportedPlan> importPlanWithDosePerFraction(const std::filesystem::path& dir, int numFractions,
+                                            double prescribedDose, const char* dosePerFraction) {
+    Plan plan;
+    Machine machine;
+    MachineMeta meta;
+    meta.name = "Test";
+    meta.SAD = 1000.0;
+    machine.setMeta(meta);
+    plan.setMachine(machine);
+    plan.setNumOfFractions(numFractions);
+    plan.setPrescribedDose(prescribedDose);
+
+    Stf stf;
+    Beam beam;
+    beam.setGantryAngle(0.0);
+    beam.setSAD(1000.0);
+    beam.setIsocenter({0.0, 0.0, 0.0});
+    stf.addBeam(beam);
+
+    LeafSequenceResult seq;
+    seq.leafPairBoundariesZ = {-5.0, 0.0, 5.0};
+    Aperture segment;
+    segment.bankA = {-10.0, -8.0};
+    segment.bankB = {10.0, 6.0};
+    segment.weight = 1.0;
+    segment.segmentIndex = 0;
+    seq.segments.push_back(segment);
+    seq.totalMU = 1.0;
+
+    std::string uid;
+    if (!DicomExporter().exportRTPlan(plan, stf, {seq}, DicomContext{}, dir.string(), &uid))
+        return nullptr;
+    const std::filesystem::path file = dir / ("RP." + uid + ".dcm");
+    if (dosePerFraction) {
+        DcmFileFormat ff;
+        if (ff.loadFile(file.c_str()).bad()) return nullptr;
+        DcmItem* fg = nullptr;
+        if (ff.getDataset()->findAndGetSequenceItem(DCM_FractionGroupSequence, fg, 0).bad())
+            return nullptr;
+        static const DcmTagKey kDosePerFraction(0x300a, 0x0087);
+        auto* el = new DcmDecimalString(kDosePerFraction);
+        el->putString(dosePerFraction);
+        if (fg->insert(el, OFTrue).bad()) { delete el; return nullptr; }
+        if (ff.saveFile(file.c_str(), EXS_LittleEndianExplicit).bad()) return nullptr;
+    }
+    DicomImporter importer;
+    return importer.importRTPlan(file.string());
+}
+
+bool hasFractionMismatchWarning(const ImportedPlan& p) {
+    for (const auto& w : p.warnings)
+        if (w.find("fraction count disagrees") != std::string::npos) return true;
+    return false;
+}
+
+} // namespace
+
+// The 019 failure mode: NumberOfFractionsPlanned far below prescription/DosePerFraction. The
+// importer must warn and must NOT change the header count it reports (auto-correction is a
+// clinical decision).
+TEST(RTPlanImportTest, WarnsWhenDosePerFractionDisagreesWithFractionCount) {
+    const auto dir = std::filesystem::temp_directory_path() / "optirad_test_rtplan_fracmismatch";
+    const ScopedTempDir cleanup{dir};
+    std::filesystem::create_directories(dir);
+    // 3 header fractions, 67.65 Gy at 2.04 Gy/fraction implies 33.
+    auto p = importPlanWithDosePerFraction(dir, 3, 67.65, "2.04");
+    ASSERT_NE(p, nullptr);
+    EXPECT_TRUE(hasFractionMismatchWarning(*p));
+    EXPECT_EQ(p->numFractions, 3);  // unchanged: warning only
+}
+
+// Consistent sources must stay silent, within a 1 % tolerance band on both sides.
+TEST(RTPlanImportTest, NoFractionWarningWhenDosePerFractionAgrees) {
+    const auto dir = std::filesystem::temp_directory_path() / "optirad_test_rtplan_fracagree";
+    const ScopedTempDir cleanup{dir};
+    std::filesystem::create_directories(dir);
+    auto p = importPlanWithDosePerFraction(dir, 30, 60.0, "2.0");
+    ASSERT_NE(p, nullptr);
+    EXPECT_FALSE(hasFractionMismatchWarning(*p));
+
+    const auto dir2 = std::filesystem::temp_directory_path() / "optirad_test_rtplan_fracagree2";
+    const ScopedTempDir cleanup2{dir2};
+    std::filesystem::create_directories(dir2);
+    // 0.5 % disagreement is inside the tolerance and must not warn.
+    p = importPlanWithDosePerFraction(dir2, 30, 60.3, "2.0");
+    ASSERT_NE(p, nullptr);
+    EXPECT_FALSE(hasFractionMismatchWarning(*p));
+}
+
+// Plans without DosePerFraction (all cohort RTPLANs) cannot be cross-checked and must not warn.
+TEST(RTPlanImportTest, NoFractionWarningWithoutDosePerFraction) {
+    const auto dir = std::filesystem::temp_directory_path() / "optirad_test_rtplan_fracnodpf";
+    const ScopedTempDir cleanup{dir};
+    std::filesystem::create_directories(dir);
+    auto p = importPlanWithDosePerFraction(dir, 30, 60.0, nullptr);
+    ASSERT_NE(p, nullptr);
+    EXPECT_FALSE(hasFractionMismatchWarning(*p));
+    EXPECT_EQ(p->numFractions, 30);
+}
+
+// The 1 % tolerance is a strict ">", so a disagreement of exactly 1 % must stay silent and one
+// hair past it must warn. The numbers are chosen so every step is exact in binary floating point:
+// 200.0 / 2.0 = 100.0 implied vs 99 header fractions gives diff = 1.0 and 0.01 * 100.0 = 1.0
+// exactly (both values are representable), pinning the boundary without float noise.
+TEST(RTPlanImportTest, FractionToleranceBoundaryIsExact) {
+    const auto dir = std::filesystem::temp_directory_path() / "optirad_test_rtplan_fractol";
+    const ScopedTempDir cleanup{dir};
+    std::filesystem::create_directories(dir);
+    auto p = importPlanWithDosePerFraction(dir, 99, 200.0, "2.0");
+    ASSERT_NE(p, nullptr);
+    EXPECT_FALSE(hasFractionMismatchWarning(*p));  // exactly 1 %: inside the tolerance
+
+    const auto dir2 = std::filesystem::temp_directory_path() / "optirad_test_rtplan_fractol2";
+    const ScopedTempDir cleanup2{dir2};
+    std::filesystem::create_directories(dir2);
+    // 200.02 / 2.0 = 100.01 implied vs 99: diff 1.01 > 1.0001 % of implied.
+    p = importPlanWithDosePerFraction(dir2, 99, 200.02, "2.0");
+    ASSERT_NE(p, nullptr);
+    EXPECT_TRUE(hasFractionMismatchWarning(*p));
+}
+
+// ============================================================================
 // Arc-asymmetry guard: delivered dose per MU must follow the DICOM fluence ratio
 // ============================================================================
 

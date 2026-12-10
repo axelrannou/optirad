@@ -427,7 +427,12 @@ void ImportedPlanDoseView::start(const GuiAppState::DaoDoseSettings& dose) {
             // fit on the unscaled dose. The estimate itself never modifies anything; the factor is
             // applied below only while the checkbox is on, and the log records it either way.
             if (vendorDose) {
-                const auto gate = EffectiveOutputCalibration::checkVendorRtDose(context, importedCopy);
+                // Two gate arms: the DICOM-attribute integrity check, then the prescription-sanity
+                // check on the loaded dose (a partial/boost grid is internally consistent and would
+                // pass the estimator's MAD/IQR fit-quality gate while being the wrong reference).
+                auto gate = EffectiveOutputCalibration::checkVendorRtDose(context, importedCopy);
+                if (gate.usable)
+                    gate = EffectiveOutputCalibration::checkPrescriptionSanity(*vendorDose, importedCopy);
                 if (!gate.usable) {
                     m_gate = gate;
                 } else {

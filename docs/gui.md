@@ -206,9 +206,16 @@ Shown in the Planning panel when an RTPLAN was imported with the patient.
   machine model) still yields a median, but one that averages over a distribution with no single
   scale — applying it measurably *degrades* the agreement. The checkbox remains user-selectable; the
   number is simply not presented as trustworthy.
-- **Integrity gate.** Before estimating anything, the RTDOSE is checked (PHYSICAL dose type, GY dose
-  units, PLAN summation, present and finite `DoseGridScaling`, `ReferencedRTPlanSequence` matching the
-  imported RTPLAN's SOPInstanceUID, consistent FrameOfReferenceUID). A refusal is shown with its
+- **Integrity gate.** Before estimating anything, the RTDOSE is checked in two arms. The attribute
+  arm covers the DICOM metadata (PHYSICAL dose type, GY dose units, PLAN summation, present and
+  finite `DoseGridScaling`, `ReferencedRTPlanSequence` matching the imported RTPLAN's SOPInstanceUID,
+  consistent FrameOfReferenceUID). The prescription-sanity arm compares the loaded dose grid itself:
+  a whole-course PLAN summation must reach at least the prescription, so an RTDOSE whose maximum is
+  below 90 % of `ImportedPlan::prescribedDose` is refused as a partial or boost-only grid (the
+  Burdenko-029 class: a 10.5 Gy max against a 64 Gy prescription that was internally consistent
+  enough to pass the fit-quality gate with MAD 2.35 %). The check is one-sided — boost and
+  multi-course plans legitimately exceed the prescription — and is skipped when the plan carries no
+  prescription. A refusal is shown with its
   reason — an RTDOSE referencing another plan (e.g. a MIM subtraction file) is not this plan's dose,
   and a ratio against it would be meaningless, not merely inaccurate. The calibration state is
   patient-scoped: loading another patient clears it, so a factor from one patient can never be shown

@@ -128,6 +128,42 @@ public:
      */
     static Integrity checkVendorRtDose(const DicomContext& context, const ImportedPlan& plan);
 
+    /**
+     * Prescription-sanity arm of the RTDOSE gate, run after checkVendorRtDose() on the loaded
+     * vendor dose. Refuses an RTDOSE whose maximum is implausibly far below the plan's
+     * prescription.
+     *
+     * A whole-course PLAN summation always contains the prescription: the prescription is the dose
+     * level the target is meant to receive and the plan's hot spot sits at or above it. The
+     * Burdenko cohort's empirical floor is 0.968x (Burdenko-019: RTDOSE max 65.47 Gy against a
+     * 67.65 Gy prescription; the other clean patients ran 62.4-69.1 Gy against 60-66 Gy Rx, at or
+     * above their own Rx). A grid whose maximum is far below the
+     * prescription is therefore not the plan's whole-course dose at all - it is a partial or
+     * boost-only grid (Burdenko-029: RTDOSE max 10.53 Gy against a 64 Gy prescription, 0.16x).
+     *
+     * This cannot be caught by the estimator's MAD/IQR fit-quality gate, and that is the point of
+     * checking it here: a partial grid can be internally *consistent* - a uniform scale over the
+     * region it covers - so its ratio distribution is tight and the fit comes back green (029
+     * returned factor 1.4874 with MAD 2.35 %, under the 2.5 % threshold) while being the wrong
+     * reference entirely. The refusal is also the right verdict rather than a poorFit flag: the
+     * reference itself is untrustworthy, and no rescaling of the recomputation against a
+     * different dose makes physical sense.
+     *
+     * The check is one-sided (too LOW only): multi-course and boost plans legitimately carry an
+     * RTDOSE maximum above the prescription. When the plan carries no prescription (ImportedPlan::
+     * prescribedDose <= 0, e.g. an RTPLAN without a target dose reference), the check is skipped -
+     * there is nothing to compare against, and the estimator needs the plan's own dose scale
+     * downstream anyway.
+     */
+    static Integrity checkPrescriptionSanity(const DoseMatrix& vendorDose, const ImportedPlan& plan);
+
+    /// The refusal threshold of checkPrescriptionSanity(): vendor max below this fraction of the
+    /// prescription is refused. 0.9 leaves a ~7 % margin under the cohort's empirical floor of
+    /// 0.968x (Burdenko-019) while still catching the observed partial grids (029 at 0.16x, 030 at
+    /// 0.547x); the nearest refusal sits far below the threshold, so the gap between the two
+    /// populations is wide.
+    static constexpr double kMinVendorMaxToPrescription = 0.9;
+
     /// Human-readable summary of the selection rule, for the run log and the UI.
     static std::string describeSelection(const Options& options);
 };

@@ -187,6 +187,37 @@ EffectiveOutputCalibration::checkVendorRtDose(const DicomContext& context, const
     return out;
 }
 
+EffectiveOutputCalibration::Integrity
+EffectiveOutputCalibration::checkPrescriptionSanity(const DoseMatrix& vendorDose,
+                                                    const ImportedPlan& plan) {
+    Integrity out;
+    auto refuse = [&](const std::string& why) { out.reason = why; return out; };
+
+    // No prescription in the plan (no target dose reference, or an RTPLAN that was never loaded):
+    // there is no reference level to test against, so the arm is skipped rather than guessed.
+    if (!(plan.prescribedDose > 0.0) || !std::isfinite(plan.prescribedDose)) {
+        out.usable = true;
+        return out;
+    }
+    const double vendorMax = vendorDose.getMax();
+    if (!(vendorMax > 0.0) || !std::isfinite(vendorMax))
+        return refuse("the vendor dose has no positive finite maximum");
+
+    if (vendorMax < kMinVendorMaxToPrescription * plan.prescribedDose) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "RTDOSE maximum %.2f Gy is %.0f%% of the %.2f Gy prescription",
+                 vendorMax, 100.0 * vendorMax / plan.prescribedDose, plan.prescribedDose);
+        // "appears to be": the refusal is a strong inference, not a certainty - a multi-course plan
+        // whose prescription is per-course while the RTDOSE covers a single course would also trip
+        // this arm (still the right verdict for calibration: the grid is not the full-course dose).
+        return refuse(std::string(buf) +
+                      "; a whole-course PLAN summation reaches at least the prescription, so this "
+                      "appears to be a partial or boost-only grid, not the plan's dose");
+    }
+    out.usable = true;
+    return out;
+}
+
 std::string EffectiveOutputCalibration::describeSelection(const Options& opt) {
     char buf[256];
     snprintf(buf, sizeof(buf),

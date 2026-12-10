@@ -298,6 +298,65 @@ TEST(EffectiveOutputCalibrationGate, RefusesFrameOfReferenceMismatch) {
     EXPECT_TRUE(EffectiveOutputCalibration::checkVendorRtDose(c, validPlan()).usable);
 }
 
+// ---- Prescription-sanity arm (Burdenko-029 class: internally consistent partial grids) ----
+
+TEST(EffectiveOutputCalibrationPrescriptionSanity, RefusesPartialGridFarBelowPrescription) {
+    // The 029 cohort case: a 10 Gy cube against a 60 Gy prescription (0.17x) is a partial/boost
+    // grid; MAD/IQR cannot see it because the grid is uniformly scaled over its own region.
+    auto plan = validPlan();
+    plan.prescribedDose = 60.0;
+    const auto g = EffectiveOutputCalibration::checkPrescriptionSanity(makeCube(6, 2.0, 10.0), plan);
+    EXPECT_FALSE(g.usable);
+    EXPECT_NE(g.reason.find("10.00 Gy"), std::string::npos) << g.reason;
+    EXPECT_NE(g.reason.find("60.00 Gy"), std::string::npos) << g.reason;
+}
+
+TEST(EffectiveOutputCalibrationPrescriptionSanity, AcceptsFullCourseGridAtOrAbovePrescription) {
+    // Clean cohort patients: RTDOSE max 62.4-69.1 Gy against 60-66 Gy prescriptions.
+    auto plan = validPlan();
+    plan.prescribedDose = 60.0;
+    EXPECT_TRUE(EffectiveOutputCalibration::checkPrescriptionSanity(makeCube(6, 2.0, 65.0), plan).usable);
+    EXPECT_TRUE(EffectiveOutputCalibration::checkPrescriptionSanity(makeCube(6, 2.0, 60.0), plan).usable);
+    // Just under the 0.9 threshold is refused; just over is accepted.
+    EXPECT_FALSE(EffectiveOutputCalibration::checkPrescriptionSanity(makeCube(6, 2.0, 53.9), plan).usable);
+    EXPECT_TRUE(EffectiveOutputCalibration::checkPrescriptionSanity(makeCube(6, 2.0, 54.1), plan).usable);
+}
+
+TEST(EffectiveOutputCalibrationPrescriptionSanity, AcceptsBoostGridAbovePrescription) {
+    // The check is one-sided: multi-course/boost plans legitimately exceed the prescription.
+    auto plan = validPlan();
+    plan.prescribedDose = 60.0;
+    EXPECT_TRUE(EffectiveOutputCalibration::checkPrescriptionSanity(makeCube(6, 2.0, 80.0), plan).usable);
+}
+
+TEST(EffectiveOutputCalibrationPrescriptionSanity, SkippedWhenPrescriptionUnavailable) {
+    // No RTPLAN prescription (absent or zero): no reference level exists, so the arm passes.
+    auto plan = validPlan();
+    EXPECT_TRUE(EffectiveOutputCalibration::checkPrescriptionSanity(makeCube(6, 2.0, 10.0), plan).usable);
+    plan.prescribedDose = 0.0;
+    EXPECT_TRUE(EffectiveOutputCalibration::checkPrescriptionSanity(makeCube(6, 2.0, 10.0), plan).usable);
+    // A non-finite prescription is treated the same way: no usable reference, arm skipped.
+    plan.prescribedDose = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_TRUE(EffectiveOutputCalibration::checkPrescriptionSanity(makeCube(6, 2.0, 10.0), plan).usable);
+    plan.prescribedDose = std::numeric_limits<double>::infinity();
+    EXPECT_TRUE(EffectiveOutputCalibration::checkPrescriptionSanity(makeCube(6, 2.0, 10.0), plan).usable);
+    // With a prescription, an all-zero/empty vendor grid still cannot be a plan dose.
+    plan.prescribedDose = 60.0;
+    EXPECT_FALSE(EffectiveOutputCalibration::checkPrescriptionSanity(makeCube(6, 2.0, 0.0), plan).usable);
+    // Nor can a grid whose maximum is NaN (a corrupt voxel): refused, not skipped.
+    EXPECT_FALSE(EffectiveOutputCalibration::checkPrescriptionSanity(
+        makeCube(6, 2.0, std::numeric_limits<double>::quiet_NaN()), plan).usable);
+}
+
+// The comparison is a strict "<", so a grid sitting exactly on the 0.9x floor is accepted.
+TEST(EffectiveOutputCalibrationPrescriptionSanity, ExactThresholdBoundaryIsAccepted) {
+    auto plan = validPlan();
+    plan.prescribedDose = 60.0;
+    // 0.9 * 60.0 == 54.0 is exact in binary floating point, so this pins the strict inequality.
+    ASSERT_EQ(0.9 * 60.0, 54.0);
+    EXPECT_TRUE(EffectiveOutputCalibration::checkPrescriptionSanity(makeCube(6, 2.0, 54.0), plan).usable);
+}
+
 TEST(EffectiveOutputCalibration, DescribeSelectionMentionsTheRules) {
     const std::string s = EffectiveOutputCalibration::describeSelection({});
     EXPECT_NE(s.find("median"), std::string::npos) << s;

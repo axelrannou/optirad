@@ -127,7 +127,27 @@ with `rtDoseHasDoseGridScaling` (false when the tag is absent, since the importe
 default). These feed the RTDOSE integrity gate of `EffectiveOutputCalibration`
 (`src/validation/`), which refuses to treat an RTDOSE that references a different plan, has a
 non-PHYSICAL dose type, dose units other than GY, or lacks `DoseGridScaling` as a calibration
-reference.
+reference. A second gate arm, `checkPrescriptionSanity()`, runs on the loaded dose grid at the
+panel call site and refuses an RTDOSE whose maximum is below 90 % of the plan prescription
+(partial/boost-only grids; see `docs/gui.md`).
+
+`importRTPlan()` also cross-checks the fraction count when the first FractionGroup carries
+`DosePerFraction` (300A,0087): if `TargetPrescriptionDose / DosePerFraction` disagrees with
+`NumberOfFractionsPlanned` by more than 1 %, a warning is pushed to `ImportedPlan::warnings`
+(surfaced by the Patient panel through `Logger::warn`). This is the Burdenko-019 class — a header
+count of 3 against a 67.65 Gy prescription at 2.04 Gy/fraction, which scales every delivered dose
+because `machineMuPerWeight` divides by the fraction count. The importer **never** corrects the
+count: choosing between the header and the prescription arithmetic is a clinical decision. The plan
+label (free text such as `Arc3_2Gy_33Fr:1`) is deliberately not parsed, and the RT Frame of
+Reference Sequence `PlannedFrameCount` is not used (absent from the cohort and from this DCMTK's
+dictionary). No RTPLAN in the Burdenko cohort carries 300A,0087, so this check never fires on the
+cohort; it guards future/vendor-compliant imports.
+
+Known false-refuse case for the prescription-sanity arm: a multi-course plan whose
+`TargetPrescriptionDose` covers one course while the RTDOSE sums the whole course (or the reverse)
+trips the 90 % floor and is refused. For calibration purposes that verdict is arguably correct —
+the gate compares the grid against the prescription it can actually see, and a mismatch between
+those two scopes means the reference is not the plan's full-course dose.
 
 #### Conditional Compilation
 

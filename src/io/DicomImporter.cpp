@@ -11,9 +11,11 @@
 #include "utils/Logger.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <map>
 #include <optional>
 #include <sstream>
+#include <string>
 
 #ifdef OPTIRAD_HAS_DCMTK
 #include <dcmtk/dcmdata/dctk.h>
@@ -572,6 +574,30 @@ std::string readString(DcmItem* item, const DcmTagKey& tag) {
     return first == std::string::npos ? std::string() : out.substr(first, last - first + 1);
 }
 
+// DosePerFraction (300A,0087) is absent from this DCMTK's dictionary, so it must be addressed by
+// raw tag, and it round-trips as VR UN. findAndGetFloat64 rejects unknown tags, and the string
+// accessors return UN's hex-escaped form ("32\2e\30\20" for "2.0"), which stod would misparse;
+// the octet accessor returns the raw bytes, so it is tried first.
+// stod is lenient: it parses a leading numeric prefix and ignores trailing bytes (DS padding),
+// and throws on non-numeric content, which yields nullopt (no cross-check, no warning).
+std::optional<double> readDosePerFraction(DcmItem* item) {
+    static const DcmTagKey kDosePerFraction(0x300a, 0x0087);
+    if (!item) return std::nullopt;
+    DcmElement* el = nullptr;
+    unsigned char* buf = nullptr;
+    if (item->findAndGetElement(kDosePerFraction, el).good() && el &&
+        el->getUint8Array(buf).good() && el->getLength() > 0 && buf) {
+        try { return std::stod(std::string(reinterpret_cast<char*>(buf), el->getLength())); }
+        catch (...) {}
+        return std::nullopt;
+    }
+    OFString str;
+    if (item->findAndGetOFStringArray(kDosePerFraction, str).good()) {
+        try { return std::stod(str.c_str()); } catch (...) {}
+    }
+    return std::nullopt;
+}
+
 std::vector<DcmItem*> sequenceItems(DcmItem* parent, const DcmTagKey& tag) {
     std::vector<DcmItem*> out;
     DcmSequenceOfItems* seq = nullptr;
@@ -630,6 +656,29 @@ std::shared_ptr<ImportedPlan> DicomImporter::importRTPlan(const std::string& fil
         const bool target = readString(ref, DCM_DoseReferenceType) == "TARGET";
         if (plan->prescribedDose <= 0.0 || target) plan->prescribedDose = *dose;
         if (target) break;
+    }
+
+    // Fraction-count cross-check (Burdenko-019 class): a header fraction count that disagrees with
+    // the prescription arithmetic silently scales every delivered dose, because machineMuPerWeight
+    // divides by it. When the fraction group carries DosePerFraction (300A,0087), the prescription
+    // and the per-fraction dose imply a fraction count; if it disagrees with NumberOfFractionsPlanned
+    // by more than 1 %, warn. WARNING ONLY - the header count is kept as-is: deciding which source
+    // is right is a clinical judgement, not an import decision. The plan label (free text like
+    // "Arc3_2Gy_33Fr:1") is deliberately not parsed.
+    if (!fractionGroups.empty() && plan->numFractions > 0 && plan->prescribedDose > 0.0) {
+        const auto dosePerFraction = readDosePerFraction(fractionGroups.front());
+        if (dosePerFraction && *dosePerFraction > 0.0) {
+            const double implied = plan->prescribedDose / *dosePerFraction;
+            if (std::abs(implied - plan->numFractions) > 0.01 * implied) {
+                char buf[256];
+                snprintf(buf, sizeof(buf),
+                         "fraction count disagrees with the prescription arithmetic: "
+                         "NumberOfFractionsPlanned is %d but %.2f Gy at %.3g Gy/fraction implies "
+                         "%.1f fraction(s); the header count is used, check the plan",
+                         plan->numFractions, plan->prescribedDose, *dosePerFraction, implied);
+                plan->warnings.push_back(buf);
+            }
+        }
     }
 
     int skipped = 0;
