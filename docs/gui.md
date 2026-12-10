@@ -193,9 +193,12 @@ Shown in the Planning panel when an RTPLAN was imported with the patient.
   quality (MAD and IQR). It is *diagnostic only* — OptiRad's dose is unchanged — unless the
   **"Apply RTDOSE-derived scaling to this session"** checkbox is on, in which case **both** doses are
   installed: the unscaled `RTPLAN <label> (recomputed)` and a `... scaled x0.8909` copy, so the
-  original stays selectable for views, gamma and DVH without recomputing. The machine definition is
-  never written to. Applying it is warned about in the panel: absolute dose is then calibrated
-  against that RTDOSE, so comparisons against it validate shape only, not absolute output.
+  original stays selectable for views, gamma and DVH without recomputing. Toggling the checkbox on
+  *after* a computation scales the installed cube on the spot (deep copy × factor, stats recomputed,
+  no GPU work); toggling it off leaves the installed scaled entry in place — dose entries are
+  immutable once installed. The machine definition is never written to. Applying it is warned
+  about in the panel: absolute dose is then calibrated against that RTDOSE, so comparisons against
+  it validate shape only, not absolute output.
 - **Fit-quality gate.** A well-determined calibration is a *constant* ratio, so the spread of the
   surviving ratios is small (MAD at the 0.5 % level on a matched pair). When MAD > 2.5 % or IQR > 5 %
   of the factor, the estimate is shown in amber with "poor fit quality — inspect before applying":

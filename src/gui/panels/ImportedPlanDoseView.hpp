@@ -44,6 +44,15 @@ private:
     void start(const GuiAppState::DaoDoseSettings& dose);
     void renderCalibration(const ImportedPlan& imported);
 
+    /// Builds the scaled dose immediately from the installed unscaled recomputed result (deep copy of
+    /// its cube, multiplied by the estimated factor, stats recomputed) and installs it as selected,
+    /// instead of forcing a full recomputation. No-op with no valid estimate or no installed source;
+    /// sets m_scaleHint then. Re-toggling with the same source and factor re-selects the existing
+    /// entry rather than installing a duplicate. Runs on the GUI thread: no GPU work, but the copy +
+    /// scale + stats over a large grid (8 B/voxel cube, per-structure-voxel sampling) is a visible
+    /// single-action hitch on click - acceptable versus the complexity of a one-shot worker.
+    bool installScaledFromInstalledResult(const ImportedPlan& imported);
+
     GuiAppState& m_state;
     bool m_useRtDoseGrid = true;
 
@@ -72,6 +81,14 @@ private:
     const void* m_calibPatient = nullptr;            // patient the calibration state below belongs to
     std::optional<EffectiveOutputCalibration::Estimate> m_calib;
     std::optional<EffectiveOutputCalibration::Integrity> m_gate;
+
+    // Instant scaling: the dose entries the last computation installed, so toggling the checkbox on
+    // after the fact can scale the installed cube instead of recomputing. -1: nothing installed (yet).
+    int m_lastUnscaledId = -1;                       // unscaled "(recomputed)" entry of the last run
+    int m_lastScaledId = -1;                         // scaled entry installed for that source
+    int m_lastScaledSourceId = -1;                   // unscaled entry the scaled one was built from
+    double m_lastScaledFactor = 0.0;                 // factor the scaled entry carries
+    bool m_scaleHint = false;                        // checkbox on but there is nothing to scale
 };
 
 } // namespace optirad

@@ -104,6 +104,11 @@ void ImportedPlanDoseView::render(const GuiAppState::DaoDoseSettings& dose) {
         m_pendingScaled.reset();
         m_lastApplied = false;
         m_appliedFactor = 1.0;
+        m_lastUnscaledId = -1;
+        m_lastScaledId = -1;
+        m_lastScaledSourceId = -1;
+        m_lastScaledFactor = 0.0;
+        m_scaleHint = false;
     }
 
     if (!imported || imported->beams.empty()) return;
@@ -158,6 +163,7 @@ void ImportedPlanDoseView::render(const GuiAppState::DaoDoseSettings& dose) {
                 m_state.dosePlans[doseId] = m_pendingPlan;
                 m_state.arcCache[doseId] = {m_pending, -1};
                 m_state.invalidateStatsCache(doseId);
+                m_lastUnscaledId = doseId;
                 if (m_pendingScaled) {
                     char scaledName[160];
                     snprintf(scaledName, sizeof(scaledName), "%s scaled x%.4f", base.c_str(),
@@ -168,6 +174,9 @@ void ImportedPlanDoseView::render(const GuiAppState::DaoDoseSettings& dose) {
                     m_state.arcCache[scaledId] = {m_pendingScaled, -1};
                     m_state.invalidateStatsCache(scaledId);
                     m_lastApplied = true;
+                    m_lastScaledId = scaledId;
+                    m_lastScaledSourceId = doseId;
+                    m_lastScaledFactor = m_appliedFactor;
                 }
                 m_state.syncSelectedDose();
                 m_state.optimizationJustFinished = true;
@@ -235,14 +244,31 @@ void ImportedPlanDoseView::renderCalibration(const ImportedPlan& imported) {
         ImGui::TextColored(getThemeColors().warningText,
                            "Poor fit quality (MAD > 2.5%% or IQR > 5%% of the factor) - inspect before applying.");
 
+    const bool wasChecked = m_applyScaling;
     ImGui::Checkbox("Apply RTDOSE-derived scaling to this session", &m_applyScaling);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Multiply the recomputed dose by the factor above.\n"
                           "Session-scoped: the machine definition is not modified.\n"
-                          "Applies to the next computation; both the unscaled and the\n"
-                          "scaled dose are installed in the dose list.%s",
+                          "Turning it on scales the installed recomputed dose immediately, without\n"
+                          "recomputing; turning it off leaves that entry in the dose list - entries\n"
+                          "are immutable once installed - and only future computations skip the\n"
+                          "scaled copy.%s",
                           m_calib->poorFit ? "\n\nThe current fit quality is poor: applying it may\n"
                                              "make the agreement worse, not better." : "");
+
+    // Toggled on with a result already installed: scale it in place instead of making the user pay
+    // for a whole GPU recomputation to get a cube that is arithmetically the installed one times a
+    // constant. Toggled off: the installed scaled entry stays (dose entries are immutable).
+    if (m_applyScaling && !wasChecked && !installScaledFromInstalledResult(imported))
+        m_scaleHint = true;
+    else if (!m_applyScaling)
+        m_scaleHint = false;
+
+    if (m_scaleHint) {
+        ImGui::TextColored(getThemeColors().warningText,
+                           "No computed result to scale - run \"Compute dose from RTPLAN leaves\"; the\n"
+                           "scaling is then applied to that computation.");
+    }
 
     if (m_applyScaling) {
         ImGui::TextColored(getThemeColors().warningText,
@@ -252,6 +278,85 @@ void ImportedPlanDoseView::renderCalibration(const ImportedPlan& imported) {
             ImGui::TextColored(getThemeColors().warningText, "Applied to the installed dose: x%.4f",
                                m_appliedFactor);
     }
+}
+
+// Instant scaling: rebuilds the scaled entry from the installed unscaled "(recomputed)" cube - the
+// exact m_pendingScaled construction (deep copy, multiply, stats recomputed, progress history
+// cleared), just sourced from the dose list instead of a fresh worker run. No GPU work, but not free:
+// DoseMatrix is 8 B/voxel (a 256^3 2 mm grid is ~128 MB of copy + scale + getMax/getMean passes) and
+// computeStats trilinearly samples every structure voxel, so on large grids this is a visible
+// single-action hitch on click - acceptable versus the complexity of a one-shot worker here.
+bool ImportedPlanDoseView::installScaledFromInstalledResult(const ImportedPlan& imported) {
+    if (!m_calib || !m_calib->ok) return false;  // gate refusal already returned before the checkbox
+    const double f = m_calib->factor;
+
+    // The source: the most recent unscaled "(recomputed)" entry of this RTPLAN still in the list.
+    const std::string base = "RTPLAN " +
+        (imported.label.empty() ? std::string("dose") : imported.label) + " (recomputed)";
+    int srcIdx = -1;
+    for (int idx = m_state.doseStore.count() - 1; idx >= 0; --idx) {
+        const DoseEntry* e = m_state.doseStore.getEntry(idx);
+        if (e && e->id == m_lastUnscaledId && e->name == base && e->dose && e->grid) { srcIdx = idx; break; }
+    }
+    if (srcIdx < 0) return false;  // removed, renamed, or never installed for this patient
+    const int srcId = m_state.doseStore.getEntry(srcIdx)->id;
+    auto srcDose = m_state.doseStore.getEntry(srcIdx)->dose;
+    auto srcGrid = m_state.doseStore.getEntry(srcIdx)->grid;  // copies: addDose may grow the entry vector
+
+    // Duplicate guard: a scaled entry already installed from this very source at this very factor is
+    // re-selected, not rebuilt. A different factor (a later run estimated a new one) or a scaled entry
+    // the user removed falls through to a fresh install.
+    if (m_lastScaledId >= 0 && m_lastScaledSourceId == srcId && m_lastScaledFactor == f) {
+        for (int idx = 0; idx < m_state.doseStore.count(); ++idx) {
+            const DoseEntry* e = m_state.doseStore.getEntry(idx);
+            if (e && e->id == m_lastScaledId) {
+                m_state.doseStore.setSelected(idx);
+                m_state.syncSelectedDose();
+                m_lastApplied = true;
+                m_appliedFactor = f;
+                return true;
+            }
+        }
+    }
+
+    auto scaled = std::make_shared<ArcPipelineResult>();
+    if (const auto it = m_state.arcCache.find(srcId); it != m_state.arcCache.end() && it->second.result)
+        scaled = std::make_shared<ArcPipelineResult>(*it->second.result);  // keeps sequence and STF
+    else
+        Logger::warn("EffectiveOutputCalibration: no cached arc result for the source dose entry " +
+                     std::to_string(srcId) + "; the scaled entry is installed without sequence/STF "
+                     "(playback and BEV show nothing for it)");  // should be unreachable
+    scaled->progressHistory.clear();  // same run's history, not worth duplicating
+    scaled->dose = std::make_shared<DoseMatrix>(*srcDose);
+    for (size_t i = 0; i < scaled->dose->size(); ++i) scaled->dose->data()[i] *= f;
+    if (m_state.patientData)
+        scaled->stats = PlanAnalysis::computeStats(*scaled->dose, *m_state.patientData, *srcGrid,
+                                                   m_state.importedPlan ? m_state.importedPlan->getPrescribedDose()
+                                                                        : 60.0);
+
+    char scaledName[160];
+    snprintf(scaledName, sizeof(scaledName), "%s scaled x%.4f", base.c_str(), f);
+    const int scaledId = m_state.doseStore.addDose(scaledName, scaled->dose, srcGrid);
+    m_state.dosePlans[scaledId] = m_state.importedPlan;
+    m_state.arcCache[scaledId] = {scaled, -1};
+    m_state.invalidateStatsCache(scaledId);
+    m_state.syncSelectedDose();
+    m_state.optimizationJustFinished = true;
+
+    m_lastApplied = true;
+    m_appliedFactor = f;
+    m_lastScaledId = scaledId;
+    m_lastScaledSourceId = srcId;
+    m_lastScaledFactor = f;
+
+    Logger::info("EffectiveOutputCalibration: factor=" + std::to_string(f) + " from " +
+                 std::to_string(m_calib->nVoxels) + " voxels (MAD=" + std::to_string(m_calib->mad) +
+                 ", IQR=" + std::to_string(m_calib->iqr) +
+                 (m_calib->poorFit ? ", poor fit" : "") + "), applied=true (RTDOSE " +
+                 m_state.dicomContext.rtDoseSOPInstanceUID + ", RTPLAN " + imported.sopInstanceUID +
+                 ") | scaled from installed result | estimator: " +
+                 EffectiveOutputCalibration::describeSelection({}));
+    return true;
 }
 
 void ImportedPlanDoseView::start(const GuiAppState::DaoDoseSettings& dose) {
@@ -286,6 +391,11 @@ void ImportedPlanDoseView::start(const GuiAppState::DaoDoseSettings& dose) {
     m_pendingScaled.reset();
     m_lastApplied = false;
     m_appliedFactor = 1.0;
+    m_lastUnscaledId = -1;   // the run installs its own source entry
+    m_lastScaledId = -1;
+    m_lastScaledSourceId = -1;
+    m_lastScaledFactor = 0.0;
+    m_scaleHint = false;
     m_calibPatient = m_state.patientData.get();
 
     // Everything the calibration needs is captured on the GUI thread: the worker must not touch the
