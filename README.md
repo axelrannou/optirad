@@ -134,7 +134,7 @@ cd build
 
 ```
 --mode <photons|protons>     Radiation mode (default: photons)
---machine <name>             Machine name (default: TrueBeamSTx_6X; also TrueBeamSTx_6FFF, Generic, Varian_TrueBeam6MV)
+--machine <name>             Machine name (default: TrueBeamSTx_6X; also TrueBeamSTx_6X_2004, TrueBeamSTx_6FFF, Generic, Varian_TrueBeam6MV)
 --fractions <n>              Number of fractions (default: 30)
 --gantry-start <deg>         Gantry start angle (default: 0)
 --gantry-step <deg>          Gantry angle step (default: 4)
@@ -255,6 +255,7 @@ Two machine types are supported:
 - **Pencil beam** — machine defined by a single JSON file `data/machines/machine_photons_<name>.json`: SAD, SCD, energy, beta parameters, kernel data, fluence profile, MLC and delivery constraints. Files are named after the linac and its beam mode:
   - `Generic` — matRad's generic 6 MV machine (Millennium 120 MLC), the validation reference
   - `TrueBeamSTx_6X` — Varian TrueBeam STx (TrueBeam with the HD120 MLC), 6 MV flattened beam, 600 MU/min (default)
+  - `TrueBeamSTx_6X_2004` — the same 6X beam carried at `output_cGy_per_MU = 0.900`. **Cohort estimate, not commissioned**: inherits everything from `TrueBeamSTx_6X` (`"inherits": "TrueBeamSTx_6X"`) and overrides only the absolute output, the median per-plan effective output estimated from a 24-plan vendor-RTDOSE comparison (Burdenko GBM cohort, 2004–2005); per-plan Q2 verification is still recommended
   - `TrueBeamSTx_6FFF` — the same linac in 6 MV flattening-filter-free mode, 1400 MU/min. **Approximate, not commissioned**: it inherits the 6X kernels (`"inherits": "TrueBeamSTx_6X"`) and adds an FFF off-axis fluence profile (`useCustomPrimaryFluence`, `primaryFluence`) and a softer depth dose (`extraAttenuation`, normalised at `extraAttenuationRefDepth`)
 
   An imported RTPLAN selects `TrueBeamSTx_6X` or `TrueBeamSTx_6FFF` from its beams' energy and fluence mode (DICOM Primary Fluence Mode STANDARD / NON_STANDARD FFF).
@@ -271,6 +272,7 @@ data/
 ├── machines/
 │   ├── machine_photons_Generic.json
 │   ├── machine_photons_TrueBeamSTx_6X.json
+│   ├── machine_photons_TrueBeamSTx_6X_2004.json
 │   ├── machine_photons_TrueBeamSTx_6FFF.json
 │   └── Varian_TrueBeam6MV/ # IAEA phase-space files
 └── nrrd/                   # NRRD format data

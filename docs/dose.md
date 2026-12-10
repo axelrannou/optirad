@@ -138,13 +138,17 @@ applies it where Gy-per-MU is materialized, never inside the kernel model:
 * `calculateDoseDirect()` multiplies the per-ray weights by it before handing them to
   `CudaDirectDose::accumulate`, so the direct-deposition path matches.
 
-Both multiplications are by exactly 1.0 for every shipped machine (IEEE `x * 1.0 == x` and
-`x * 1.0f == x` are bit-exact), which is what keeps the golden PDD anchors and the fluence-model
-`recordHash()` fingerprints unchanged. A non-default factor changes `rec.d` and therefore the record
+Both multiplications are by exactly 1.0 for every shipped machine except `TrueBeamSTx_6X_2004` (see
+below; IEEE `x * 1.0 == x` and `x * 1.0f == x` are bit-exact), which is what keeps the golden PDD
+anchors and the fluence-model `recordHash()` fingerprints unchanged. A non-default factor changes `rec.d` and therefore the record
 bytes — the hash is expected to move. Reported MU, delivery timing and exported DICOM meterset values
 are machine MU and are **not** scaled: the calibration is a dose property, not an MU property.
 
-`output_cGy_per_MU` is machine-level and comes from commissioning. A weaker, plan-level quantity — the
+`output_cGy_per_MU` is machine-level and comes from commissioning. The one shipped machine file that
+carries a non-default value is `machine_photons_TrueBeamSTx_6X_2004.json` (0.900, an `inherits` child of
+`TrueBeamSTx_6X` overriding nothing else) — a cohort-estimated value, cross-checked against a 24-plan
+vendor-RTDOSE cohort, not a commissioning measurement; see [I/O Module](io.md#absolute-output-calibration-output_cgy_per_mu)
+for its provenance and caveats. A weaker, plan-level quantity — the
 factor that would have made OptiRad reproduce a specific vendor RTDOSE — is estimated separately as the
 *effective output calibration* (`EffectiveOutputCalibration`, `src/validation/`, shown in the imported
 RTPLAN panel; see [GUI Module](gui.md#importedplandoseview)). It is never written into a machine file

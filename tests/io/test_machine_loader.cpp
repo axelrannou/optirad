@@ -136,6 +136,47 @@ TEST_F(MachineLoaderTest, TrueBeamSTx6FFFInheritsKernelsAndOverridesBeamMode) {
     EXPECT_LT(data.depthDoseCorrection(100.0), data.depthDoseCorrection(50.0));
 }
 
+// The cohort-calibrated variant: a pure "output" child of TrueBeamSTx_6X that inherits the whole beam
+// model (kernels, MLC, constraints) and restates only data.output_cGy_per_MU = 0.900, the median
+// effective output estimated from the 24-plan Burdenko vendor-RTDOSE cohort (2004-2005). Unlike the
+// 6FFF child it overrides nothing physical, so every inherited field must match the parent exactly.
+TEST_F(MachineLoaderTest, TrueBeamSTx6X2004InheritsBeamModelAndCarriesCohortOutput) {
+    const Machine base = MachineLoader::load("photons", "TrueBeamSTx_6X", OPTIRAD_DATA_DIR);
+    const Machine m = MachineLoader::load("photons", "TrueBeamSTx_6X_2004", OPTIRAD_DATA_DIR);
+    EXPECT_EQ(m.getName(), "TrueBeamSTx_6X_2004");
+    EXPECT_DOUBLE_EQ(m.getData().outputCGyPerMU, 0.900);
+
+    // Same flattened beam: kernels, betas, fluence, geometry and constraints all inherited from 6X.
+    EXPECT_FALSE(m.getMeta().isFFF());
+    EXPECT_EQ(m.getData().betas, base.getData().betas);
+    EXPECT_EQ(m.getData().kernel.size(), base.getData().kernel.size());
+    EXPECT_EQ(m.getData().kernelPos, base.getData().kernelPos);
+    ASSERT_EQ(m.getData().kernel.size(), base.getData().kernel.size());
+    for (size_t k = 0; k < m.getData().kernel.size(); ++k) {
+        SCOPED_TRACE(k);
+        EXPECT_DOUBLE_EQ(m.getData().kernel[k].SSD, base.getData().kernel[k].SSD);
+        EXPECT_EQ(m.getData().kernel[k].kernel1, base.getData().kernel[k].kernel1);
+        EXPECT_EQ(m.getData().kernel[k].kernel2, base.getData().kernel[k].kernel2);
+        EXPECT_EQ(m.getData().kernel[k].kernel3, base.getData().kernel[k].kernel3);
+    }
+    EXPECT_EQ(m.getData().primaryFluence, base.getData().primaryFluence);
+    EXPECT_EQ(m.getGeometry().numLeaves, base.getGeometry().numLeaves);
+    EXPECT_EQ(m.getGeometry().leafWidths, base.getGeometry().leafWidths);
+    EXPECT_DOUBLE_EQ(m.getGeometry().doseRateMUPerMin, base.getGeometry().doseRateMUPerMin);
+    EXPECT_DOUBLE_EQ(m.getConstraints().leafSpeed[1], base.getConstraints().leafSpeed[1]);
+    EXPECT_DOUBLE_EQ(m.getSAD(), base.getSAD());
+    EXPECT_DOUBLE_EQ(m.getSCD(), base.getSCD());
+    EXPECT_EQ(m.getMeta().createdOn, base.getMeta().createdOn);
+    EXPECT_DOUBLE_EQ(m.getData().energy, base.getData().energy);
+    EXPECT_DOUBLE_EQ(m.getData().m, base.getData().m);
+    EXPECT_DOUBLE_EQ(m.getData().penumbraFWHMatIso, base.getData().penumbraFWHMatIso);
+    EXPECT_DOUBLE_EQ(m.getGeometry().leafTransmission, base.getGeometry().leafTransmission);
+    EXPECT_DOUBLE_EQ(m.getGeometry().effectiveLeafTransmission(), base.getGeometry().effectiveLeafTransmission());
+
+    // The parent stays at the uncalibrated convention (the shipped files are untouched).
+    EXPECT_DOUBLE_EQ(base.getData().outputCGyPerMU, 1.0);
+}
+
 // ============================================================================
 // Error cases
 // ============================================================================
@@ -152,6 +193,16 @@ TEST_F(MachineLoaderTest, ThrowsOnBadPath) {
         MachineLoader::loadFromFile("/nonexistent/path/machine.json"),
         std::runtime_error
     );
+}
+
+// A child whose "inherits" parent file does not exist next to it must fail loudly, not silently fall
+// back to defaults (which would deliver a beam model nobody commissioned).
+TEST_F(MachineLoaderTest, ThrowsOnMissingInheritsParent) {
+    const auto path = std::filesystem::temp_directory_path() / "optirad_test_inherit_missing.json";
+    std::ofstream(path) << R"({"inherits":"NoSuchMachine","meta":{"name":"Orphan","radiationMode":"photons",)"
+                          R"("SAD":1000.0,"SCD":500.0},"data":{"energy":6.0}})";
+    EXPECT_THROW(MachineLoader::loadFromFile(path.string()), std::runtime_error);
+    std::filesystem::remove(path);
 }
 
 // ============================================================================

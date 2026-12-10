@@ -1,0 +1,12 @@
+{
+  "inherits": "TrueBeamSTx_6X",
+  "meta": {
+    "radiationMode": "photons",
+    "name": "TrueBeamSTx_6X_2004",
+    "created_by": "optirad",
+    "description": "Varian TrueBeam STx (HD120 MLC), 6 MV flattened beam, 2004-era cohort estimate: identical beam model to TrueBeamSTx_6X, carried at output_cGy_per_MU = 0.900 ESTIMATED from a 24-plan vendor-RTDOSE cohort comparison (Burdenko GBM cohort, 2004-2005, this institution), NOT from commissioning measurement; per-plan Q2 estimation still recommended."
+  },
+  "data": {
+    "output_cGy_per_MU": 0.900
+  }
+}

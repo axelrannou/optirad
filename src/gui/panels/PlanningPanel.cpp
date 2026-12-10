@@ -9,13 +9,23 @@
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <cmath>
+#include <cstring>
 #include <sstream>
 
 namespace optirad {
 
 static const char* kRadiationModes[] = { "photons" };
-static const char* kMachines[] = { "Generic", "TrueBeamSTx_6X", "TrueBeamSTx_6FFF", "Varian_TrueBeam6MV" };
-static const bool kIsPhaseSpace[] = { false, false, false, true };
+static const char* kMachines[] = { "Generic", "TrueBeamSTx_6X", "TrueBeamSTx_6X_2004", "TrueBeamSTx_6FFF", "Varian_TrueBeam6MV" };
+static const bool kIsPhaseSpace[] = { false, false, false, false, true };
+
+// Machines whose machine file carries a non-default data.output_cGy_per_MU, shown as a warning under the
+// combo. Hardcoded per name rather than read from the loaded machine: parsing the inherited parent
+// (~550k-line kernel file, ~0.4 s) every frame is not worth it; the machine JSON stays the single source
+// of truth the plan actually loads. Keep this in sync with the file.
+struct MachineOutputNote { const char* machine; double cGyPerMU; };
+static const MachineOutputNote kNonDefaultOutputMachines[] = {
+    { "TrueBeamSTx_6X_2004", 0.900 },
+};
 
 // Helper callback for ImGui InputText with std::string
 static int InputTextCallback(ImGuiInputTextCallbackData* data) {
@@ -170,6 +180,14 @@ void PlanningPanel::render() {
             ImGui::TextColored(col.phaseSpace, "Phase-space (IAEA PSF)");
         } else {
             ImGui::TextColored(col.generic, "Generic (pencil-beam)");
+        }
+        for (const auto& note : kNonDefaultOutputMachines) {
+            if (std::strcmp(note.machine, kMachines[m_machineIdx]) == 0) {
+                ImGui::TextColored(col.warningText,
+                    "Estimated output %.3f cGy/MU \u2014 cohort estimate, not commissioned; run per-plan Q2 verification.",
+                    note.cGyPerMU);
+                break;
+            }
         }
         ImGui::Unindent();
     }

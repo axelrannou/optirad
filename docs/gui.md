@@ -225,7 +225,8 @@ Shown in the Planning panel when an RTPLAN was imported with the patient.
 ### PlanningPanel
 
 - Radiation mode selector (photons)
-- Machine selector (Generic, TrueBeamSTx_6X, TrueBeamSTx_6FFF, Varian_TrueBeam6MV; default TrueBeamSTx_6X). "Apply RTPLAN settings" selects TrueBeamSTx_6X or TrueBeamSTx_6FFF from the plan's beam mode
+- Machine selector (Generic, TrueBeamSTx_6X, TrueBeamSTx_6X_2004, TrueBeamSTx_6FFF, Varian_TrueBeam6MV; default TrueBeamSTx_6X). "Apply RTPLAN settings" selects TrueBeamSTx_6X or TrueBeamSTx_6FFF from the plan's beam mode.
+  TrueBeamSTx_6X_2004 is the 6X beam carried at the cohort-estimated output calibration 0.900 cGy/MU (see [I/O Module](io.md#absolute-output-calibration-output_cgy_per_mu)); it is an estimate, not a commissioning measurement, and selecting it shows an amber warning under the combo.
 - Delivery defaults to VMAT with a clockwise 0 to 360 degree arc and 2 degree
   control point spacing (also the CLI planning defaults). The optimization beam
   (arc sector) width is derived from the control point spacing (~10 deg).

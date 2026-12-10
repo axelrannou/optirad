@@ -382,6 +382,17 @@ The loader auto-detects the machine type based on the file system layout:
 }
 ```
 
+#### Derived beam models (`inherits`)
+
+A generic machine JSON may carry a top-level `"inherits": "<BaseName>"` key. The loader first loads
+`machine_<mode>_<BaseName>.json` from the same folder (chains up to depth 4), then applies the child's
+own `meta`/`data`/`constraints`/`MLC` keys **on top of the parent's values, per key** — nothing is
+reset, so a child that defines only `data.output_cGy_per_MU` keeps the parent's kernels, fluences,
+MLC geometry and constraints exactly. `meta` keys merge the same way: the child's `description` and
+`name` replace the parent's, keys the child omits (e.g. `created_on`, `SCD`) survive from the parent.
+Two shipped children use this: `TrueBeamSTx_6FFF` (overrides the beam mode and fluence/depth-dose
+model) and `TrueBeamSTx_6X_2004` (overrides only the absolute output; see below).
+
 #### Absolute output calibration (`output_cGy_per_MU`)
 
 The pencil-beam kernels are normalized to unit integral and `Plan::machineMuPerWeight()` converts
@@ -410,9 +421,20 @@ next to the other beam properties.
   See [Dose Calculation Module](dose.md#absolute-mu-calibration) for where it is applied.
 
 A value other than 1.0 is a **commissioning measurement**, not a tuning knob: it should come from a
-calibrated ionization-chamber output measurement of that beam. The shipped machine files omit the key
-(= 1.0); the 0.876 inferred for a 2004-era 6 MV SRS beam during an audit is *not* a recommendation to
-ship it.
+calibrated ionization-chamber output measurement of that beam. The other shipped machine files omit the
+key (= 1.0); the 0.876 inferred for a 2004-era 6 MV SRS beam during an audit is *not* a recommendation
+to ship it.
+
+The one shipped file that carries the key is `machine_photons_TrueBeamSTx_6X_2004.json`, a cohort-
+estimated value rather than a commissioning measurement: an `inherits` child of `TrueBeamSTx_6X`
+that restates only `output_cGy_per_MU: 0.900`, the median per-plan effective output (std 0.0094,
+23/24 plans within ±2 %) estimated with the Q2 estimator (`EffectiveOutputCalibration`) over a 24-plan
+vendor-RTDOSE cohort from this institution's TrueBeam STx (Burdenko GBM cohort, Aug 2004 – Oct 2005,
+2–4 arcs, 36.9–69.1 Gy prescriptions, no dependence on beam count, dose level or date). Applying the
+per-patient factors moved median gamma(3 %/3 mm) from 87.35 % to 98.85 % (computed with per-patient
+factors; the single cohort median will score slightly differently). The file is offered as a
+starting point for plans on that machine era; **per-plan Q2 estimation is still recommended** and the
+value has not been checked against an ionization-chamber commissioning measurement.
 
 #### MLC section
 
