@@ -71,6 +71,13 @@ struct TraceGrid {
 
 struct Point { double coordinate[3]; };
 
+// Is `axis` still crossing planes? Same index-range test the division form applied per step; the
+// incremental form uses it once per axis to seed, and once per crossing to retire, its +inf sentinel.
+__device__ __forceinline__ bool aliveAxis(int axis, const int* increment, const int* current, const int* last) {
+    return !((increment[axis] > 0 && current[axis] > last[axis]) ||
+             (increment[axis] < 0 && current[axis] < last[axis]));
+}
+
 __global__ void traceDepths(TraceGrid grid, Point source, const Point* targets, size_t count,
                             const double* density, double* output) {
     const size_t ray = blockIdx.x * blockDim.x + threadIdx.x;
@@ -105,6 +112,27 @@ __global__ void traceDepths(TraceGrid grid, Point source, const Point* targets, 
         else { currentPlane[axis] = 0; lastPlane[axis] = -1; increment[axis] = 1; }
     }
     if (!hasPlanes) return;
+    // Incremental DDA. Crossing an axis plane always advances alpha by exactly one voxel spacing along
+    // the ray, so the walk needs one division per axis here instead of three per step: nextAlpha holds
+    // the current crossing of each axis (still the division form, so the first crossing stays exact) and
+    // every step advances the selected one by stepAlpha = spacing / |direction|. The exhausted axes
+    // carry +inf, which the min below can never select, replacing the per-step index-range test.
+    // The recurrence accumulates rounding the division form does not. Measured over the Burdenko-001
+    // arc (86.7 M rays of a real CT grid, walks up to ~1230 steps): 0.51 % of depths stay bitwise
+    // identical, max relative deviation 5.6e-10, RMS 7.4e-13. VoxelRecord::d is a float, whose ULP at
+    // these depths is ~6e-8 relative: the deviation is ~100x finer than that at the worst ray and
+    // ~1e5x finer at the RMS. So it takes a near-tie to matter, and only 0.0003 % of rays (255 of
+    // 86.7 M) do flip the record rounding by 1 ULP; the delivered dose grid is 99.9995 % bitwise
+    // unchanged. See docs/dose.md for the dose and gamma consequences.
+    double nextAlpha[3], stepAlpha[3];
+    for (int axis = 0; axis < 3; ++axis) {
+        nextAlpha[axis] = CUDART_INF;
+        stepAlpha[axis] = 0.0;
+        if (!aliveAxis(axis, increment, currentPlane, lastPlane)) continue;
+        stepAlpha[axis] = grid.spacing[axis] / fabs(direction[axis]);
+        nextAlpha[axis] = (grid.origin[axis] + (currentPlane[axis] - 0.5) * grid.spacing[axis] -
+            source.coordinate[axis]) / direction[axis];
+    }
     bool takeMin = true, takeMax = true, hasPrevious = false;
     double previous = 0.0, cumulative = 0.0, midpointDepth = 0.0;
     const int maxSteps = grid.dimensions[0] + grid.dimensions[1] + grid.dimensions[2] + 8;
@@ -112,17 +140,26 @@ __global__ void traceDepths(TraceGrid grid, Point source, const Point* targets, 
         double next = CUDART_INF;
         int selected = -1;
         for (int axis = 0; axis < 3; ++axis) {
-            if ((increment[axis] > 0 && currentPlane[axis] > lastPlane[axis]) ||
-                (increment[axis] < 0 && currentPlane[axis] < lastPlane[axis])) continue;
-            const double crossing = (grid.origin[axis] + (currentPlane[axis] - 0.5) * grid.spacing[axis] -
-                source.coordinate[axis]) / direction[axis];
-            if (crossing < next) { next = crossing; selected = axis; }
+            if (nextAlpha[axis] < next) { next = nextAlpha[axis]; selected = axis; }
         }
+        // Strict '<' keeps a crossing exactly tied with a boundary on the axis rather than the boundary:
+        // the axis consumes that alpha as its own crossing and the boundary flag is consumed at the same
+        // alpha on the following step, which the equal-alpha dedupe below skips without losing a slab.
+        // '<=' defers the axis instead and is bitwise identical (verified over 86.7 M clinical rays), so
+        // the tie direction is not load-bearing -- consuming each boundary event exactly once is. A
+        // boundary that consumed its alpha without setting `selected` would break the walk outright;
+        // ties are reachable exactly (a ray entering through a grid face) and are pinned by
+        // CudaRayTracerTest.CrossingsTiedWithTheEntryAndExitPlanesKeepEverySlab.
         if (takeMin && alphaMin < next) { next = alphaMin; selected = 3; }
         if (takeMax && alphaMax < next) { next = alphaMax; selected = 4; }
         if (selected < 0) break;
-        if (selected < 3) currentPlane[selected] += increment[selected];
-        else if (selected == 3) takeMin = false;
+        if (selected < 3) {
+            currentPlane[selected] += increment[selected];
+            // next is exactly the selected axis's crossing here: the alphaMin/alphaMax overrides above
+            // use strict '<', so they only win when they are strictly smaller and set selected >= 3.
+            nextAlpha[selected] = aliveAxis(selected, increment, currentPlane, lastPlane)
+                ? next + stepAlpha[selected] : CUDART_INF;
+        } else if (selected == 3) takeMin = false;
         else takeMax = false;
         if (hasPrevious && fabs(next - previous) < 1e-12) continue;
         if (hasPrevious) {

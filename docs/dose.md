@@ -230,8 +230,36 @@ its own non-blocking stream. The former per-call `cudaMalloc`/`cudaFree` seriali
 per-beam traces because `cudaFree` synchronises the whole device, and the legacy default stream
 would still have serialised them; the slot design removes both. Capacities double from 1024 entries
 and never shrink, so the footprint is bounded by (number of build threads) x (largest beam);
-`capacityBytes()` reports the total. The trace kernel and its output are unchanged — concurrent and
-sequential calls are bitwise identical (`CudaRayTracerTest.ConcurrentDepthCallsAreBitwiseIdenticalToSequential`).
+`capacityBytes()` reports the total. Concurrent and sequential calls are bitwise identical
+(`CudaRayTracerTest.ConcurrentDepthCallsAreBitwiseIdenticalToSequential`).
+
+The `traceDepths` kernel walks the CT grid with an **incremental** DDA: each axis crossing advances
+`next += spacing / |direction|`, one division per axis up front, instead of recomputing
+`(plane - source) / direction` — three double divisions — at every one of the ~200-1200 steps a
+clinical ray takes. Only the *advance* is incremental; the first crossing of each axis is still the
+division form, so the entry point stays exact and drift is confined to the recurrence. The CPU
+`SiddonRayTracer` reference is *not* incremental in this sense: it collects every crossing with the
+division form (its `step = sp / |d|` at `SiddonRayTracer.cpp:74` is computed and never used), so the
+kernel and the reference now agree by accuracy rather than by construction — which is exactly why
+`ForwardAndAdjointMatchCpuWithAsymmetricKernels` is the test that would notice a bad recurrence.
+Measured on the TITAN RTX over a full Burdenko-001 delivered-dose run: 316.6 s -> 211.6 s of
+`traceDepths` kernel time (**1.50x**), end-to-end 193.2 s -> 142.1 s (**1.36x**). Those totals are
+from the A/B harness, which traces the arc twice per run to prove run-to-run determinism: **392
+launches carrying 1.232 G rays**. The production workflow traces once per control point, so it is
+**196 launches / 616 M rays** and about half the kernel time (~158 s -> ~106 s); the multiplier is
+unaffected.
+
+**Numerical consequence.** The recurrence rounds differently from the division form, so the
+radiological depths are *not* bitwise identical: on the clinical grid 0.51 % of depths match exactly,
+with max relative deviation 5.6e-10 (RMS 7.4e-13) — the profiler's synthetic 3.14 M-ray beam, whose
+rays are ~3x shorter, measured 7.4e-13. This is far below the `float` resolution of
+`FluenceDoseModel::VoxelRecord::d[3]`: only 255 of 86.7 M traced rays (0.0003 %) flip the rounding,
+by exactly 1 float ULP. Downstream, the delivered dose grid of Burdenko-001 is 99.9995 % bitwise
+identical (142 of 28.9 M voxels differ, max 6.0e-8 Gy = 7.5e-8 % of max dose); gamma vs the vendor
+RTDOSE is unchanged to the last reported digit on Burdenko-001/002/003 (76.0717 % / 85.2228 % /
+85.7208 % at 3 %/2 mm, identical before and after), and mod-vs-base gamma peaks at 2.5e-8. The
+water-phantom dose cube is bitwise identical. `recordHash()` **does** change, since it hashes the
+record bytes and a few depths round differently — any stored fingerprint must be regenerated.
 
 `FluenceModelOptions::coverFullDomain` selects the voxel set:
 

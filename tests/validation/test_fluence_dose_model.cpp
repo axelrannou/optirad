@@ -977,6 +977,135 @@ TEST(CudaRayTracerTest, MatchesCpuOnNonuniformDensityAndNoncubicGrid) {
 #endif
 }
 
+TEST(CudaRayTracerTest, LongRaysAndDegenerateDirectionsStayAccurateAndDeterministic) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled";
+#else
+    // The DDA walk advances each axis crossing additively (next += spacing / |direction|) instead of
+    // recomputing (plane - source) / direction per step, which costs three double divisions per step.
+    // The recurrence accumulates rounding the division form does not, so it needs a ray set long
+    // enough to expose drift: the traversing rays below walk 131-770 DDA steps (measured with an
+    // instrumented kernel), the clinical regime (a Burdenko arc crosses a 512x512x198 CT grid,
+    // whose step cap is 1230). Degenerate directions are re-checked here because the increment is
+    // spacing / |direction| and the exhausted axes retire to +inf: an axis-parallel, a zero-extent
+    // and a grazing ray must all still terminate and match the CPU Siddon reference.
+    //
+    // 20 of the 33 source x target pairs traverse the grid; the other 13 miss it or are degenerate
+    // and are asserted to return exactly 0.0. The population floor below keeps the test honest: if
+    // a refactor silently converts traversing rays into misses, the pairs would still "agree" at
+    // 0-vs-0 and only the floor would catch it.
+    Grid grid;
+    grid.setDimensions(256, 256, 256);
+    grid.setSpacing(0.5, 0.5, 0.5);
+    grid.setOrigin({-63.75, -63.5, -64.25});   // deliberately non-symmetric per axis
+    std::vector<double> density(grid.getNumVoxels());
+    for (size_t voxel = 0; voxel < density.size(); ++voxel)
+        density[voxel] = 0.15 + static_cast<double>((voxel * 7 + voxel / 13) % 29) * 0.03;
+    CudaRayTracer tracer(grid, density.data());
+
+    const double far = 400.0;
+    std::vector<Vec3> targets{
+        {0.0, 0.0, 0.0},                       // through the centre
+        {far, far, far},                       // full diagonal, longest walk
+        {-far, far * 0.5, -far * 0.25},
+        {0.0, 0.0, far},                       // exactly parallel to the z axis
+        {0.0, far, 0.0},                       // exactly parallel to the y axis
+        {far, 0.0, 0.0},                       // exactly parallel to the x axis
+        {0.0, 0.0, 0.0},                       // duplicate of the first ray
+        {1e-13, 1e-13, 1e-13},                 // degenerate: source == target
+        {0.0, 0.0, 1e6},                       // misses the grid entirely
+        {63.75, 64.0, 63.25},                  // the last voxel centre, grazed corner to corner
+        {60.0, 62.0, 61.5},                    // near-parallel to the diagonal: the longest walk
+    };
+    int traversing = 0;
+    for (const Vec3 source : {Vec3{0.0, -far, 0.0}, Vec3{-far, -far, -far}, Vec3{0.0, 0.0, 0.0}}) {
+        const auto actual = tracer.depths(source, targets);
+        ASSERT_EQ(actual.size(), targets.size());
+        for (size_t ray = 0; ray < targets.size(); ++ray) {
+            ASSERT_TRUE(std::isfinite(actual[ray])) << "ray " << ray << " is not finite";
+            EXPECT_GE(actual[ray], 0.0) << "ray " << ray;
+            const auto cpu = SiddonRayTracer::traceRadDepth(source, targets[ray], grid, density.data());
+            if (cpu.empty()) {
+                // A miss must stay a miss: 0.0 from the kernel, not a small wrong number.
+                EXPECT_EQ(0.0, actual[ray]) << "ray " << ray << " misses the grid";
+                continue;
+            }
+            ++traversing;
+            // Non-vacuous: a traversing ray that regressed to 0.0 would match "0 vs 0" below.
+            EXPECT_GT(actual[ray], 0.0) << "ray " << ray << " traverses the grid";
+            // Same 1e-7 the existing CPU-agreement test uses: the measured incremental-vs-division
+            // deviation on a clinical arc is 5.6e-10 relative (4.6e-10 absolute), so the recurrence
+            // does not need a looser bound than the division form ever did.
+            EXPECT_NEAR(actual[ray], cpu.back().second, 1e-7) << "ray " << ray;
+        }
+        // The recurrence must be reproducible bit for bit, not merely accurate.
+        const auto repeat = tracer.depths(source, targets);
+        EXPECT_EQ(0, std::memcmp(actual.data(), repeat.data(), actual.size() * sizeof(double)));
+    }
+    // Measured population: 20 of the 33 pairs traverse. A future change to the grid, the targets or
+    // the kernel that shrinks this would quietly turn scored assertions into 0-vs-0 comparisons.
+    EXPECT_EQ(20, traversing);
+#endif
+}
+
+TEST(CudaRayTracerTest, CrossingsTiedWithTheEntryAndExitPlanesKeepEverySlab) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled";
+#else
+    // The DDA selects the next crossing with strict '<' against alphaMin/alphaMax, so a voxel-plane
+    // crossing exactly tied with a boundary keeps `selected` on the axis: the axis consumes that
+    // alpha, `previous` already holds it, and the boundary flag is consumed at the same alpha on the
+    // following step. If the tie went the other way (or the boundary consumed the alpha without
+    // advancing its axis), a slab would be lost or duplicated. A source placed exactly on a grid
+    // face plane makes the first crossing of that axis equal to alphaMin (or alphaMax) exactly,
+    // which is the only way to reach the tie; these rays pin it against the Siddon reference.
+    Grid grid;
+    grid.setDimensions(256, 256, 256);
+    grid.setSpacing(0.5, 0.5, 0.5);
+    grid.setOrigin({-63.75, -63.5, -64.25});   // faces: x [-64, 64], y [-63.75, 64.25], z [-64.5, 63.75]
+    std::vector<double> density(grid.getNumVoxels());
+    for (size_t voxel = 0; voxel < density.size(); ++voxel)
+        density[voxel] = 0.15 + static_cast<double>((voxel * 7 + voxel / 13) % 29) * 0.03;
+    CudaRayTracer tracer(grid, density.data());
+
+    struct Case { Vec3 source, target; };
+    // Each source sits exactly on a face plane, so that axis's first crossing equals alphaMin (or
+    // alphaMax for the negative-direction cases) to the last bit. The last two pairs also tie on a
+    // second axis, and the corner case ties on all three at once.
+    const std::vector<Case> cases{
+        {{-63.75, -63.75, -63.75}, {60.0, 60.0, 60.0}},      // y-entry face, all three axes advance
+        {{-64.0, 0.0, 0.0}, {60.0, 62.0, 61.5}},             // x-entry face
+        {{0.0, -63.75, 0.0}, {40.0, 60.0, -30.0}},           // y-entry face, off-centre
+        {{-63.75, -63.75, -63.75}, {-63.25, 64.25, 63.75}},  // y-entry face, exits the y-max face
+        {{0.0, -63.75, -64.5}, {0.0, 64.25, 63.75}},         // y and z faces, axis-parallel x
+        {{-64.0, -63.75, -64.5}, {64.0, 64.25, 63.75}},      // corner: ties on all three axes
+        {{10.0, 64.25, 5.0}, {-30.0, -63.75, -20.0}},        // y-exit face, negative direction
+        {{64.0, 10.0, 5.0}, {-64.0, -30.0, -20.0}},          // x-exit face, negative direction
+    };
+    std::vector<Vec3> targets;
+    targets.reserve(cases.size());
+    for (const auto& c : cases) targets.push_back(c.target);
+
+    double worst = 0.0;
+    int scored = 0;    for (size_t ray = 0; ray < cases.size(); ++ray) {
+        const auto actual = tracer.depths(cases[ray].source, {cases[ray].target});
+        ASSERT_EQ(1u, actual.size());
+        const auto cpu = SiddonRayTracer::traceRadDepth(cases[ray].source, cases[ray].target, grid,
+            density.data());
+        ASSERT_FALSE(cpu.empty()) << "case " << ray << " must traverse the grid to score the tie";
+        EXPECT_GT(actual[0], 0.0) << "case " << ray;
+        ++scored;
+        // A boundary event that consumes its alpha without advancing, or a slab lost to a wrong tie,
+        // is a gross error here: the mutation that keeps `next = alphaMin` but drops `selected = 3`
+        // returns 0.0 for every case below. 1e-7 is the bound the long-ray test uses.
+        EXPECT_NEAR(actual[0], cpu.back().second, 1e-7) << "case " << ray;
+        worst = std::max(worst, std::fabs(actual[0] - cpu.back().second));
+    }
+    EXPECT_EQ(static_cast<int>(cases.size()), scored);
+    EXPECT_LT(worst, 1e-11) << "worst tie-case deviation " << worst;
+#endif
+}
+
 TEST(CudaRayTracerTest, ConcurrentDepthCallsAreBitwiseIdenticalToSequential) {
 #ifndef OPTIRAD_HAS_CUDA
     GTEST_SKIP() << "CUDA backend not compiled";
