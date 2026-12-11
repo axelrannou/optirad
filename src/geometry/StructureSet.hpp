@@ -26,6 +26,32 @@ public:
     const Structure* getStructureByName(const std::string& name) const;
     size_t getCount() const { return m_structures.size(); }
     
+    /// Exact target-type predicate for the margin path: the type is exactly one of
+    /// PTV, GTV, CTV, TARGET. Single home for the dilation, its pre-scan and the plan
+    /// margin fingerprint, so those can never disagree. (Structure::isTarget() and
+    /// PatientData::computeTargetIsocenter() use looser rules; unifying them is a
+    /// separate decision — do not add new variants here.)
+    static bool isTargetType(const std::string& type) {
+        return type == "PTV" || type == "GTV" || type == "CTV" || type == "TARGET";
+    }
+
+    /// Total voxel count across all target-typed structures. O(structures), no copying.
+    size_t countTargetVoxels() const {
+        size_t total = 0;
+        for (const auto& s : m_structures) {
+            if (s && isTargetType(s->getType())) total += s->getVoxelIndices().size();
+        }
+        return total;
+    }
+
+    /// Whether any structure has a target type (regardless of voxel count).
+    bool hasTargetStructures() const {
+        for (const auto& s : m_structures) {
+            if (s && isTargetType(s->getType())) return true;
+        }
+        return false;
+    }
+
     /// Check if any structure has the given type (e.g., "EXTERNAL", "PTV")
     bool hasStructureOfType(const std::string& type) const {
         for (const auto& s : m_structures) {

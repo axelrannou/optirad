@@ -252,6 +252,72 @@ struct ArcFixture {
 
 } // namespace
 
+// Integration seam for the run-scoped target margin: PlanBuilder must store a margin whose
+// fingerprint matches its own plan, and ArcPipeline::buildControlPointStf must take the REUSE
+// branch when the fingerprint matches and the FALLBACK branch (a fresh in-generator dilation)
+// when it does not. Both branches produce rays, so they are told apart by the generator's
+// dilation log line, which only the fallback path emits (the reuse path returns the carried
+// coordinates without ever reaching dilateVoxels). Without this test, a regression that turns
+// the 5->1 dilation win back into 5->5 leaves every other test green.
+TEST(ArcPipelineTest, ControlPointStfReusesCarriedMarginAndFallsBackOnMismatch) {
+    ArcFixture f;
+    const Plan& plan = *f.built.plan;
+    ASSERT_TRUE(plan.getTargetMarginCoords().has_value());
+    ASSERT_TRUE(plan.targetMarginMatches(*f.patient));
+    const size_t carriedSize = plan.getTargetMarginCoords()->size();
+
+    std::vector<ArcControlPoint> geometry;
+    ArcControlPoint cp;
+    cp.gantryAngle = 0.0;
+    geometry.push_back(cp);
+
+    // Matching data: reuse branch, no dilation performed, carried margin served verbatim.
+    testing::internal::CaptureStdout();
+    const auto reused = ArcPipeline::buildControlPointStf(plan, *f.patient, geometry);
+    const auto reuseLog = testing::internal::GetCapturedStdout();
+    EXPECT_EQ(reuseLog.find("Performing 3D dilation"), std::string::npos)
+        << "reuse branch re-dilated the margin";
+    EXPECT_NE(reuseLog.find("done (" + std::to_string(carriedSize) + " voxels)"),
+              std::string::npos)
+        << "reuse branch did not serve the carried margin";
+
+    // Same patient object (identity gate passes), mutated contents: growing the PTV mask by
+    // one voxel must refuse the margin via the per-structure fingerprint, and the fallback
+    // must dilate from scratch.
+    auto* ss = f.patient->getStructureSet();
+    Structure* ptv = nullptr;
+    for (size_t i = 0; i < ss->getCount(); ++i)
+        if (ss->getStructure(i)->getType() == "PTV") ptv = ss->getStructure(i);
+    ASSERT_NE(ptv, nullptr);
+    auto voxels = ptv->getVoxelIndices();
+    voxels.push_back(0);  // grid corner: inside BODY, far from the centred PTV cube
+    ptv->setVoxelIndices(voxels);
+    EXPECT_FALSE(plan.targetMarginMatches(*f.patient))
+        << "per-structure fingerprint missed a target mask growth";
+
+    testing::internal::CaptureStdout();
+    const auto fellBack = ArcPipeline::buildControlPointStf(plan, *f.patient, geometry);
+    const auto fbLog = testing::internal::GetCapturedStdout();
+    EXPECT_NE(fbLog.find("Performing 3D dilation"), std::string::npos)
+        << "mismatched fingerprint did not take the fresh-dilation fallback";
+    // The fresh margin covers the grown target, so it differs from the stale carried one.
+    EXPECT_NE(fellBack->getTotalNumOfRays(), reused->getTotalNumOfRays())
+        << "fallback served the stale margin size";
+
+    // Reverting the edit restores the match (the comparison reads live data, not a latch).
+    voxels.pop_back();
+    ptv->setVoxelIndices(voxels);
+    EXPECT_TRUE(plan.targetMarginMatches(*f.patient)) << "fingerprint stuck on a reverted edit";
+
+    // A different PatientData object fails the identity gate and dilates too.
+    auto other = WaterPhantom::buildCentredPatient(4.0, 80.0, 20.0);
+    testing::internal::CaptureStdout();
+    ArcPipeline::buildControlPointStf(plan, *other, geometry);
+    const auto otherLog = testing::internal::GetCapturedStdout();
+    EXPECT_NE(otherLog.find("Performing 3D dilation"), std::string::npos)
+        << "a different patient did not take the fresh-dilation fallback";
+}
+
 TEST(VmatPlanTest, PlanBuilderCreatesOneBeamPerSectorAtTheSectorCentre) {
     ArcFixture f;
     ASSERT_NE(f.built.stf, nullptr);

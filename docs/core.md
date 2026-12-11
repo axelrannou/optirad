@@ -120,6 +120,24 @@ class Plan {
     std::array<double, 3> computeIsoCenter() const;
 
     void setDoseGridResolution(const std::array<double, 3>& res);  // default: {2.5, 2.5, 2.5} mm
+
+    // Run-scoped target margin (see docs/steering.md "Run-Scoped Target Margin").
+    // PlanBuilder dilates the target once per run and carries the world coordinates here so
+    // every later STF generator in the run reuses them. Reuse is guarded by a METADATA
+    // fingerprint of the inputs (grid geometry, per-structure (type, voxel count) list, CT
+    // presence, bixel width): targetMarginMatches() refuses the margin if any of that
+    // changed, and the caller falls back to a fresh dilation. Same-size mask edits are NOT
+    // detected — see the PRECONDITION comment in Plan.hpp.
+    struct TargetMarginFingerprint { /* dims, spacing, origin, orientation, per-structure
+                                        (type, voxelCount) list, hasValidCT, bixelWidth */ };
+    static TargetMarginFingerprint targetMarginFingerprintOf(const PatientData& data);
+    void setTargetMarginCoords(std::optional<std::vector<Vec3>> coords,
+                               TargetMarginFingerprint fingerprint);
+    void setTargetMarginCoords(std::optional<std::vector<Vec3>> coords);  // no fingerprint:
+        // reuse never matches; tests and hand-assembled plans only
+    const std::optional<std::vector<Vec3>>& getTargetMarginCoords() const;
+    bool targetMarginMatches(const PatientData& data) const;
+
     void printSummary() const;
 };
 ```

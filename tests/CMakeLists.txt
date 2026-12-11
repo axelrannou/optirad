@@ -98,6 +98,12 @@ target_link_libraries(test_photon_imrt_stf_generator PRIVATE optirad_io optirad_
 target_compile_definitions(test_photon_imrt_stf_generator PRIVATE OPTIRAD_DATA_DIR="${OPTIRAD_DATA_DIR}")
 add_test(NAME PhotonIMRTStfGeneratorTest COMMAND test_photon_imrt_stf_generator)
 
+# OpenMP so the parallel dilation path (the one used in production) is compiled into this
+# translation unit, which includes the header-only generator and therefore VoxelDilation.hpp.
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(test_photon_imrt_stf_generator PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
 # ============================================================================
 # UNIT TESTS (GoogleTest) - Geometry Module
 # ============================================================================

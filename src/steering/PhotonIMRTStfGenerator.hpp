@@ -9,6 +9,7 @@
 #include "../geometry/Structure.hpp"
 #include "../geometry/StructureSet.hpp"
 #include "../geometry/VoxelDilation.hpp"
+#include "../utils/Logger.hpp"
 #include <memory>
 #include <vector>
 #include <set>
@@ -66,6 +67,12 @@ public:
     /// These should already include any 3D margin expansion.
     void setTargetVoxelCoords(const std::vector<Vec3>& coords) { m_targetCoords = coords; }
     void setTargetVoxelCoords(std::vector<Vec3>&& coords) { m_targetCoords = std::move(coords); }
+
+    /// Declare that m_targetCoords already holds the dilated margin, so
+    /// computeTargetCoordsWithMargin() must use it verbatim. An explicit signal for the
+    /// run-scoped workflow path (see Plan::setTargetMarginCoords); without it, "no grid"
+    /// would carry two meanings — a precomputed margin, or a caller bug.
+    void setPrecomputedMargin(bool precomputed) { m_precomputedMargin = precomputed; }
 
     /// Set CT resolution for bixel padding when bixelWidth < CT resolution
     void setCTResolution(const Vec3& res) { m_ctResolution = res; }
@@ -224,48 +231,112 @@ public:
 
 private:
     /// Compute target voxel world coordinates with 3D margin expansion.
-    /// If Grid and StructureSet are available, performs proper 3D dilation.
-    /// Otherwise falls back to the pre-set target coordinates.
+    ///
+    /// Three states, checked in this order:
+    ///  - precomputed margin (setPrecomputedMargin(true)): m_targetCoords already holds the
+    ///    dilated margin and is returned verbatim. This is the run-scoped path used by
+    ///    PlanBuilder and ArcPipeline::buildControlPointStf (see Plan::setTargetMarginCoords);
+    ///    the flag states the intent explicitly instead of overloading "no grid" to mean it.
+    ///  - grid and structure set present: dilate here. When the dilation finds no target
+    ///    voxels the fallback below is taken, so carried coordinates are never dilated a
+    ///    second time and a non-empty carried set is never replaced by a fresh empty one.
+    ///  - no grid or structure set: return m_targetCoords as-is (legacy callers that supply
+    ///    their own target points).
     std::vector<Vec3> computeTargetCoordsWithMargin() const {
-        // If no grid/structureSet, return pre-computed coords as-is
+        if (m_precomputedMargin) {
+            if (m_targetCoords.empty()) {
+                // The flag and the coordinates are set as a pair by PlanBuilder and
+                // ArcPipeline; a future caller that sets one without the other would
+                // silently generate field-size rays instead of target-covering ones.
+                Logger::warn("PhotonIMRTStfGenerator: precomputed-margin flag set but no "
+                             "margin coordinates were supplied; falling back to field-size rays");
+            }
+            return m_targetCoords;
+        }
         if (!m_grid || !m_structureSet) {
             return m_targetCoords;
+        }
+        TargetDilation reason = TargetDilation::Dilated;
+        std::vector<Vec3> coords = dilateTargetCoords(*m_grid, *m_structureSet, m_bixelWidth, &reason);
+        if (reason != TargetDilation::Dilated) {
+            return m_targetCoords;  // no target voxels: the legacy empty-target fallback
+        }
+        if (coords.empty()) {
+            // Target voxels were counted but none produced a world coordinate — the mask was
+            // rasterized against a different grid. Returning the carried coordinates here
+            // would aim rays at stale points; returning empty reproduces the pre-existing
+            // degenerate-but-safe field-size-ray behaviour instead.
+            Logger::warn("PhotonIMRTStfGenerator: target voxels are all outside the grid; "
+                         "generating field-size rays (check mask/grid consistency)");
+            return coords;
+        }
+        return coords;
+    }
+
+public:
+    /// Why a dilation produced what it produced. Reported through the out-parameter of
+    /// dilateTargetCoords so callers never re-implement the target predicate to decide
+    /// their fallback.
+    enum class TargetDilation {
+        Dilated,               ///< target voxels found and expanded
+        NoTargetStructures,    ///< no structure has a target type
+        TargetStructuresEmpty  ///< a target-typed structure exists but holds no voxels
+    };
+
+    /// Collect the target and all-structure voxels, dilate the target by
+    /// max(voxel spacing, bixel width) per axis, and convert the result to world coordinates.
+    /// Returns empty when no target-typed structure has voxels; the caller's fallback decides
+    /// what that means, since only the generator knows its own m_targetCoords.
+    ///
+    /// Public so a workflow can dilate once per run and hand the result to every generator it
+    /// builds (see Plan::setTargetMarginCoords); the margin depends only on the structures, the
+    /// grid and the bixel width, all of which are fixed for the lifetime of a plan.
+    static std::vector<Vec3> dilateTargetCoords(const Grid& grid,
+                                                const StructureSet& structureSet,
+                                                double bixelWidth,
+                                                TargetDilation* result = nullptr) {
+        // Cheap pre-scan: the dilation below can only return the target plus its neighbours,
+        // so with no target voxels it can only return empty. Deciding that here (O(structures),
+        // no copying) keeps the empty-target fallback from paying the full all-structure
+        // collection. StructureSet owns the predicate, so the pre-scan, the collection below
+        // and the plan fingerprint cannot disagree.
+        if (!structureSet.hasTargetStructures()) {
+            if (result) *result = TargetDilation::NoTargetStructures;
+            return {};
+        }
+        if (structureSet.countTargetVoxels() == 0) {
+            if (result) *result = TargetDilation::TargetStructuresEmpty;
+            return {};
         }
 
         // Collect target and all-structure voxel indices
         std::set<size_t> targetVoxelSet;
         std::set<size_t> allVoxelSet;
 
-        for (size_t i = 0; i < m_structureSet->getCount(); ++i) {
-            const auto* structure = m_structureSet->getStructure(i);
+        for (size_t i = 0; i < structureSet.getCount(); ++i) {
+            const auto* structure = structureSet.getStructure(i);
             if (!structure) continue;
 
             const auto& voxels = structure->getVoxelIndices();
             allVoxelSet.insert(voxels.begin(), voxels.end());
 
-            const auto& type = structure->getType();
-            if (type == "PTV" || type == "GTV" || type == "CTV" || type == "TARGET") {
+            if (StructureSet::isTargetType(structure->getType())) {
                 targetVoxelSet.insert(voxels.begin(), voxels.end());
             }
         }
 
-        if (targetVoxelSet.empty()) {
-            return m_targetCoords;
-        }
-
         // Compute margin: max(ctResolution, pbMargin) per axis
         // For photon IMRT: pbMargin = bixelWidth
-        double pbMargin = m_bixelWidth;
-        Vec3 spacing = m_grid->getSpacing();
+        Vec3 spacing = grid.getSpacing();
         std::array<double, 3> margin = {
-            std::max(spacing[0], pbMargin),
-            std::max(spacing[1], pbMargin),
-            std::max(spacing[2], pbMargin)
+            std::max(spacing[0], bixelWidth),
+            std::max(spacing[1], bixelWidth),
+            std::max(spacing[2], bixelWidth)
         };
 
         // Perform 3D morphological dilation
         std::vector<size_t> targetVec(targetVoxelSet.begin(), targetVoxelSet.end());
-        auto dims = m_grid->getDimensions();
+        auto dims = grid.getDimensions();
         std::vector<size_t> expandedIndices = dilateVoxels(
             targetVec, allVoxelSet, dims, {spacing[0], spacing[1], spacing[2]}, margin);
 
@@ -283,13 +354,15 @@ private:
             size_t slice = voxelIdx / (dims[0] * dims[1]);
 
             Vec3 ijk = {static_cast<double>(row), static_cast<double>(col), static_cast<double>(slice)};
-            Vec3 worldPos = m_grid->voxelToPatient(ijk);
+            Vec3 worldPos = grid.voxelToPatient(ijk);
             worldCoords.push_back(worldPos);
         }
 
+        if (result) *result = TargetDilation::Dilated;
         return worldCoords;
     }
 
+private:
     double m_start;
     double m_step;
     double m_stop;
@@ -300,6 +373,7 @@ private:
     Machine m_machine;
     bool m_hasMachine = false;
     std::vector<Vec3> m_targetCoords;  // pre-computed target world coordinates (fallback)
+    bool m_precomputedMargin = false;  // m_targetCoords already holds the dilated margin
     Vec3 m_ctResolution = {1.0, 1.0, 1.0};
     const Grid* m_grid = nullptr;
     const StructureSet* m_structureSet = nullptr;

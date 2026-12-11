@@ -155,6 +155,105 @@ The `generateStf()` method creates beams with target-aware ray positions:
 
 **OpenMP parallelism:** Beam generation is parallelized across beams when OpenMP is available.
 
+### Run-Scoped Target Margin
+
+`generateStf()` derives its ray positions from a 3D dilation of the target structures (see
+[Voxel Dilation](geometry.md#voxel-dilation-voxeldilationhpp)). That expansion depends only on the
+structures, the CT grid and the bixel width — never on the beam angles — yet the workflows rebuild a
+fresh generator every time they rebuild an STF, so each rebuild dilated the same margin again.
+
+The margin is therefore computed **once per workflow run** and passed in, with no global state:
+
+- `PhotonIMRTStfGenerator::dilateTargetCoords(grid, structureSet, bixelWidth)` is a public static
+  holding the collect → dilate → world-coordinates steps that `generateStf()` used to run inline.
+  It reports *why* it produced what it produced through a `TargetDilation` out-parameter
+  (`Dilated`, `NoTargetStructures`, `TargetStructuresEmpty`). The production caller reads it:
+  "no target voxels" takes the empty-target fallback (return the caller's own coordinates),
+  while "targets counted but zero dilated points" — a mask rasterized against a different grid —
+  does NOT (that would aim rays at stale points); it warns and degrades to field-size rays.
+  Without the enum those two empties are indistinguishable. The predicate itself lives once, in
+  `StructureSet::isTargetType` (exact PTV/GTV/CTV/TARGET), used by the dilation and its pre-scan.
+- `PhotonIMRTStfGenerator::setPrecomputedMargin(true)` is the explicit signal that
+  `m_targetCoords` already holds the dilated margin: `computeTargetCoordsWithMargin()` then
+  returns it verbatim without needing a grid or structure set at all. (Earlier drafts of this
+  pattern got the same effect by *withholding* the grid — which gave "no grid" two meanings:
+  a precomputed margin, or a genuine missing-grid defect. The flag removes that ambiguity;
+  the flag-true-without-coords case is separately diagnosed with a `Logger::warn`.)
+- `PlanBuilder::build` calls the static once, feeds the result to its own generator through
+  `setTargetVoxelCoords()` + `setPrecomputedMargin(true)`, and stores the same coordinates on
+  the `Plan` via `Plan::setTargetMarginCoords()` — together with a `TargetMarginFingerprint`
+  read from the patient data.
+- `ArcPipeline::buildControlPointStf` — which already receives the `Plan` — reuses
+  `plan.getTargetMarginCoords()` only when the plan was built from the very `PatientData` it is
+  handed (pointer identity) **and** `plan.targetMarginMatches(patientData)` confirms the live
+  fingerprint: grid dimensions, spacing, origin, image orientation, a per-structure
+  (type, voxel count) list, CT presence, and the plan's current bixel width. On any mismatch it
+  falls back to the original in-generator dilation path — correct, just slower. Hand-built
+  plans, plans made without CT or structures, and mismatched data all take the fallback and
+  behave exactly as before.
+
+The fingerprint is **metadata**, not content: it reads grid geometry and per-structure types and
+voxel counts, never the masks themselves. It is what makes the carry safe against mutation *under
+a live plan*: the identity gate alone cannot see a structure type flipped in place, a mask grown
+or shrunk, voxels moved between structures (the per-structure list catches what a summed count
+would miss), a grid re-spaced, a plan repointed at a different patient, a CT removed, or
+`stfProperties().bixelWidth` changed — every one of those scenarios is served the fresh dilation
+instead of the stale margin (probes in the review trail; unit-pinned in `tests/core/test_plan.cpp`
+and the reuse/fallback seam in `tests/validation/test_vmat.cpp`). Its known blind spots are
+same-size edits: (A) a target mask redrawn with an unchanged voxel count, and (C) a *non-target*
+mask (e.g. BODY) edited without changing its count — the dilation is constrained by the union of
+all structure voxels, so such an edit does change the margin. Both remain documented preconditions
+— callers MUST NOT mutate structures, grid or bixel width after `setTargetMarginCoords` without
+rebuilding the plan. Whoever adds an in-place contour editor must invalidate the plan margin on
+edit (a version counter bumped by every mutation path is the clean way); extending the fingerprint
+to mask contents is deliberately rejected — it reintroduces an O(voxels) scan and a hash-then-use
+TOCTOU no better than the fingerprint's snapshot-then-use.
+
+Because the value rides on the `Plan`, it dies with the plan: there is no cache to invalidate, no
+key to compare, and no process-wide state. Structure edits in the GUI or CLI always go through a
+plan reset (`resetPlan()`) before a new plan is built, so a plan always carries the margin of the
+data it was built from; the fingerprint is belt-and-braces on top of that audit.
+
+The two fallbacks in `computeTargetCoordsWithMargin()` (missing grid/structure set, and the
+dilation finding no target voxels) are decided before carried coordinates are ever trusted as a
+margin, because both return `m_targetCoords` itself — a carried margin must never be dilated a
+second time, and an empty carried margin reproduces the old no-target outcome exactly.
+
+**Measured effect** (Burdenko-001, TITAN RTX, 8 threads, interleaved reps against a freshly
+built 08bfa51 binary with the same flags; dilations counted from `dilateVoxels` log lines):
+
+| Workflow | Dilations before | after | Wall time before | after |
+|---|---|---|---|---|
+| `plan --from-rtplan` | 1 | 1 | 4.76–4.90 s | 4.81–4.96 s (unchanged) |
+| `plan --from-rtplan` + `arcSeq --dao-iter 1` (4 DAO stages) | 5 | 1 | 70.5–71.9 s | 64.2–65.0 s |
+
+The DAO run is where the gain is: `runProgressive` rebuilds the control point STF once per
+resolution stage, and each rebuild re-dilated the identical 2,236,937-voxel margin (~1.5 s each).
+With the margin carried on the plan, the whole workflow dilates once: 5 → 1 at 4 stages, and 7 → 1
+at 6 stages (`--dao-coarsest 103`), verified by counting `dilateVoxels` invocations in the CLI log.
+The saving is ~6.5 s of ~70 s, and scales with the number of DAO resolutions.
+
+Peak RSS of the full DAO run costs **more** than the baseline, not less: 5 interleaved reps
+against a freshly built 08bfa51 binary (same machine, same flags, 0.2 s VmHWM sampling) give
++63 to +82 MB per run (median +74). That is the carried margin itself — 2,236,937 × 24 B of
+`Vec3` ≈ 54 MB retained on the `Plan`, plus allocator overhead — and it is the honest price of
+the pattern: bounded by the plan count, and it dies with the plan. A GUI session holding N
+parked plans holds N × ~54 MB of carried margins (plans die at `resetPlan()`, `resetAllDoses()`
+and patient switches; `ImportedPlanDoseView` can install several built plans per import). Storing
+voxel indices (8 B/voxel, reconverted in the generator) or a `shared_ptr<const std::vector<Vec3>>`
+so parked plans share one buffer would shrink or share that cost — a separate decision, not
+implemented here. What *is* gone is the rejected singleton design's ~128 MB permanent input-copy
+tax: the value lives only on the plan that owns it. (An earlier claim of −86 MB was measured
+against a mislabelled baseline binary — a build of the rejected singleton, not 08bfa51 — and is
+withdrawn.)
+
+DAO objective, gradient-norm and MU values are bit-identical before and after; only the elapsed
+time column of the optimizer table moves.
+
+Earlier profiling reported two ~25 s dilations inside `plan --from-rtplan`. That does not reproduce
+after the VoxelDilation rewrite: the path dilates once. The remaining duplication is per DAO
+stage, which is what this pattern removes.
+
 ## Usage Example
 
 ```cpp

@@ -864,7 +864,21 @@ std::shared_ptr<Stf> ArcPipeline::buildControlPointStf(const Plan& plan,
     generator.setCouchAngles(couch);
     generator.setCollimatorAngles(collimator);
 
-    if (patientData.hasValidCT() && patientData.hasStructures()) {
+    // Reuse the margin PlanBuilder dilated for this plan when it is available. Reuse requires
+    // the plan to have been built from this very PatientData (pointer identity — a Plan holds
+    // the shared_ptr, so the address cannot be recycled while the plan lives) AND a fingerprint
+    // match against the live data: grid geometry, structure count, target-voxel count, CT
+    // presence and the plan's current bixel width. The identity gate catches a repaired plan;
+    // the fingerprint catches contents mutated under the same pointer (type flips, structure
+    // edits, grid re-spacing, CT removal, bixel changes). On any mismatch we fall back to the
+    // in-generator dilation below — correct, just slower. Without a carried margin (a plan
+    // built without CT/structures, or assembled by hand), dilate here exactly as before.
+    const bool samePatient = plan.getPatientData() && plan.getPatientData().get() == &patientData;
+    if (samePatient && plan.targetMarginMatches(patientData)) {
+        generator.setTargetVoxelCoords(*plan.getTargetMarginCoords());
+        generator.setPrecomputedMargin(true);
+        if (patientData.hasValidCT()) generator.setCTResolution(patientData.getCTVolume()->getGrid().getSpacing());
+    } else if (patientData.hasValidCT() && patientData.hasStructures()) {
         const auto& grid = patientData.getCTVolume()->getGrid();
         generator.setGrid(grid);
         generator.setStructureSet(*patientData.getStructureSet());

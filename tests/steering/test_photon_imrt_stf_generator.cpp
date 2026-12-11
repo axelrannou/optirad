@@ -4,10 +4,435 @@
 #include "core/Stf.hpp"
 #include "core/Beam.hpp"
 #include "core/Ray.hpp"
+#include "geometry/Grid.hpp"
+#include "geometry/Structure.hpp"
+#include "geometry/StructureSet.hpp"
 #include "io/MachineLoader.hpp"
 #include <cmath>
+#include <memory>
+#include <vector>
 
 namespace optirad::tests {
+
+namespace {
+
+/// 8x8x4 grid of 2 mm voxels: 256 voxels, index = r + c*8 + s*64.
+Grid makeTestGrid() {
+    Grid grid;
+    grid.setDimensions(8, 8, 4);
+    grid.setSpacing(2.0, 2.0, 2.0);
+    grid.setOrigin({0.0, 0.0, 0.0});
+    return grid;
+}
+
+void addStructure(StructureSet& set, const std::string& name, const std::string& type,
+                  std::vector<size_t> voxels) {
+    auto structure = std::make_unique<Structure>();
+    structure->setName(name);
+    structure->setType(type);
+    structure->setVoxelIndices(voxels);
+    set.addStructure(std::move(structure));
+}
+
+/// A 2x2x2 cube in the middle of the grid, far from every border.
+std::vector<size_t> centreCube() {
+    return {34, 35, 42, 43, 98, 99, 106, 107};
+}
+
+/// The whole grid as the patient surface, so the expansion is bounded only by the grid borders.
+/// Dilation is constrained to the union of all structure voxels, so a sparse body would stop the
+/// margin at the first voxel outside it.
+std::vector<size_t> fullBody() {
+    std::vector<size_t> body;
+    body.reserve(8 * 8 * 4);
+    for (size_t s = 0; s < 4; ++s) {
+        for (size_t c = 0; c < 8; ++c) {
+            for (size_t r = 0; r < 8; ++r) body.push_back(r + c * 8 + s * 64);
+        }
+    }
+    return body;
+}
+
+/// Ray target points of a generated STF, in beam then ray order. Two STFs built from the same
+/// margin agree exactly, so this pins down what the cache serves. Ray *count* alone is not a
+/// usable proxy for margin size: rays are deduplicated on the BEV plane, so a wider bixel
+/// (coarser pitch) can produce fewer rays over a larger margin.
+std::vector<Vec3> stfTargetPoints(const Stf& stf) {
+    std::vector<Vec3> points;
+    for (const auto& beam : stf.getBeams()) {
+        for (const auto& ray : beam.getRays()) points.push_back(ray.getTargetPoint());
+    }
+    return points;
+}
+
+} // namespace
+
+// ============================================================================
+// Run-scoped target margin: precomputed dilation vs the in-generator path
+// ============================================================================
+//
+// Workflows (PlanBuilder -> ArcPipeline) dilate the target margin ONCE per run
+// via dilateTargetCoords(), hand the result to each STF generator through
+// setTargetVoxelCoords(), and carry it on the Plan. These tests pin the two
+// halves of that contract:
+//   - a generator fed carried coordinates produces EXACTLY what a generator
+//     fed the grid and structure set produces (no behavioural drift), and
+//   - the fallback ordering is preserved: both fallbacks (missing inputs, and
+//     no voxels in any target structure) are decided before any dilation,
+//     because the fallback returns m_targetCoords itself.
+
+class TargetMarginPrecomputeTest : public ::testing::Test {
+protected:
+    Grid grid = makeTestGrid();
+    StructureSet structures;
+    Machine machine;
+
+    void SetUp() override {
+        machine = MachineLoader::load("photons", "Generic");
+        addStructure(structures, "BODY", "EXTERNAL", fullBody());
+        addStructure(structures, "PTV", "PTV", centreCube());
+    }
+
+    /// Classic path: the generator dilates internally from grid + structures.
+    /// The machine is required for the rays to carry real geometry: without it
+    /// the beam has no source point and the ray target points are uninitialised.
+    PhotonIMRTStfGenerator makeUncachedGenerator(double bixelWidth) const {
+        PhotonIMRTStfGenerator gen(0.0, 90.0, 180.0, bixelWidth, {0.0, 0.0, 0.0});
+        gen.setMachine(machine);
+        gen.setGrid(grid);
+        gen.setStructureSet(structures);
+        gen.setCTResolution(grid.getSpacing());
+        return gen;
+    }
+
+    /// Run-scoped path: the generator receives already-dilated margin coordinates
+    /// and the explicit precomputed-margin flag, exactly as PlanBuilder and
+    /// ArcPipeline::buildControlPointStf set them. The grid and structure set are
+    /// deliberately NOT given: the flag makes the generator return the carried
+    /// coordinates verbatim, so the two halves of the contract stay comparable.
+    PhotonIMRTStfGenerator makeCarriedGenerator(const std::vector<Vec3>& coords,
+                                                double bixelWidth) const {
+        PhotonIMRTStfGenerator gen(0.0, 90.0, 180.0, bixelWidth, {0.0, 0.0, 0.0});
+        gen.setMachine(machine);
+        gen.setTargetVoxelCoords(coords);
+        gen.setPrecomputedMargin(true);
+        gen.setCTResolution(grid.getSpacing());
+        return gen;
+    }
+};
+
+// The static precompute must reproduce, point for point, what the generator's
+// internal dilation produces for the same grid, structures and bixel width.
+TEST_F(TargetMarginPrecomputeTest, PrecomputedCoordsReproduceUncachedOutputExactly) {
+    const auto coords = PhotonIMRTStfGenerator::dilateTargetCoords(grid, structures, 3.0);
+    ASSERT_FALSE(coords.empty());
+
+    EXPECT_EQ(stfTargetPoints(makeCarriedGenerator(coords, 3.0).generateStf()),
+              stfTargetPoints(makeUncachedGenerator(3.0).generateStf()));
+}
+
+// Multi-iteration margins (bixel wider than the voxel spacing) must agree too;
+// this exercises the frontier-diff iterations rather than a single expansion.
+TEST_F(TargetMarginPrecomputeTest, AgreesForMultiIterationMargin) {
+    const auto coords = PhotonIMRTStfGenerator::dilateTargetCoords(grid, structures, 4.0);
+    ASSERT_FALSE(coords.empty());
+
+    EXPECT_EQ(stfTargetPoints(makeCarriedGenerator(coords, 4.0).generateStf()),
+              stfTargetPoints(makeUncachedGenerator(4.0).generateStf()));
+}
+
+// A structure set with no target voxels dilates to an empty margin, and a
+// generator carried that empty margin reproduces the uncached no-target
+// outcome exactly (both fall back to their own, empty, m_targetCoords).
+TEST_F(TargetMarginPrecomputeTest, NoTargetStructuresYieldEmptyMarginIdentically) {
+    StructureSet noTarget;
+    addStructure(noTarget, "BODY", "EXTERNAL", fullBody());
+    addStructure(noTarget, "LUNG", "OAR", centreCube());
+
+    const auto coords = PhotonIMRTStfGenerator::dilateTargetCoords(grid, noTarget, 3.0);
+    EXPECT_TRUE(coords.empty());
+
+    PhotonIMRTStfGenerator uncached(0.0, 90.0, 180.0, 3.0, {0.0, 0.0, 0.0});
+    uncached.setMachine(machine);
+    uncached.setGrid(grid);
+    uncached.setStructureSet(noTarget);
+    uncached.setCTResolution(grid.getSpacing());
+
+    PhotonIMRTStfGenerator carried(0.0, 90.0, 180.0, 3.0, {0.0, 0.0, 0.0});
+    carried.setMachine(machine);
+    carried.setTargetVoxelCoords(coords);
+    carried.setPrecomputedMargin(true);
+    carried.setCTResolution(grid.getSpacing());
+
+    EXPECT_EQ(stfTargetPoints(carried.generateStf()), stfTargetPoints(uncached.generateStf()));
+}
+
+// Fallback ordering: with no grid/structure set the generator must return the
+// carried coordinates verbatim, never dilate them again and never return empty.
+TEST_F(TargetMarginPrecomputeTest, MissingInputsFallBackToCarriedCoordsVerbatim) {
+    const std::vector<Vec3> coords{{1.0, 2.0, 3.0}, {4.0, 5.0, 6.0}};
+    // Single gantry angle (stop == start + step) so the STF holds exactly one beam.
+    PhotonIMRTStfGenerator gen(0.0, 90.0, 90.0, 2.0, {0.0, 0.0, 0.0});
+    gen.setMachine(machine);
+    gen.setTargetVoxelCoords(coords);
+
+    const Stf stf = gen.generateStf();
+    ASSERT_EQ(stf.getCount(), 1u);
+    // One ray per carried coordinate: the coordinates were used as-is, neither
+    // dropped (empty fallback) nor dilated again (which would add neighbours).
+    EXPECT_EQ(stf.getBeam(0)->getNumOfRays(), coords.size());
+}
+
+// Only target-typed structures contribute to the margin: an OAR must never
+// dilate into it.
+TEST_F(TargetMarginPrecomputeTest, OnlyTargetTypedStructuresDilate) {
+    StructureSet withOar;
+    addStructure(withOar, "BODY", "EXTERNAL", fullBody());
+    addStructure(withOar, "PTV", "PTV", centreCube());
+    addStructure(withOar, "LUNG", "OAR", std::vector<size_t>{0, 1, 8, 9});
+
+    EXPECT_EQ(PhotonIMRTStfGenerator::dilateTargetCoords(grid, withOar, 3.0),
+              PhotonIMRTStfGenerator::dilateTargetCoords(grid, structures, 3.0));
+}
+
+// The stale-margin scenario: a structure's type changes after the margin was
+// computed. The next precompute must reflect the new type; an implementation
+// that ignored types or kept a stale value would keep serving the old margin.
+TEST_F(TargetMarginPrecomputeTest, TypeChangeIsReflectedOnNextPrecompute) {
+    StructureSet ss;
+    addStructure(ss, "BODY", "EXTERNAL", fullBody());
+    addStructure(ss, "GTV", "GTV", std::vector<size_t>{74, 75});
+    addStructure(ss, "PTV", "PTV", centreCube());
+
+    const auto before = PhotonIMRTStfGenerator::dilateTargetCoords(grid, ss, 3.0);
+    ASSERT_FALSE(before.empty());
+
+    // Demote the PTV. The GTV is still a target, so the margin must shrink to
+    // exactly what a GTV-only structure set produces (never fall back to empty).
+    ss.getStructure(2)->setType("OAR");
+    const auto after = PhotonIMRTStfGenerator::dilateTargetCoords(grid, ss, 3.0);
+    EXPECT_NE(after, before);
+    ASSERT_FALSE(after.empty());
+
+    StructureSet gtvOnly;
+    addStructure(gtvOnly, "BODY", "EXTERNAL", fullBody());
+    addStructure(gtvOnly, "GTV", "GTV", std::vector<size_t>{74, 75});
+    EXPECT_EQ(after, PhotonIMRTStfGenerator::dilateTargetCoords(grid, gtvOnly, 3.0));
+
+    // And a generator carried the post-change margin matches the uncached
+    // generator over the post-change structure set.
+    EXPECT_EQ(stfTargetPoints(makeCarriedGenerator(after, 3.0).generateStf()),
+              stfTargetPoints([&] {
+                  PhotonIMRTStfGenerator gen(0.0, 90.0, 180.0, 3.0, {0.0, 0.0, 0.0});
+                  gen.setMachine(machine);
+                  gen.setGrid(grid);
+                  gen.setStructureSet(ss);
+                  gen.setCTResolution(grid.getSpacing());
+                  return gen.generateStf();
+              }()));
+}
+
+// The mixed state neither PlanBuilder nor ArcPipeline ever constructs, but a mutant that
+// ignores the structure TYPE in the pre-scan, or that drops the empty-target fallback, hides
+// exactly here: grid and structure set ARE present, no target-typed structure has voxels, and
+// carried coordinates are non-empty. The dilation finds nothing, so the empty-target fallback
+// fires and returns m_targetCoords — which IS the carried set. That is the legacy behaviour
+// this test pins: the fallback is taken (the carried points are used verbatim, exactly once),
+// and the OAR is never dilated.
+TEST_F(TargetMarginPrecomputeTest, MixedStateNoTargetVoxelsTakesFallbackNotDilation) {
+    StructureSet noTarget;
+    addStructure(noTarget, "BODY", "EXTERNAL", fullBody());
+    addStructure(noTarget, "LUNG", "OAR", centreCube());   // grid+structures present, no target
+
+    const std::vector<Vec3> carried{{1.0, 2.0, 3.0}, {4.0, 5.0, 6.0}, {7.0, 8.0, 9.0}};
+    // Single gantry angle so the STF holds exactly one beam.
+    PhotonIMRTStfGenerator gen(0.0, 90.0, 90.0, 2.0, {0.0, 0.0, 0.0});
+    gen.setMachine(machine);
+    gen.setGrid(grid);
+    gen.setStructureSet(noTarget);
+    gen.setTargetVoxelCoords(carried);
+    gen.setCTResolution(grid.getSpacing());
+
+    const Stf stf = gen.generateStf();
+    ASSERT_EQ(stf.getCount(), 1u);
+    // The fallback returned the carried points verbatim: exactly one ray per carried point.
+    // A mutant that dilated the OAR (type ignored) would produce far more rays; one that
+    // dropped the fallback would produce field-size rays over the whole grid instead.
+    EXPECT_EQ(stf.getBeam(0)->getNumOfRays(), carried.size());
+}
+
+// The two empty outcomes are distinguishable through the out-parameter, which is what lets
+// callers decide a fallback without re-implementing the target predicate (the pre-check that
+// used to duplicate it is gone).
+TEST_F(TargetMarginPrecomputeTest, DilationResultDistinguishesEmptyCauses) {
+    StructureSet noTargetStructures;
+    addStructure(noTargetStructures, "BODY", "EXTERNAL", fullBody());
+    addStructure(noTargetStructures, "LUNG", "OAR", centreCube());
+
+    StructureSet emptyTarget;
+    addStructure(emptyTarget, "BODY", "EXTERNAL", fullBody());
+    addStructure(emptyTarget, "PTV", "PTV", {});   // target-typed, zero voxels
+
+    PhotonIMRTStfGenerator::TargetDilation reason{};
+    EXPECT_TRUE(PhotonIMRTStfGenerator::dilateTargetCoords(grid, noTargetStructures, 3.0, &reason)
+                    .empty());
+    EXPECT_EQ(reason, PhotonIMRTStfGenerator::TargetDilation::NoTargetStructures);
+
+    EXPECT_TRUE(PhotonIMRTStfGenerator::dilateTargetCoords(grid, emptyTarget, 3.0, &reason).empty());
+    EXPECT_EQ(reason, PhotonIMRTStfGenerator::TargetDilation::TargetStructuresEmpty);
+
+    reason = PhotonIMRTStfGenerator::TargetDilation::NoTargetStructures;
+    EXPECT_FALSE(PhotonIMRTStfGenerator::dilateTargetCoords(grid, structures, 3.0, &reason).empty());
+    EXPECT_EQ(reason, PhotonIMRTStfGenerator::TargetDilation::Dilated);
+}
+
+// The pre-scan must consider EVERY target-typed structure: an empty PTV followed by a voxelled
+// GTV still dilates. An implementation that stopped at the first target structure (the old
+// pre-check's short-circuit) would report TargetStructuresEmpty and return nothing here.
+TEST_F(TargetMarginPrecomputeTest, EmptyTargetStructureDoesNotMaskLaterTarget) {
+    StructureSet mixed;
+    addStructure(mixed, "BODY", "EXTERNAL", fullBody());
+    addStructure(mixed, "PTV", "PTV", {});
+    addStructure(mixed, "GTV", "GTV", centreCube());
+
+    PhotonIMRTStfGenerator::TargetDilation reason =
+        PhotonIMRTStfGenerator::TargetDilation::TargetStructuresEmpty;
+    const auto coords = PhotonIMRTStfGenerator::dilateTargetCoords(grid, mixed, 3.0, &reason);
+    EXPECT_EQ(reason, PhotonIMRTStfGenerator::TargetDilation::Dilated);
+    EXPECT_EQ(coords, PhotonIMRTStfGenerator::dilateTargetCoords(grid, structures, 3.0));
+}
+
+// The explicit flag means "trust m_targetCoords" even when grid and structures are present:
+// the carried coordinates are returned verbatim, never re-dilated. This is what lets
+// PlanBuilder/ArcPipeline carry a margin without the withholding trick, and it is the only
+// state where the flag and the missing-inputs fallback can be told apart.
+TEST_F(TargetMarginPrecomputeTest, PrecomputedFlagOverridesGridAndStructures) {
+    const std::vector<Vec3> carried{{1.0, 2.0, 3.0}, {4.0, 5.0, 6.0}, {7.0, 8.0, 9.0}};
+    PhotonIMRTStfGenerator gen(0.0, 90.0, 90.0, 2.0, {0.0, 0.0, 0.0});
+    gen.setMachine(machine);
+    gen.setGrid(grid);            // grid + structures ARE present
+    gen.setStructureSet(structures);
+    gen.setTargetVoxelCoords(carried);
+    gen.setPrecomputedMargin(true);   // ... but the flag says the margin is already dilated
+
+    const Stf stf = gen.generateStf();
+    ASSERT_EQ(stf.getCount(), 1u);
+    EXPECT_EQ(stf.getBeam(0)->getNumOfRays(), carried.size());
+}
+
+// Flag set but no coordinates supplied: the generator warns and produces field-size rays
+// instead of silently emitting an empty target ray set. The warning is the point — the pair
+// (flag, coords) is set together by the workflows, and a future caller that sets one without
+// the other must not fail silently.
+TEST_F(TargetMarginPrecomputeTest, FlagWithoutCoordsWarnsAndFallsBackToFieldSize) {
+    PhotonIMRTStfGenerator gen(0.0, 90.0, 90.0, 2.0, {0.0, 0.0, 0.0});
+    gen.setMachine(machine);
+    gen.setPrecomputedMargin(true);   // no setTargetVoxelCoords call
+
+    testing::internal::CaptureStdout();
+    const Stf stf = gen.generateStf();
+    const auto log = testing::internal::GetCapturedStdout();
+    EXPECT_NE(log.find("[WARN]"), std::string::npos) << log;
+    // Field-size rays: identical count to a plain no-target generator.
+    PhotonIMRTStfGenerator plain(0.0, 90.0, 90.0, 2.0, {0.0, 0.0, 0.0});
+    plain.setMachine(machine);
+    EXPECT_EQ(stf.getBeam(0)->getNumOfRays(),
+              plain.generateStf().getBeam(0)->getNumOfRays());
+}
+
+// Pathological mask/grid mismatch: target voxels exist but every index is outside the grid
+// (a mask rasterized against a different grid). The dilation counts them as targets yet
+// produces no world coordinates. The generator must NOT fall back to carried coordinates
+// there — that would aim rays at stale points — and instead reproduce the degenerate-but-
+// safe field-size-ray behaviour of the pre-existing code, with a warning.
+TEST_F(TargetMarginPrecomputeTest, AllOutOfRangeTargetsDegradeToFieldSizeRays) {
+    StructureSet offGrid;
+    addStructure(offGrid, "BODY", "EXTERNAL", fullBody());
+    addStructure(offGrid, "PTV", "PTV", std::vector<size_t>{1000000, 1000001});  // beyond 256
+
+    PhotonIMRTStfGenerator::TargetDilation reason{};
+    const auto coords =
+        PhotonIMRTStfGenerator::dilateTargetCoords(grid, offGrid, 3.0, &reason);
+    EXPECT_TRUE(coords.empty());
+    EXPECT_EQ(reason, PhotonIMRTStfGenerator::TargetDilation::Dilated);
+
+    const std::vector<Vec3> carried{{1.0, 2.0, 3.0}, {4.0, 5.0, 6.0}};
+    PhotonIMRTStfGenerator gen(0.0, 90.0, 90.0, 2.0, {0.0, 0.0, 0.0});
+    gen.setMachine(machine);
+    gen.setGrid(grid);
+    gen.setStructureSet(offGrid);
+    gen.setTargetVoxelCoords(carried);
+    gen.setCTResolution(grid.getSpacing());
+
+    testing::internal::CaptureStdout();
+    const Stf stf = gen.generateStf();
+    const auto log = testing::internal::GetCapturedStdout();
+    EXPECT_NE(log.find("[WARN]"), std::string::npos) << log;
+    // Field-size rays, NOT two rays at the carried stale points.
+    PhotonIMRTStfGenerator plain(0.0, 90.0, 90.0, 2.0, {0.0, 0.0, 0.0});
+    plain.setMachine(machine);
+    EXPECT_EQ(stf.getBeam(0)->getNumOfRays(),
+              plain.generateStf().getBeam(0)->getNumOfRays());
+}
+
+// Absolute anchors on an ASYMMETRIC fixture (different extent per axis, non-zero origin,
+// an off-centre L-shaped target). The relative tests above compare two code paths and so
+// pass symmetrically under mutants that swap the index decomposition, scale the margin
+// radius, use the wrong slice divisor or ignore the origin. These numbers were fixed by an
+// independent brute-force dilation and match production voxel-for-voxel.
+//
+// Fixture: dims (10,12,7) — dilation reads index = row + col*10 + slice*80 with dims[0]=rows
+// — spacing 2 mm, origin (10,-5,3). BODY = whole grid; PTV = rows 3..5 x cols 4..5 x slices
+// 2..3 plus the extra voxel (row 6, col 5, slice 2). Margin per axis = max(spacing, bixel),
+// so bixel 1.0/2.0 -> 1 iteration, 3.0/4.0 -> 2, 5.0/6.0 -> 3, 7.0 -> 4.
+TEST(TargetMarginAnchorTest, AbsoluteVoxelCountsAndBoundingBox) {
+    Grid grid;
+    grid.setDimensions(10, 12, 7);
+    grid.setSpacing(2.0, 2.0, 2.0);
+    grid.setOrigin({10.0, -5.0, 3.0});
+
+    std::vector<size_t> body;
+    for (size_t s = 0; s < 7; ++s)
+        for (size_t c = 0; c < 12; ++c)
+            for (size_t r = 0; r < 10; ++r) body.push_back(r + c * 10 + s * 120);
+    std::vector<size_t> ptv;
+    for (size_t r = 3; r <= 5; ++r)
+        for (size_t c = 4; c <= 5; ++c)
+            for (size_t s = 2; s <= 3; ++s) ptv.push_back(r + c * 10 + s * 120);
+    ptv.push_back(6 + 5 * 10 + 2 * 120);
+
+    StructureSet ss;
+    addStructure(ss, "BODY", "EXTERNAL", body);
+    addStructure(ss, "PTV", "PTV", ptv);
+
+    struct Expect {
+        double bixel;
+        size_t count;
+        double minX, maxX, minY, maxY, minZ, maxZ;
+    };
+    const Expect cases[] = {
+        {1.0, 89, 16.0, 22.0, -1.0, 9.0, 5.0, 11.0},
+        {3.0, 277, 14.0, 24.0, -3.0, 11.0, 3.0, 13.0},
+        {5.0, 546, 12.0, 26.0, -5.0, 13.0, 3.0, 15.0},
+        {7.0, 700, 10.0, 28.0, -5.0, 13.0, 3.0, 15.0},
+    };
+    for (const auto& e : cases) {
+        const auto out = PhotonIMRTStfGenerator::dilateTargetCoords(grid, ss, e.bixel);
+        ASSERT_EQ(out.size(), e.count) << "bixel " << e.bixel;
+        double minX = 1e18, maxX = -1e18, minY = 1e18, maxY = -1e18, minZ = 1e18, maxZ = -1e18;
+        for (const auto& p : out) {
+            minX = std::min(minX, p[0]); maxX = std::max(maxX, p[0]);
+            minY = std::min(minY, p[1]); maxY = std::max(maxY, p[1]);
+            minZ = std::min(minZ, p[2]); maxZ = std::max(maxZ, p[2]);
+        }
+        EXPECT_EQ(minX, e.minX) << "bixel " << e.bixel;
+        EXPECT_EQ(maxX, e.maxX) << "bixel " << e.bixel;
+        EXPECT_EQ(minY, e.minY) << "bixel " << e.bixel;
+        EXPECT_EQ(maxY, e.maxY) << "bixel " << e.bixel;
+        EXPECT_EQ(minZ, e.minZ) << "bixel " << e.bixel;
+        EXPECT_EQ(maxZ, e.maxZ) << "bixel " << e.bixel;
+    }
+}
 
 class PhotonIMRTStfGeneratorTest : public ::testing::Test {
 protected:

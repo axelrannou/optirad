@@ -110,9 +110,27 @@ PlanBuilder::Result PlanBuilder::build(const PlanConfig& config,
             const auto* structureSet = patientData->getStructureSet();
             const auto& grid = ct->getGrid();
 
-            generator.setGrid(grid);
-            generator.setStructureSet(*structureSet);
+            // Dilate once for the whole run and hand the result to the generator as pre-computed
+            // coordinates with the explicit precomputed-margin signal. The margin depends only on
+            // the structures, the grid and the bixel width, all fixed for the lifetime of this
+            // plan, but the workflows below rebuild a fresh generator per STF: the DAO resolution
+            // stages and the control-point beams each re-dilated the identical margin. Carrying it
+            // on the plan lets them reuse it. setCTResolution still has to be set: it pads the
+            // bixel grid when the bixel is narrower than the voxel, independently of the margin.
+            std::vector<Vec3> marginCoords =
+                PhotonIMRTStfGenerator::dilateTargetCoords(grid, *structureSet, stfP.bixelWidth);
+            generator.setTargetVoxelCoords(marginCoords);
+            generator.setPrecomputedMargin(true);
             generator.setCTResolution(grid.getSpacing());
+
+            // Empty when no target-typed structure has voxels. Still carried, so a later generator
+            // reproduces that "no target" decision instead of re-dilating and finding the same
+            // nothing; the generator's own empty-target fallback gives the identical outcome.
+            // The fingerprint (read here, after the dilation — the dilation does not mutate the
+            // patient data, so either order gives the same value) lets reuse sites verify the
+            // inputs are unchanged before trusting the margin.
+            plan->setTargetMarginCoords(std::move(marginCoords),
+                                        Plan::targetMarginFingerprintOf(*patientData));
         }
 
         result.stfProps = generator.generate();
