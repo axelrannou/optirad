@@ -270,18 +270,56 @@ Used for transforming ray positions and directions between beam and patient coor
 
 ```cpp
 std::vector<size_t> dilateVoxels(
-    const std::vector<size_t>& targetVoxelIndices,     // 1-based indices
-    const std::set<size_t>& allVoxelIndices,           // 1-based, patient surface
+    const std::vector<size_t>& targetVoxelIndices,     // 0-based linear indices, column-major
+    const std::set<size_t>& allVoxelIndices,           // 0-based, patient surface
     const std::array<size_t, 3>& dimensions,           // {ny, nx, nz}
     const std::array<double, 3>& spacing,              // {dy, dx, dz} mm
     const std::array<double, 3>& margin);              // {mx, my, mz} mm
 ```
 
 **Algorithm:**
-1. Compute dilation steps per axis: `steps_i = ceil(margin_i / spacing_i)`
-2. For each iteration, expand the voxel set by adding all 26-connected neighbors
-3. Only include neighbors that are within the patient (in `allVoxelIndices`)
-4. OpenMP-parallelized neighbor search
+1. Compute dilation steps per axis: `steps_i = round(margin_i / spacing_i)`; the number of
+   rounds is `max(steps_i)` (a non-positive count returns the target unchanged)
+2. Load the patient surface into a flat `uint8_t` occupancy grid over the linear index
+   space, sized `max(ny*nx*nz, largest input index + 1)`, so membership is O(1)
+3. Round 1 expands the whole target set; later rounds expand only the voxels claimed by
+   the previous round (frontier-diff). The per-round neighbourhood only shrinks, so this
+   yields the same set as re-expanding everything while doing O(new) work per round
+4. Each round uses the 26-connected neighbourhood restricted to the axes whose step count
+   still covers that round; voxels on the grid border are skipped so nothing wraps off-grid
+5. Only neighbours inside the patient surface are claimed. Claims are an atomic
+   test-and-clear of the occupancy byte, so each voxel is claimed once and the result is
+   independent of thread scheduling
+6. The output is sorted and de-duplicated, matching the earlier `std::set`-based contract
+
+Indices are not validated against `dimensions`. An out-of-range target index (>= `ny*nx*nz`)
+is kept in the result but never expanded from, because its subscripts can pass the border
+test and its neighbours would then fall outside the grid. The previous `std::set` version
+expanded such indices too and invented extra voxels from their modulo-neighbours; that was
+an artefact of unvalidated input and is deliberately not reproduced. Out-of-range entries in
+`allVoxelIndices` are inert in both versions.
+
+The frontier scan is OpenMP-parallel (thread-local buffers, sequential merge) and falls
+back to the same sequential loop when OpenMP is unavailable. The grid costs one byte per
+voxel of the index space (51 MB for a 512x512x198 CT) in place of the red-black tree the
+previous version kept for the patient surface.
+
+**Measured cost of the rewrite** (TITAN RTX host, 8 cores, Release build, output voxel set
+byte-identical before and after in every case):
+
+| What was timed | Before | After | Speedup |
+|---|---|---|---|
+| `dilateVoxels` alone, Burdenko-001 production call (512x512x198, 6.0 M surface voxels, 1.83 M target voxels, 3 mm margin -> 4 rounds, 2,236,937 result voxels) | 23.9-24.7 s | 0.39-0.40 s | ~61x |
+| same call at 5 mm margin (7 rounds, 2,600,032 result voxels) | 47.1-48.8 s | 0.47-0.49 s | ~100x |
+| `optirad_cli interactive` -> `load` + `plan --from-rtplan`, whole run | 29.8 s | 4.7-4.8 s | ~6.2x |
+
+The first two rows time only the `dilateVoxels` call, replayed three times in one process
+with the real DICOM loaded. The "before" figure is the first replay, which is what the
+workflow actually performs; the third replay of the old version drops to ~14.7 s once the
+allocator has cached the freed tree nodes, so do not use a repeated-call benchmark to
+reproduce it. The last row is the whole plan-prep run, so it also contains DICOM import,
+rasterisation and the target-coordinate conversion, and is the number to compare against
+when regression-testing end to end.
 
 **Use case:** Expanding target volume for ray generation in `PhotonIMRTStfGenerator`.
 

@@ -135,6 +135,11 @@ add_executable(test_voxel_dilation
 )
 target_include_directories(test_voxel_dilation PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_voxel_dilation PRIVATE optirad_geometry GTest::gtest GTest::gtest_main)
+# OpenMP so the parallel dilation path (the one used in production) is compiled
+# and exercised, not only the sequential fallback.
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(test_voxel_dilation PRIVATE OpenMP::OpenMP_CXX)
+endif()
 add_test(NAME VoxelDilationTest COMMAND test_voxel_dilation)
 
 # ============================================================================
