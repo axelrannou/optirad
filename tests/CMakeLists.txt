@@ -306,6 +306,19 @@ if(OpenMP_CXX_FOUND)
 endif()
 add_test(NAME DoseEngineTest COMMAND test_dose_engine)
 
+# CUDA gather-CSR build: bitwise identity of the parallel (OpenMP-over-beams) record sort against
+# a serial build at 1/2/4/8 threads, plus the out-of-range record guard. Needs the CUDA-enabled
+# optirad_dose (OPTIRAD_HAS_CUDA propagates PUBLIC from it) and OpenMP for omp_set_num_threads.
+add_executable(test_cuda_gather_csr
+    dose/test_cuda_gather_csr.cpp
+)
+target_include_directories(test_cuda_gather_csr PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_cuda_gather_csr PRIVATE optirad_dose GTest::gtest GTest::gtest_main)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(test_cuda_gather_csr PRIVATE OpenMP::OpenMP_CXX)
+endif()
+add_test(NAME CudaGatherCsrTest COMMAND test_cuda_gather_csr)
+
 add_executable(test_gamma_analysis
     validation/test_gamma_analysis.cpp
 )

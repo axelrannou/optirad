@@ -295,7 +295,27 @@ is now fixed by construction:
   `gatherDose` launches one thread per record; the first thread of each group sums the group in
   stored order and writes the voxel once. No offsets array is stored — the group boundaries are
   implicit in the sorted records — so the CSR costs no extra device memory, only a few ms of host
-  sort per model (logged at upload).
+  sort per model (logged at upload). The per-beam loop is parallelised over beams with OpenMP
+  (`schedule(dynamic,1)`, thread count = `DoseCalcOptions::numThreads` via `omp_set_num_threads`,
+  capped by host memory: `min(cores, beams, MemAvailable/2 ÷ per-thread working set, 16)` — the
+  per-thread set is ~8 B/voxel + 24 B/record, grid-dominated, so a 96-core host does not ask for
+  tens of GB and get OOM-killed; scaling is only ~4.7x at 8 threads anyway): the beam offsets are a
+  serial prefix sum computed before the region, each
+  iteration writes only its own `BeamInfo` slot and its own slice of the record array, and the
+  device section of the adjoint CSR (free-memory check + `cudaMalloc` + upload) is serialised under
+  a mutex. Sorting is per beam and the sort is stable, so the record bytes are **bitwise identical
+  to a serial build at any thread count** — asserted at 1/2/4/8 threads by
+  `test_cuda_gather_csr` (`CudaGatherCsrBuild.*`) on both the resident and the streamed
+  forward-only paths, and on Burdenko-001 (196 beams, 616 M records) where the build drops from
+  ~27 s to ~6 s. Out-of-range voxel records are still rejected with the same
+  `std::invalid_argument` message: the throw is captured per iteration and rethrown serially after
+  the region (throwing out of an OpenMP region would abort). The cost is host memory: each in-flight
+  beam holds its permuted copy (~72 MiB per 3.1 M records) plus the counting-sort histogram and
+  cursor, which are sized by the voxel grid (~110 MiB each on the 28.9 M-voxel clinical grid) —
+  ~300 MiB per thread. Measured peak RSS on Burdenko-001 at matched 8 threads: 17.70 GiB (serial
+  build) vs 18.66 GiB (parallel), +0.96 GiB; at 1 thread both builds peak at 15.62 GiB, and the
+  parallel build alone rises to 18.66 GiB (+3.04 GiB) as the region's working set and the per-thread
+  arenas appear. Lower `DoseCalcOptions::numThreads` if a host cannot carry it.
 - **Scatter (adjoint):** in the constructor, per beam, `buildScatterCsr` expands the (voxel-ordered)
   records into their four bilinear corner contributions and groups them by fluence pixel with a
   counting sort (`rowOffsets[pixels+1]` + `rowIndices[4 * count]`, ~16 B per record). It is built

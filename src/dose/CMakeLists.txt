@@ -36,4 +36,13 @@ endif()
 find_package(OpenMP QUIET)
 if(OpenMP_CXX_FOUND)
     target_link_libraries(optirad_dose PRIVATE OpenMP::OpenMP_CXX)
+    # CudaFluenceBackend's gather-CSR build is a host OpenMP region inside a .cu file. The imported
+    # OpenMP target scopes its -fopenmp flag to the CXX language only, so nvcc never sees it and the
+    # pragma would be silently ignored; pass it through -Xcompiler for that source (libgomp is
+    # already on the link line via the target above). nvcc's host pass then defines _OPENMP itself,
+    # which is what the code's <omp.h> guard keys on.
+    if(OPTIRAD_ENABLE_CUDA)
+        set_source_files_properties(CudaFluenceBackend.cu PROPERTIES
+            COMPILE_OPTIONS "--fmad=false;-Xcompiler=-fopenmp")
+    endif()
 endif()

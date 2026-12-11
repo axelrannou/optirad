@@ -10,11 +10,21 @@
 #include "utils/Logger.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <exception>
+#include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace optirad {
 namespace {
@@ -320,10 +330,21 @@ struct CudaFluenceBackend::Impl {
     };
     std::vector<BeamInfo> beams;
     std::mutex mutex;
-    // CSR build cost accounting for the one-time log line.
-    int scatterCsrs = 0;
-    long long scatterCsrMs = 0;
+    // CSR build cost accounting for the one-time log line. scatterCsrs/scatterCsrMs are summed
+    // across the parallel build region (see the constructor), so they need atomicity; scatterCsrMs
+    // is the aggregate time spent inside buildScatterCsr, which under the parallel build overlaps
+    // the gather sort on other threads.
+    std::atomic<int> scatterCsrs{0};
+    std::atomic<long long> scatterCsrMs{0};
+    // Device bytes charged by buildScatterCsr; accumulated atomically because the call runs inside
+    // the parallel build region, and folded into `bytes` by the constructor once it ends.
+    std::atomic<size_t> scatterBytes{0};
     bool csrLogged = false;
+    // Serialises the device section of buildScatterCsr (free-memory gate, allocations, uploads)
+    // across the parallel build region. The gate is a check-then-allocate on a *global* resource,
+    // so leaving it concurrent could let two beams both pass it and oversubscribe the device; the
+    // expensive part of the call (the CPU counting sort over 4 keys per record) stays parallel.
+    std::mutex csrDeviceMutex;
 
     ~Impl() { cudaSetDevice(device); }
 
@@ -332,6 +353,8 @@ struct CudaFluenceBackend::Impl {
     // the contributions of a row in record order, so the sum is reproducible. Built eagerly, from
     // the already voxel-ordered records, so that an allocation failure surfaces at construction
     // time (where FluenceDoseModel can fall back) instead of mid-optimization.
+    // Safe to call concurrently for *distinct* beams: the per-beam scratch and the two DeviceBuffers
+    // are private to the beam, and the device section is serialised by csrDeviceMutex.
     void buildScatterCsr(BeamInfo& beam, const std::vector<FluenceDoseModel::VoxelRecord>& source) {
         if (!beam.count) return;
         const auto csrStart = std::chrono::steady_clock::now();
@@ -350,6 +373,7 @@ struct CudaFluenceBackend::Impl {
         std::vector<uint32_t> offsets, indices;
         buildCsr(keys, rows, offsets, indices);   // entries in record order within each row
         const size_t csrBytes = (offsets.size() + indices.size()) * sizeof(uint32_t);
+        const std::lock_guard<std::mutex> deviceGuard(csrDeviceMutex);
         // The CSR is an additional structure on top of the residency budget, so it is gated by the
         // actual free device memory (with a margin) rather than the model budget, which the
         // streamed mode sizes to the records alone.
@@ -365,18 +389,24 @@ struct CudaFluenceBackend::Impl {
             offsets.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
         checkCuda(cudaMemcpy(beam.scatterIndices.data, indices.data(),
             indices.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
-        bytes += csrBytes;
-        ++scatterCsrs;
-        scatterCsrMs += std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - csrStart).count();
+        // bytes is read outside the build region only; the parallel callers accumulate here and the
+        // constructor folds the total in once the region ends.
+        scatterBytes.fetch_add(csrBytes, std::memory_order_relaxed);
+        scatterCsrs.fetch_add(1, std::memory_order_relaxed);
+        scatterCsrMs.fetch_add(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - csrStart).count(), std::memory_order_relaxed);
     }
 
-    // One-time report of the adjoint CSR cost.
+    // One-time report of the adjoint CSR cost. The figure is the *aggregate* per-beam time, summed
+    // across the parallel build region, so it can exceed the region's wall time (threads overlap,
+    // and each call's clock includes the wait on the serialised device section).
     void logCsrCost() {
-        if (csrLogged || !scatterCsrs) return;
+        if (csrLogged || !scatterCsrs.load(std::memory_order_relaxed)) return;
         csrLogged = true;
-        Logger::info("CudaFluenceBackend: adjoint CSR built for " + std::to_string(scatterCsrs) +
-            " beams in " + std::to_string(scatterCsrMs) + " ms total");
+        Logger::info("CudaFluenceBackend: adjoint CSR built for " +
+            std::to_string(scatterCsrs.load(std::memory_order_relaxed)) + " beams in " +
+            std::to_string(scatterCsrMs.load(std::memory_order_relaxed)) +
+            " ms total (aggregate per-beam)");
     }
 
     const FluenceDoseModel::VoxelRecord* records(const BeamInfo& beam) {
@@ -512,50 +542,128 @@ CudaFluenceBackend::CudaFluenceBackend(FluenceDoseModel& model, size_t memoryBud
     // kernel sums each voxel's records in a fixed order, and build the adjoint CSR eagerly so any
     // allocation failure lands here, where FluenceDoseModel can fall back to CPU. The gather CSR
     // costs a host counting sort per beam and no extra device memory.
+    //
+    // The sort is embarrassingly parallel across beams and dominates the loop (28.6 s for 616 M
+    // records on one core), so it runs under OpenMP. Each iteration touches only its own beam:
+    // its BeamInfo slot, its slice of the resident geometry buffer, and (streamed mode) its own
+    // element of model.m_beams. Offsets are a prefix sum computed *before* the region, since the
+    // uploads need other beams' offsets. permuteByVoxel is stable and per-beam order is preserved,
+    // so the record bytes are bitwise identical to a serial build at any thread count.
+    //
+    // Device calls inside the region are the resident-mode cudaMemcpy (disjoint destinations,
+    // serialised by the runtime on the default stream) and buildScatterCsr's cudaMalloc/cudaMemcpy;
+    // both are thread-safe and need no per-thread stream, because nothing here is asynchronous.
+    //
+    // Host memory is bounded by (threads x one in-flight beam). The working set per beam is the
+    // permuted copy (~72 MiB for a 3.1 M-record beam) plus permuteByVoxel's counting-sort histogram
+    // and cursor, which are sized by the *voxel grid*, not the record count (~110 MiB each on the
+    // 28.9 M-voxel clinical grid) — so ~300 MiB per thread, not just the record copy. Measured peak
+    // RSS on Burdenko-001 (3 interleaved rounds): 15.62 GiB at 1 thread vs 18.66 GiB at 8 (+3.04
+    // GiB, the remainder being glibc per-thread arenas); the serial baseline at the same 8 threads
+    // peaks at 17.70 GiB, so the parallel region itself adds ~0.96 GiB. Acceptable on a 62 GB
+    // planning host; the cap below keeps it bounded on hosts with more cores.
     const auto csrStart = std::chrono::steady_clock::now();
-    size_t offset = 0;
-    for (size_t beamIndex = 0; beamIndex < model.m_beams.size(); ++beamIndex) {
-        const auto& beam = model.m_beams[beamIndex];
-        Impl::BeamInfo info;
-        info.slot = beam.kernelSlot;
-        info.offset = offset;
-        info.count = beam.records->size();
-        // Reject out-of-range voxels here: gatherDose writes dose[voxel] without bounds checks, and
-        // permuteByVoxel sizes its host histogram by the largest voxel id, so one corrupt record
-        // would otherwise mean an out-of-bounds write or a huge allocation.
-        for (const auto& record : *beam.records)
-            if (static_cast<size_t>(record.voxel) >= state.voxels)
-                throw std::invalid_argument("CUDA: dose record references a voxel outside the model");
-        auto ordered = permuteByVoxel(*beam.records);
-        // The adjoint CSR is only ever read by Impl::adjoint; forward-only mode skips its ~40 MiB
-        // per beam entirely (this is what OOM'd the 374-beam clinical case).
-        if (!state.forwardOnly) state.buildScatterCsr(info, ordered);
-        if (state.resident && info.count)
-            checkCuda(cudaMemcpy(state.geometry.data + offset, ordered.data(),
-                info.count * sizeof(FluenceDoseModel::VoxelRecord), cudaMemcpyHostToDevice));
-        if (!state.resident) {
-            if (state.forwardOnly) {
-                // Streamed + forward-only: the model never needs its build-order records again
-                // (CPU paths are dead once CUDA is live), so share the voxel-ordered copy instead
-                // of keeping both. Impl::records() then uploads from the same vector the model
-                // counts in memoryBytes().
-                model.m_beams[beamIndex].records =
-                    std::make_shared<const std::vector<FluenceDoseModel::VoxelRecord>>(std::move(ordered));
-                info.hostRecords = model.m_beams[beamIndex].records;
-            } else {
-                info.hostRecords = std::make_shared<const std::vector<FluenceDoseModel::VoxelRecord>>(
-                    std::move(ordered));
-            }
-        }
-        state.beams.push_back(std::move(info));
-        offset += beam.records->size();
+    const size_t beamCount = model.m_beams.size();
+    std::vector<size_t> beamOffsets(beamCount + 1, 0);
+    for (size_t i = 0; i < beamCount; ++i)
+        beamOffsets[i + 1] = beamOffsets[i] + model.m_beams[i].records->size();
+    state.beams.resize(beamCount);
+    // An exception must not escape an OpenMP region (it terminates the process), so the first one
+    // is captured and rethrown serially below; the flag lets the remaining iterations bail out.
+    std::exception_ptr firstError;
+    std::mutex errorMutex;
+    std::atomic<bool> failed{false};
+    // Cap the region's thread count by host memory. Each in-flight beam's working set is the
+    // permuted copy plus permuteByVoxel's histogram and cursor, and those two vectors are sized by
+    // the *voxel grid*, not the record count: ~8 bytes/voxel + 24 bytes/record (measured: 8 M
+    // records on a 1 M-voxel grid = 544 MB, the same 8 M records on the 28.9 M-voxel clinical grid
+    // = 2 160 MB). With numThreads defaulting to all cores, a 96-core host would ask for tens of
+    // GB of transient memory and the OOM killer would reap the process mid-optimization (overcommit
+    // means no catchable bad_alloc). Rule: threads <= MemAvailable/2 / perThread (floor 1), and a
+    // hard cap of 16 — measured scaling is only ~4.7x at 8 threads on the clinical grid
+    // (random-write-bound scatter), so more threads buy little anyway. If MemAvailable cannot be
+    // read, the memory cap is skipped (the 16 cap still bounds the region).
+    int buildThreads = 1;
+#ifdef _OPENMP
+    buildThreads = std::max(1, std::min(omp_get_max_threads(), static_cast<int>(beamCount)));
+    const size_t perThread = 8 * state.voxels + 24 * maxRecords + (1 << 20);
+    std::ifstream memInfo("/proc/meminfo");
+    std::string memLine;
+    long long memAvailableKiB = 0;
+    while (std::getline(memInfo, memLine))
+        if (std::sscanf(memLine.c_str(), "MemAvailable: %lld kB", &memAvailableKiB) == 1) break;
+    if (memAvailableKiB > 0) {
+        const size_t cap = std::max<size_t>(1, static_cast<size_t>(memAvailableKiB) * 1024 / 2 / perThread);
+        buildThreads = static_cast<int>(std::min<size_t>(buildThreads, std::min<size_t>(cap, 16)));
+    } else {
+        buildThreads = std::min(buildThreads, 16);
     }
-    // The loop also builds the adjoint CSRs; subtract their tracked time so the gather line stays honest.
+#endif
+#pragma omp parallel for schedule(dynamic, 1) num_threads(buildThreads)
+    for (long beamIndex = 0; beamIndex < static_cast<long>(beamCount); ++beamIndex) {
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+            // Every OpenMP thread starts on device 0; re-select the backend's device so the
+            // region's cudaMalloc/cudaMemcpy target the same device Impl::device allocated on
+            // (matches ~Impl and the public methods, which all re-set it).
+            checkCuda(cudaSetDevice(state.device));
+            const size_t index = static_cast<size_t>(beamIndex);
+            const auto& beam = model.m_beams[index];
+            Impl::BeamInfo& info = state.beams[index];
+            info.slot = beam.kernelSlot;
+            info.offset = beamOffsets[index];
+            info.count = beam.records->size();
+            // Reject out-of-range voxels here: gatherDose writes dose[voxel] without bounds checks, and
+            // permuteByVoxel sizes its host histogram by the largest voxel id, so one corrupt record
+            // would otherwise mean an out-of-bounds write or a huge allocation.
+            for (const auto& record : *beam.records)
+                if (static_cast<size_t>(record.voxel) >= state.voxels)
+                    throw std::invalid_argument("CUDA: dose record references a voxel outside the model");
+            auto ordered = permuteByVoxel(*beam.records);
+            // The adjoint CSR is only ever read by Impl::adjoint; forward-only mode skips its ~40 MiB
+            // per beam entirely (this is what OOM'd the 374-beam clinical case).
+            if (!state.forwardOnly) state.buildScatterCsr(info, ordered);
+            if (state.resident && info.count)
+                checkCuda(cudaMemcpy(state.geometry.data + info.offset, ordered.data(),
+                    info.count * sizeof(FluenceDoseModel::VoxelRecord), cudaMemcpyHostToDevice));
+            if (!state.resident) {
+                if (state.forwardOnly) {
+                    // Streamed + forward-only: the model never needs its build-order records again
+                    // (CPU paths are dead once CUDA is live), so share the voxel-ordered copy instead
+                    // of keeping both. Impl::records() then uploads from the same vector the model
+                    // counts in memoryBytes().
+                    // Distinct vector elements, no reallocation: per-element writes are race-free.
+                    model.m_beams[index].records =
+                        std::make_shared<const std::vector<FluenceDoseModel::VoxelRecord>>(std::move(ordered));
+                    info.hostRecords = model.m_beams[index].records;
+                } else {
+                    info.hostRecords = std::make_shared<const std::vector<FluenceDoseModel::VoxelRecord>>(
+                        std::move(ordered));
+                }
+            }
+        } catch (...) {
+            // First-captured wins, so if two beams throw *different* exception types
+            // concurrently, which message surfaces is schedule-dependent. Not normalised: the
+            // out-of-range invalid_argument is the only per-beam throw and its message is
+            // identical across beams, so the common case is deterministic.
+            failed.store(true, std::memory_order_relaxed);
+            const std::lock_guard<std::mutex> guard(errorMutex);
+            if (!firstError) firstError = std::current_exception();
+        }
+    }
+    if (firstError) std::rethrow_exception(firstError);
+    // buildScatterCsr charges its device bytes atomically while the region is live; fold them in
+    // now that no caller remains, so createBixelLayout's budget check sees the same total as before.
+    state.bytes += state.scatterBytes.load(std::memory_order_relaxed);
+    // Serially, the adjoint CSR time was subtracted from this line so it reported the sort alone.
+    // The two phases now overlap inside one region, so the subtraction would be meaningless (and
+    // could go negative); the line reports the region's wall time and the thread count that produced
+    // it, and logCsrCost() still reports the adjoint CSR's aggregate cost separately.
     const long long loopMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - csrStart).count();
-    Logger::info("CudaFluenceBackend: gather CSR (voxel-order records) built in " +
-        std::to_string(std::max(0LL, loopMs - state.scatterCsrMs)) + " ms for " +
-        std::to_string(totalRecords) + " records");
+    Logger::info("CudaFluenceBackend: gather CSR build region took " + std::to_string(loopMs) +
+        " ms for " + std::to_string(totalRecords) + " records using " + std::to_string(buildThreads) +
+        " thread" + (buildThreads == 1 ? "" : "s") + " (includes the overlapped adjoint CSR)");
     state.logCsrCost();
 }
 
