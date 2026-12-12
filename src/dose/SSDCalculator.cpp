@@ -22,9 +22,9 @@ double SSDCalculator::computeSSD(
     double cumulativeLength = 0.0;
     for (size_t i = 0; i < traceResult.voxelIndices.size(); ++i) {
         if (traceResult.densities[i] > densityThreshold) {
-            // SSD = distance from source to this voxel entry
-            // Approximate as cumulative length up to entry of this voxel
-            return cumulativeLength + norm(vecSub(source, source)); // distance from source to volume entry + cumulative
+            // SSD = cumulative intersection length from the volume entry point
+            // up to (and including) the start of this voxel
+            return cumulativeLength;
         }
         cumulativeLength += traceResult.intersectionLengths[i];
     }
