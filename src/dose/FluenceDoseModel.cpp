@@ -1,4 +1,5 @@
 #include "FluenceDoseModel.hpp"
+#include "CudaDeviceScheduling.hpp"
 #include "CudaFluenceBackend.hpp"
 #include "utils/Logger.hpp"
 
@@ -189,6 +190,11 @@ void FluenceDoseModel::enableCuda(size_t memoryBudgetBytes, bool forwardOnly) {
             "enablement released the host kernel spectra needed to rebuild the backend");
     m_cuda.reset();
 #ifdef OPTIRAD_HAS_CUDA
+    // This is the earliest CUDA touch of the dose path (the backend constructor allocates on the
+    // device immediately), and it is reachable directly - tests and any library consumer can call
+    // enableCuda() without going through PencilBeamEngine's funnels. Safety net for the same
+    // per-beam stream syncs; a one-shot no-op when an entry point already configured it.
+    configureCudaDeviceScheduling();
     // CUDA is required: any failure propagates as an exception with the memory numbers from the
     // backend. There is no CPU compute fallback (the warn-and-continue path was removed).
     // Mutates the model in forward-only streamed mode: shares the voxel-ordered records with the

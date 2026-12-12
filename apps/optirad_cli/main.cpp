@@ -11,6 +11,7 @@
 #include "core/workflow/OptimizationPipeline.hpp"
 #include "core/workflow/LeafSequencingPipeline.hpp"
 #include "core/workflow/ArcPipeline.hpp"
+#include "dose/CudaDeviceScheduling.hpp"
 #include "optimization/ObjectiveProtocol.hpp"
 #include "core/workflow/PlanAnalysis.hpp"
 #include "utils/Logger.hpp"
@@ -1058,6 +1059,8 @@ int exportRTPlan(const std::vector<std::string>& args, WorkflowState& state) {
 
 int main(int argc, char* argv[]) {
     Logger::init();
+    // Before any CUDA work: park sync waits on a futex instead of spinning (see dose/CudaDeviceScheduling.hpp).
+    configureCudaDeviceScheduling();
 
     WorkflowState state;
 

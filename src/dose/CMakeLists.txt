@@ -9,6 +9,12 @@ add_library(optirad_dose
     engines/PencilBeamEngine.cpp
 )
 
+# Without CUDA there is no device to schedule; the same two entry points are served by a stub so
+# callers (apps, tests) do not need an #ifdef.
+if(NOT OPTIRAD_ENABLE_CUDA)
+    target_sources(optirad_dose PRIVATE CudaDeviceScheduling.cpp)
+endif()
+
 target_include_directories(optirad_dose PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(optirad_dose PUBLIC optirad_geometry optirad_core)
 target_compile_definitions(optirad_dose PRIVATE OPTIRAD_DATA_DIR="${OPTIRAD_DATA_DIR}")
@@ -20,8 +26,11 @@ if(OPTIRAD_ENABLE_CUDA)
     endif()
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
-    target_sources(optirad_dose PRIVATE CudaFluenceBackend.cu CudaRayTracer.cu CudaDirectDose.cu)
-    target_link_libraries(optirad_dose PRIVATE CUDA::cudart CUDA::cufft)
+    target_sources(optirad_dose PRIVATE CudaFluenceBackend.cu CudaRayTracer.cu CudaDirectDose.cu CudaDeviceScheduling.cu)
+    # CUDA::cuda_driver: CudaDeviceScheduling sets the primary-context scheduling flags through the
+    # driver API (cuInit/cuDevicePrimaryCtxSetFlags), which - unlike cudaSetDeviceFlags - applies
+    # them without creating the context first.
+    target_link_libraries(optirad_dose PRIVATE CUDA::cudart CUDA::cufft CUDA::cuda_driver)
     target_compile_definitions(optirad_dose PUBLIC OPTIRAD_HAS_CUDA)
     set_target_properties(optirad_dose PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
     if(NOT CMAKE_CUDA_ARCHITECTURES)

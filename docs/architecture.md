@@ -100,6 +100,12 @@ dose representation:
    FFT (`FluenceDoseOperator::computeDose`); the adjoint gathers the gradient back to bixels.
 3. **CUDA is required:** the operator refuses a model without its CUDA backend; the CPU rasterize/gather/FFT
    paths stay compiled only as the test reference (explicit test opt-in).
+4. **Device scheduling is process-wide startup state:** both `main()` entry points (`apps/optirad_cli`,
+   `apps/optirad_gui`) call `configureCudaDeviceScheduling()` before any CUDA work, and the three CUDA
+   funnels of the dose path (`PencilBeamEngine::buildFluenceModel`, `PencilBeamEngine::calculateDoseDirect`,
+   `FluenceDoseModel::enableCuda`) call it again as a one-shot safety net, so the per-beam stream syncs of
+   the GPU tracer block instead of spinning no matter which entry point started the run;
+   see [Dose module](dose.md#blocking-sync-device-scheduling).
 
 ### Pipeline Pattern
 

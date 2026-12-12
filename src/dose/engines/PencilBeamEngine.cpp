@@ -1,4 +1,5 @@
 #include "PencilBeamEngine.hpp"
+#include "../CudaDeviceScheduling.hpp"
 #include "../CudaRayTracer.hpp"
 #include "../CudaDirectDose.hpp"
 #include "../SiddonRayTracer.hpp"
@@ -456,6 +457,8 @@ DoseMatrix PencilBeamEngine::calculateDoseDirect(
         "was built without CUDA support (OPTIRAD_ENABLE_CUDA=ON)");
 #else
     const auto directStart = std::chrono::steady_clock::now();
+    // Same safety net as buildFluenceModel: this path syncs on the device too.
+    configureCudaDeviceScheduling();
     m_bixelWidth = plan.getStfProperties().bixelWidth;
     // Direct dose is CUDA-only: radiological depths must be traced on the device too, regardless
     // of the options the caller happened to configure (the CPU ray-deposition loop was removed).
@@ -648,6 +651,11 @@ FluenceDoseModel PencilBeamEngine::buildFluenceModel(
     if (options.backend == DoseComputeBackend::CPU && !options.allowCpuModelForTests)
         throw std::runtime_error("PencilBeamEngine: the CPU compute backend was removed; OptiRad "
             "requires CUDA for dose calculation (use --backend auto or cuda)");
+    // Safety net for the per-beam stream syncs below: the app entry points already configure this
+    // in main() (early enough to avoid creating the primary context), and this is a one-shot no-op
+    // there. It is what guarantees no entry point - validation tools, tests, a future front-end -
+    // can reach the device with the default spinning scheduler.
+    configureCudaDeviceScheduling();
     m_options.gpuRayTracing = options.backend != DoseComputeBackend::CPU;
     m_options.requireGpuRayTracing = options.backend != DoseComputeBackend::CPU;
     m_bixelWidth = plan.getStfProperties().bixelWidth;

@@ -20,6 +20,7 @@ The dose module provides the matrix-free dose calculation engine, ray tracing al
 | `DoseManager.hpp` | Multi-dose selection, comparison, and stats cache |
 | `SiddonRayTracer.hpp/cpp` | Siddon 1985 ray-voxel tracing |
 | `CudaRayTracer.hpp/cu` | GPU Siddon radiological-depth trace (persistent per-thread buffers) |
+| `CudaDeviceScheduling.hpp/cu/cpp` | Puts the CUDA primary context in blocking-sync scheduling mode (`.cpp` is the no-CUDA stub) |
 | `SSDCalculator.hpp/cpp` | Source-to-surface distance |
 | `RadDepthCalculator.hpp/cpp` | Radiological depth calculation |
 | `PlanAnalysis.hpp/cpp` | DVH, statistics, quality indices |
@@ -342,6 +343,102 @@ phase and ~6 % on a 36-beam arc stage's adjoint phase (gather cost unchanged), w
 ~+8-10 % on a full DAO run — the price of reproducibility on the primary GPU path.
 `test_fluence_dose_model` (`CudaFluenceTest.RepeatedEvaluationIsBitwiseIdentical`) asserts repeated
 `computeDose`/`computeGradient` calls return identical bits.
+
+### Blocking-sync device scheduling
+
+`CudaRayTracer::depths()` blocks once per beam on its own stream, from every OpenMP worker of the
+record build. CUDA's default `cudaDeviceScheduleAuto` resolves to *spin* whenever the number of
+contexts does not exceed the logical CPU count, so on an 8-core host those waits busy-polled the
+GPU: a Burdenko-001 delivered-dose run measured **662 % CPU (user time 957 s against 150 s of
+wall)** while the device was the bottleneck, which starves the serial phases of the same run and is
+why the GUI pegs every core during "Compute dose from RTPLAN leaves".
+
+`configureCudaDeviceScheduling()` (`dose/CudaDeviceScheduling.hpp`) switches the device to
+`cudaDeviceScheduleBlockingSync`, so those waits park on a futex. Both application entry points call
+it in `main()` right after `Logger::init()` (currently a placeholder, so the ordering only matters
+for the day it is not) — `apps/optirad_cli` and `apps/optirad_gui` — and that placement is what keeps
+the primary context lazy: a call from the GUI worker threads that run dose would still work, but only
+after something had already created the context. It is thread-safe
+and idempotent once confirmed, returns whether blocking sync is in effect, and logs the proof:
+
+```
+CUDA scheduling: primary context of device 0 (not yet created): cudaDeviceScheduleAuto (0x0)
+  -> cudaDeviceScheduleBlockingSync (0x4), runtime reports cudaDeviceScheduleAuto (0x8) +mapHost
+  -> cudaDeviceScheduleBlockingSync (0xc) +mapHost => blocking sync enabled
+```
+
+The driver route is tried at most four times (`kMaxAttempts`) rather than latched by a
+`std::call_once`: `cudaSetDeviceFlags` can fail transiently, and the dose funnels call the
+configurator again per model build, so a single failure must not strand the process in spin mode for
+its whole life. Success is sticky (later calls are one atomic load); failure is retried up to the
+bound, which keeps a permanently broken driver to four log lines instead of one per beam.
+
+The implementation goes through the **driver** API (`cuInit` + `cuDevicePrimaryCtxSetFlags`) rather
+than `cudaSetDeviceFlags`, because the runtime call *creates* the primary context when it is called
+first (verified), while the driver call records the flags for a context that does not exist yet and
+applies them when the runtime creates it — keeping the context lazy. (The driver call also still
+applies to an already-active context, so a late call is not lost; early is simply cleaner.)
+`SetFlags` replaces the whole flag word, so the non-schedule bits (mapHost, syncMemOps) are carried
+over — but `CU_CTX_SCHED_*` is a mutually exclusive 3-bit **enum**, not a mask: the schedule field
+must be *cleared and set*, never OR-ed. OR-ing `0x4` onto a pre-existing `SPIN`/`YIELD` asks for
+`0x5`/`0x6`, which the driver rejects with `CUDA_ERROR_INVALID_VALUE`; the driver route would then
+fail and fall through to `cudaSetDeviceFlags`, which succeeds but creates the context early —
+destroying the very laziness the driver route buys. `cudaGetDeviceFlags` is checked as the authority
+(`cudaDeviceScheduleFlags()` exposes it; it is a pure observer and does not create the context), and
+`CU_CTX_MAP_HOST` is left as the runtime sets it implicitly — blocking sync was the ask. If the
+driver route fails, the code falls back to `cudaSetDeviceFlags` and re-verifies. A build without
+`OPTIRAD_ENABLE_CUDA` links a stub that returns false and never touches CUDA, so callers need no
+`#ifdef`. Only the **current device** is configured; OptiRad never enumerates devices and has no
+`--device` option, so that is device 0 — a future multi-GPU path must repeat this per device.
+
+Because `optirad_dose` is a library and the flag is process-wide state, the guarantee lives in two
+places: the `main()` of both applications (early, before any CUDA work) **and** the top of the three
+CUDA funnels of the dose path — `PencilBeamEngine::buildFluenceModel()`,
+`PencilBeamEngine::calculateDoseDirect()`, and `FluenceDoseModel::enableCuda()` (the earliest device
+touch, and the only one reachable without the engine: `test_cuda_gather_csr` and any library
+consumer call it directly). The funnel calls are no-ops when `main()` already ran, and are what
+covers entry points that do not call it themselves (`optirad_phantom`, `optirad_convergence`, test
+binaries, any future front-end). `apps/optirad_validate` needs neither — it only compares dose files
+and never touches CUDA.
+
+**Deployment consequence:** `CudaDeviceScheduling.cu` uses the driver API, so `optirad_dose` now
+links `CUDA::cuda_driver` and `libcuda.so.1` appears in `DT_NEEDED` of the CLI and GUI binaries
+(`readelf -d`), where the baseline had none. The practical difference is that on a machine with no
+NVIDIA driver installed the binaries now **fail to start** (loader error) instead of starting and
+failing later with a CUDA error at the first dose calculation. Dose calculation already required a
+driver, so nothing that worked before stops working; only the failure moves earlier and becomes a
+loader message.
+
+**Measured** (TITAN RTX, Burdenko-001 delivered dose, 196 beams / 28.9 M voxels, identical
+`--gpu-memory-mb 20000` on both sides, 3 interleaved repetitions of a binary that mirrors
+`computeDomainCoveredFinalDose`): CPU **662-666 % -> 133-134 %**, user time **957-960 s ->
+161-162 s**, system time unchanged (~40 s), wall time **150.0 s -> 150.1 s** (2:30.42/2:29.79/2:29.94
+vs 2:30.25/2:30.04/2:30.02) — the wake latency of blocking sync is invisible here because the waits
+are long (per-beam traces), not short. Sampled instantaneously over the run, the process spends 90 %
+of its wall time under 200 % CPU after the change versus 11 % before; the peaks (~780 %) are the
+CPU-bound record-assembly phases, which are identical on both sides. `recordHash()`
+(`9658b52f93723204`) and the dose-grid bits are unchanged, as they must be — a scheduling mode
+selects how a thread waits, not what the device computes — verified bitwise identical on this
+configuration at 1/4/8 build threads and across repeated runs. Asserted by
+`test_cuda_device_scheduling` (`CudaDeviceScheduling.*`), which checks the flag through
+`cudaGetDeviceFlags`, proves the apply leaves the primary context uncreated, and guards the wiring in
+both `main()`s and all three funnels; `test_cuda_device_scheduling_flags` (registered twice, with a
+pre-existing `YIELD` and `SPIN`) pins the schedule-field masking.
+
+**Measured** (TITAN RTX, Burdenko-001 delivered dose, 196 beams / 28.9 M voxels, identical
+`--gpu-memory-mb 20000` on both sides, 3 interleaved repetitions of a binary that mirrors
+`computeDomainCoveredFinalDose`): CPU **662-666 % -> 133-134 %**, user time **957-960 s ->
+161-162 s**, system time unchanged (~40 s), wall time **150.0 s -> 150.1 s** (2:30.42/2:29.79/2:29.94
+vs 2:30.25/2:30.04/2:30.02) — the wake latency of blocking sync is invisible here because the waits
+are long (per-beam traces), not short. Sampled instantaneously over the run, the process spends 90 %
+of its wall time under 200 % CPU after the change versus 11 % before; the peaks (~780 %) are the
+CPU-bound record-assembly phases, which are identical on both sides. `recordHash()`
+(`9658b52f93723204`) and the dose-grid bits are unchanged, as they must be — a scheduling mode
+selects how a thread waits, not what the device computes — verified bitwise identical on this
+configuration at 1/4/8 build threads and across repeated runs. Asserted by
+`test_cuda_device_scheduling` (`CudaDeviceScheduling.*`), which checks the flag through
+`cudaGetDeviceFlags`, re-checks it after a CUDA backend has created the context, and guards the
+wiring in both `main()`s and both engine funnels.
 
 ### DoseMatrix
 

@@ -319,6 +319,70 @@ if(OpenMP_CXX_FOUND)
 endif()
 add_test(NAME CudaGatherCsrTest COMMAND test_cuda_gather_csr)
 
+# CUDA device scheduling: the process must put the primary context in blocking-sync mode so the
+# per-beam stream syncs of CudaRayTracer park instead of spinning. Asserted through
+# cudaDeviceScheduleFlags() (i.e. cudaGetDeviceFlags), which is the only observable that proves the
+# flag really took, and re-checked after a CUDA backend has created the context. The source-tree
+# define lets the same binary check that the app entry points still call the configurator.
+add_executable(test_cuda_device_scheduling
+    dose/test_cuda_device_scheduling.cpp
+)
+target_include_directories(test_cuda_device_scheduling PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_cuda_device_scheduling PRIVATE OPTIRAD_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(test_cuda_device_scheduling PRIVATE optirad_dose GTest::gtest GTest::gtest_main)
+if(OPTIRAD_ENABLE_CUDA)
+    # The suite also inspects the primary context directly (cuDevicePrimaryCtxGetState) to prove
+    # that configuring does not create it; optirad_dose links the driver PRIVATELY, so the include
+    # path and the library have to come in here.
+    find_package(CUDAToolkit REQUIRED)
+    target_include_directories(test_cuda_device_scheduling PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(test_cuda_device_scheduling PRIVATE CUDA::cuda_driver)
+endif()
+add_test(NAME CudaDeviceSchedulingTest COMMAND test_cuda_device_scheduling)
+
+# Schedule-field masking: CU_CTX_SCHED_* is a mutually exclusive enum, so a pre-existing SPIN/YIELD
+# must be REPLACED, not OR-ed (0x1|0x4 = 0x5 is rejected with CUDA_ERROR_INVALID_VALUE, which would
+# push the code into the cudaSetDeviceFlags fallback and create the context early). The pre-state
+# has to be seeded before the process's only apply and the apply is one-shot, so each mode runs in
+# its own process and CTest registers the binary twice. CUDA-only: without a device there is no
+# primary context to seed.
+if(OPTIRAD_ENABLE_CUDA)
+    add_executable(test_cuda_device_scheduling_flags
+        dose/test_cuda_device_scheduling_flags.cpp
+    )
+    target_include_directories(test_cuda_device_scheduling_flags PRIVATE
+        ${CMAKE_SOURCE_DIR}/src ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(test_cuda_device_scheduling_flags PRIVATE
+        optirad_dose CUDA::cuda_driver GTest::gtest GTest::gtest_main)
+    add_test(NAME CudaDeviceSchedulingFlagsYieldTest
+        COMMAND test_cuda_device_scheduling_flags)
+    set_tests_properties(CudaDeviceSchedulingFlagsYieldTest PROPERTIES
+        ENVIRONMENT "OPTIRAD_PREEXISTING_SCHED=yield")
+    add_test(NAME CudaDeviceSchedulingFlagsSpinTest
+        COMMAND test_cuda_device_scheduling_flags)
+    set_tests_properties(CudaDeviceSchedulingFlagsSpinTest PROPERTIES
+        ENVIRONMENT "OPTIRAD_PREEXISTING_SCHED=spin")
+    # Pristine flags, eight threads racing the process's first call: the main scheduling binary's
+    # global environment already applies the flags before any test body, so the real race can only
+    # be observed in a process that starts here.
+    add_test(NAME CudaDeviceSchedulingRaceTest
+        COMMAND test_cuda_device_scheduling_flags)
+    set_tests_properties(CudaDeviceSchedulingRaceTest PROPERTIES
+        ENVIRONMENT "OPTIRAD_PREEXISTING_SCHED=race")
+endif()
+
+# The non-CUDA stub TU is only compiled into optirad_dose when OPTIRAD_ENABLE_CUDA is OFF, i.e.
+# only the CI gate ever builds it. Compile it into its own test in every configuration so the
+# stub contract (false / 0, no CUDA calls) is checked here too. It must NOT link optirad_dose:
+# with CUDA on that would pull in the .cu implementation and collide with the stub symbols.
+add_executable(test_cuda_device_scheduling_stub
+    dose/test_cuda_device_scheduling_stub.cpp
+    ${CMAKE_SOURCE_DIR}/src/dose/CudaDeviceScheduling.cpp
+)
+target_include_directories(test_cuda_device_scheduling_stub PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_cuda_device_scheduling_stub PRIVATE GTest::gtest GTest::gtest_main)
+add_test(NAME CudaDeviceSchedulingStubTest COMMAND test_cuda_device_scheduling_stub)
+
 add_executable(test_gamma_analysis
     validation/test_gamma_analysis.cpp
 )
