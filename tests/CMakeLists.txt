@@ -410,6 +410,26 @@ if(OpenMP_CXX_FOUND)
 endif()
 add_test(NAME WaterPhantomBenchmark COMMAND test_water_phantom)
 
+add_executable(test_slab_phantom
+    validation/test_slab_phantom.cpp
+)
+target_include_directories(test_slab_phantom PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_slab_phantom PRIVATE optirad_validation GTest::gtest GTest::gtest_main)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(test_slab_phantom PRIVATE OpenMP::OpenMP_CXX)
+endif()
+add_test(NAME SlabPhantomBenchmark COMMAND test_slab_phantom)
+
+add_executable(test_dose_decision_metrics
+    validation/test_dose_decision_metrics.cpp
+)
+target_include_directories(test_dose_decision_metrics PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_dose_decision_metrics PRIVATE optirad_validation GTest::gtest GTest::gtest_main)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(test_dose_decision_metrics PRIVATE OpenMP::OpenMP_CXX)
+endif()
+add_test(NAME DoseDecisionMetricsTest COMMAND test_dose_decision_metrics)
+
 add_executable(test_vmat
     validation/test_vmat.cpp
 )

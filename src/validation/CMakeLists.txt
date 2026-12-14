@@ -1,7 +1,9 @@
 add_library(optirad_validation
     EffectiveOutputCalibration.cpp
     GammaAnalysis.cpp
+    DoseDecisionMetrics.cpp
     DoseRawIO.cpp
+    SlabPhantom.cpp
     WaterPhantom.cpp
 )
 

@@ -246,7 +246,9 @@ For detailed documentation of each module, see:
 - [Core Module](core.md) — Patient, Plan, Beam, Machine, Stf
 - [Geometry Module](geometry.md) — Grid, Volume, Structure, coordinate systems
 - [I/O Module](io.md) — DICOM import/export, machine loading
-- [Dose Module](dose.md) — Dose engines, matrix-free dose operator, ray tracing, plan analysis
+- [Dose Module](dose.md) — Dose engines, matrix-free dose operator, ray tracing, plan analysis,
+  and the validation harnesses (`src/validation/`: gamma, DVH-delta / dose-error sensitivity,
+  water and slab phantoms)
 - [Optimization Module](optimization.md) — L-BFGS-B optimizer, objective functions, constraints
 - [Phase-Space Module](phsp.md) — IAEA format, beam sources
 - [Segmentation Module](segmentation.md) — Automatic BODY contour generation from CT

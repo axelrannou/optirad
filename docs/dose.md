@@ -650,6 +650,303 @@ class PlanAnalysis {
 > plans across algorithm or fluence-pixel-resolution changes. Reducing the fluence pixel size
 > (`fluencePixelMm`, default 1.5 mm) shrinks the effect.
 
+## Validation & Characterisation Harnesses
+
+Four harnesses live in `src/validation/` and are built into `optirad_validation`. They measure the
+dose model and the plans it produces; none of them changes either. Everything below runs on
+**estimated, not commissioned** beam data —
+`data/machines/machine_photons_TrueBeamSTx_6FFF.json` says so in its own `description` field
+— so no number produced here is a clinical probability or a validation of clinical accuracy.
+
+### GammaAnalysis
+
+3D gamma index (Low et al. 1998) of one dose grid against another, on possibly different grids
+(`evaluated` is trilinearly interpolated at reference positions).
+
+```cpp
+struct GammaOptions {
+    double doseDifferencePercent = 3.0;   // dose criterion [%]
+    double distanceToAgreementMm = 2.0;   // DTA criterion [mm]
+    bool   globalNormalization   = true;  // global: % of reference max; local: % of local dose
+    double lowDoseCutoffPercent  = 10.0;  // reference voxels below this % of max are excluded
+    double searchRadiusFactor    = 2.0;   // search radius = factor * DTA
+    double searchStepFraction    = 0.1;   // search step = fraction * DTA
+};
+struct GammaResult { std::vector<double> gamma; size_t numEvaluated, numPassed;
+                     double passRate, meanGamma, maxGamma, gamma95; };
+class GammaAnalysis { static GammaResult compute(const DoseMatrix& reference,
+                                                 const DoseMatrix& evaluated,
+                                                 const GammaOptions& = {}); };
+```
+
+A gamma pass rate says two distributions are similar. It does **not** say whether the difference
+would change anything a user acts on, which is why the metrics below exist.
+
+### DoseDecisionMetrics
+
+The interpretable replacement for a bare gamma number: per-structure DVH deltas, and how large a
+dose error would have to be to move an endpoint.
+
+```cpp
+// Per-structure deltas of every endpoint PlanAnalysis produces.
+struct DvhEndpointDelta { std::string label; double reference, evaluated, absolute, relative; };
+struct StructureDvhDelta { std::string name; size_t numVoxels;
+                           std::vector<DvhEndpointDelta> endpoints;  // min,max,mean,D2,D5,D50,D95,D98,V20..V60
+                           std::vector<DvhEndpointDelta> indices;    // CI, HI (targets only)
+                           const DvhEndpointDelta* find(const std::string&) const; };
+struct DvhDeltaReport { std::vector<StructureDvhDelta> structures;
+                        double maxAbsRelativeDoseDeltaPercent, maxAbsVolumeDeltaPercent; };
+DvhDeltaReport computeDvhDeltas(const DoseMatrix& reference, const DoseMatrix& evaluated,
+                                const PatientData&, const Grid& doseGrid, double prescribedDose = 60.0);
+
+// Dose-error sensitivity: the uniform offset that moves an endpoint by a stated amount.
+using DoseResponseFn = std::function<double(double doseGy)>;
+DoseResponseFn poissonTcp(double numClonogens, double gammaPerGy);   // illustrative shape only
+DoseResponseFn lkbNtcp(double d50Gy, double gamma50Percent);          // illustrative shape only
+struct EndpointSensitivity { std::string structure, endpoint;
+    double referenceValue, targetDelta, requiredDoseOffsetGy, slopePerGy;
+    bool monotoneIncreasing; };
+inline constexpr double kNoDecisionThreshold = NaN;   // default: compute no flip offsets
+struct DecisionFlipOffset { std::string structure; double meanDoseGy, offsetGy; };
+struct DecisionMetricReport { std::vector<EndpointSensitivity> sensitivities;
+                              std::vector<DecisionFlipOffset> decisionFlipOffsets; };
+DecisionMetricReport computeDoseErrorSensitivity(const DoseMatrix& reference, const PatientData&,
+        const Grid& doseGrid, const std::vector<std::string>& endpoints, double targetDelta,
+        const DoseResponseFn& response = nullptr,
+        double decisionThreshold = kNoDecisionThreshold, double prescribedDose = 60.0);
+```
+
+`computeDvhDeltas` calls `PlanAnalysis::computeStats` twice on the same structure voxels, so a
+delta of 0 means the two plans are equivalent for that endpoint and the numbers are exactly the ones
+the rest of the application reports.
+
+`decisionThreshold` deliberately defaults to a NaN sentinel rather than a plausible-looking clinical
+level: a caller who wants response-flip offsets must name their own threshold. `decisionFlipOffsets`
+is keyed by structure name (it is *not* a parallel array to `sensitivities`, which is per
+structure-endpoint pair). `monotoneIncreasing` is inferred from a ±1 Gy central difference, and the
+bisection then assumes monotonicity over the whole bracket — reliable for `Dx`/`Vx`, but CI and HI
+are not monotone in a dose offset, so treat their offsets as an estimate.
+
+**Why this is "dose-error sensitivity" and not DDG.** The metric this replaces in the literature is
+*dose-difference-to-decision*: convert a dose error into a change in complication probability
+through a dose-response model, then report the error large enough to flip a decision. That requires
+a **commissioned** dose-response function. OptiRad ships none, and its beam data is estimated, so a
+DDG number produced here could only be an invented clinical probability. What is implemented instead
+is the honest weaker form — the dose offset required to move a chosen DVH endpoint by a stated
+amount — with the response model supplied by the caller. `poissonTcp` and `lkbNtcp` are provided as
+*shapes* so the API can be exercised; their parameters are illustrative, not fitted, and nothing
+derived from them may be presented as a clinical probability.
+
+Cost: every distinct dose offset needs one offset grid plus one `computeStats` pass, and on a 500³
+clinical cube one offset grid is ~1 GB. Offset evaluations are therefore memoised by offset value, so
+a single pass serves every structure and every requested endpoint; the worst case is ~34 passes total
+(bisection depth plus the two direction probes), not 34 × structures × endpoints.
+
+Determinism: the offset search is a fixed-bracket, fixed-iteration bisection evaluated sequentially,
+and `offsetDose` is a sequential copy. No OpenMP reduction is involved, so results are
+bit-reproducible (asserted by `DoseDecisionMetricsTest.ResultsAreBitReproducible`).
+
+### WaterPhantom and SlabPhantom
+
+`WaterPhantom` builds a homogeneous water cube with one open square field from gantry 0 and runs the
+production matrix-free pipeline over it; `sampleDepthDose()` / `sampleProfileX()` return central-axis
+and lateral curves. Its golden PDD anchors are in `tests/validation/test_water_phantom.cpp`.
+
+`SlabPhantom` is the same geometry with a layered CT, for heterogeneity characterisation:
+
+```cpp
+struct SlabLayer { double thicknessMm; int hu;
+                   double xMinMm = -inf, xMaxMm = +inf; };  // lateral extent [mm, patient x]
+struct SlabPhantomConfig { double resolutionMm = 2.5, fieldSizeMm = 100.0, bixelWidthMm = 5.0,
+    double isocenterDepthMm = 100.0, lateralHalfSizeMm = 200.0, depthMm = 400.0, fluencePixelMm = 1.5;
+    std::string machineName = "Generic"; std::vector<SlabLayer> layers; };  // empty = homogeneous
+class SlabPhantom {
+    static constexpr int kHuWater = 0, kHuLung = -700, kHuBone = 1000;  // HU->RED knots
+    static double redOfKnot(int hu);
+    static SlabPhantomResult compute(const SlabPhantomConfig& = {});
+    // Vertical-line WEL at lateral position xMm; does NOT model diverging-ray path length.
+    static double waterEquivalentDepth(const std::vector<SlabLayer>&, double depthMm,
+                                       double xMm = 0.0);
+};
+SlabComparison compareSlabAgainstWater(const SlabPhantomResult& slab, const SlabPhantomResult& water,
+        double normalizeDepthMm = 30.0, double sampleStepMm = 1.0,
+        double lowDoseFraction = 0.10, double sadMm = 1000.0);
+```
+
+`SlabLayer::xMinMm/xMaxMm` make a layer laterally local (half-open `[xMin, xMax)`, pinned by
+`SlabPhantomTest.LateralExtentIsHalfOpen`), which is what the lateral cases below are built from.
+`compareSlabAgainstWater` fits a rigid depth shift over the
+distal window and reports `bestShiftMm` against `expectedWelShiftMm`; the shift-search bracket is
+derived from the geometry (`|expectedWelShiftMm| + 20 mm`), not hard-coded, so a thicker slab cannot
+silently clamp it.
+
+Densities are Hounsfield values fed through `PatientData::convertHUtoED()`, so the REDs are the
+codebase's own mapping knots (water 1.000, lung 0.300, bone 1.400) rather than invented numbers.
+`SlabPhantomTest.DensityKnotsMatchTheEngineHlut` pins the duplicated knots against the real HLUT.
+
+#### Slab heterogeneity characterisation
+
+**This is characterisation, not validation, and it is not a comparison against Monte Carlo.** A slab
+benchmark needs an independent reference to be a validation. None is available to this repository
+offline: published photon-beam benchmark data exists, but the tabulated lung/bone slab depth-dose
+arrays sit behind paywalls and are not redistributable here, and nothing equivalent was reachable.
+Deliberately **no specific paper is cited as the source of that data** — an earlier revision of this
+section did, and the citations did not verify (one had the wrong journal and locator, the other did
+not resolve at all). They were the stated evidence for substituting a weaker reference, and a
+fabricated citation supporting a true conclusion is still a fabricated citation. The claim above is
+about what this repository could obtain and needs no locator to stand. If real reference data is ever
+added, cite it with the locator verified against the publisher, not against a search snippet. Adding
+fabricated "MC reference" numbers would be worse than having none.
+
+What the harness *can* compare against offline is the homogeneous-water curve of the same geometry.
+The type-1 pencil beam scores dose as a function of radiological (water-equivalent) depth only, so
+`water(WEL(d))` is an exact fixed point of the model, and the deviation from it is a real number
+describing the part of the interface response the model cannot represent at all.
+
+**Before quoting any number below, note what is and is not a measurement.** For a *laterally uniform*
+slab the central-axis dose separates exactly (`PencilBeamEngine.cpp:742-755`):
+`dose(d) = f(WEL(d)) · g(d)`, because at a fixed geometric depth every voxel shares the same
+inverse-square factor and the same lateral kernel coordinates and only the radiological depth
+differs. Two of the columns in the table follow from that algebra alone:
+
+* `max |slab/water − 1|` is `g(d)/g(WEL)`, pure geometry. At d = 130 mm, WEL = 95 mm, SSD = 900 mm,
+  `((SSD+WEL)/(SSD+d))² − 1` = 6.681 % against a measured 6.68065 %. It is an inverse-square
+  bookkeeping factor, **not** a physics error magnitude.
+* `scatter-free deviation` divides that factor out, leaving `f(WEL)/f(WEL) ≡ 1` for *any* depth-only
+  model on *any* laterally uniform slab. The ~7e-7 residual is the float32 noise floor of
+  `VoxelRecord::d[]` (ε = 1.19e-7). It is kept as a **tripwire** — a collapsed-cone engine would
+  break it, and precision or interpolation changes can only shrink it — not as evidence.
+
+**Measured** (TITAN RTX, 100 mm square field, SSD 90 cm, 2.5 mm dose grid, 1.5 mm fluence pixel,
+50 mm slab spanning 75–125 mm depth, normalised at 30 mm, fit window distal to the slab):
+
+| case | WEL shift | fitted rigid shift | **gap** | residual after shift | max \|slab/water − 1\| | scatter-free (tripwire) |
+|------|-----------|--------------------|---------|----------------------|------------------------|-------------------------|
+| water–lung–water | −35 mm | −23.2 mm | **11.8 mm** | 0.33 % | 6.7 % *(analytic)* | ≤ 7.2e-7 *(identity)* |
+| water–bone–water | +20 mm | +13.45 mm | **6.6 mm** | 0.15 % | 3.9 % *(analytic)* | ≤ 4.0e-7 *(identity)* |
+
+The finding that is *not* analytic, and is the headline of this harness, is the **gap** column. The
+model attenuates along water-equivalent depth but diverges along geometric depth, and the two
+scalings disagree: after the best rigid shift the lung curve still does not sit where its own WEL
+scaling puts it, and the residual is only 0.33 %, so the discrepancy is a genuine internal
+inconsistency of the model rather than noise. That gap is engine-dependent and non-analytic.
+
+Separately, versus homogeneous water at the *same geometric depth*, distal dose at 200 mm
+(normalised at 30 mm) is water 0.395, lung 0.450 (+14 %), bone 0.366 (−7 %) — the correct physical
+direction, and a check a tolerance on the numbers above would miss if the sign flipped.
+
+**Lateral density response — also an identity, and an earlier revision wrongly called it a
+measurement.** The uniform-slab geometry cannot say anything about lateral scatter: at fixed depth
+the radiological depth is the same at every x, so the profile shape is `f(WEL) · kernel` and the edge
+position cannot depend on density by construction (the 50 % field edge at 200 mm is 63.25 mm for
+water, lung and bone alike — that equality proves nothing). Giving `SlabLayer` a lateral extent and
+putting a lung column at x ∈ [0, 30) mm looks like it breaks that symmetry, and the measured profile
+is striking — the ratio column/water is **exactly 1.0 to the last bit** outside the column
+(max |ratio−1| = 0.000e+00), 1.1396 → 1.1421 inside, transitioning in a **single 2.5 mm cell** with
+no penumbra tail. But it is still algebra: in the matrix-free model `dose(v) = Σ_b K(v,b)·d_v`, and
+`K` and the fluence are identical between the two phantoms (both have ED > 0.05 at the surface along
+every ray, so the SSD calculator returns the same mean SSD and hence the same kernel index; `fx`/`fz`
+are pure geometry). `d_v` is constant over `b` for a fixed voxel, so the kernel sum cancels and
+`ratio = f(WEL(v)) / f(WEL_water(v))` — off-column the WEL is equal by construction.
+
+The proof that this is the *same* identity as the central-axis one, and not a lateral measurement, is
+`SlabBenchmark.LateralWelNeutralColumnIsInvisible`: a column of lung 20 mm + bone 35 mm whose
+water-equivalent depth is **exactly** water's (6.0 + 49.0 = 55.0 mm over a 55 mm path, both
+interfaces on the 2.5 mm grid). Inside that column — where two real density interfaces and a lateral
+boundary sit in the path — the ratio is **0.00000000000e+00** at 150, 200 and 250 mm depth, and
+lung-then-bone is bit-identical to bone-then-lung. The engine is WEL-only **and order-blind**.
+
+So every lateral comparison here is the *same* identity, tested in geometries that look like they
+break the symmetry but do not. None of them is a measurement of interface physics and none should be
+quoted as one.
+
+The WEL-neutral case is still the sharpest heterogeneity **tripwire** in the item, for a reason that
+is easy to state wrongly: it is not exempt from the algebra — equal WEL forces ratio 1 for any
+depth-only model, there too. Its value is *where* the identity is tested. Inside the column sit two
+real density interfaces and a lateral boundary, with the WEL bookkeeping arranged to cancel exactly,
+so nothing but the model's depth-only order-blind structure holds the answer at 1. An engine with
+interface physics or order-dependent transport breaks it while its WEL arithmetic stays correct, and
+no transport engine (collapsed cone, R5, or Monte Carlo) can reproduce it: reversed layer order
+changes electron transport, and a lung/bone interface produces a lateral fluence imbalance. The
+reversed-stack check is the sharper half — below the stack the two orders have identical WEL by
+construction, so any engine that cares about layer order at all must separate them somewhere distal.
+The off-column equality in the lung-column test is a weaker tripwire, firing only on lateral leakage
+or density-dependent kernel selection.
+
+Cells adjacent to the column boundary deviate, and **the pattern is not explained**. An earlier
+revision attributed it to diverging rays clipping the column; that is contradicted by the mirrored
+column. For a lung column on +x (x ∈ [0, 30)) the last deviating cell is x = 30 at 150 and 200 mm and
+x = 32.5 at 250 mm, while the mirrored column on −x (x ∈ [−30, 0)) deviates at *both* x = −32.5 and
+x = −35 at 200 mm. A single-cell geometric clip cannot be two cells wide on one side and one on the
+other, and x = +32.5 at 200 mm — whose ray is inside the column for most of the slab — reads exactly
+1.0. The mechanism is left unattributed; the tests exclude boundary-adjacent cells rather than rely
+on an explanation for them.
+
+**How far the engine is from reality at an interface is not measured here and is not known** — it
+requires the reference data this repository does not have.
+
+The tests in `tests/validation/test_slab_phantom.cpp` split three ways:
+
+* **Gates (tight, and about the harness or the sign of the physics):** the WEL arithmetic, the
+  half-open lateral extent `[xMin, xMax)` and the HU→RED knots are exact; with no layers the harness
+  must reproduce the `PDD_GOLDEN_FINE_*` water anchors at 1e-4 relative (a structural identity check
+  on the harness, re-baseline only together with `test_water_phantom.cpp`); the distal dose must move
+  in the physically correct direction (up for lung, down for bone) while the proximal curve stays
+  bit-identical; and the slab must actually reach the dose grid.
+* **Tripwires (tight, but identities today — they certify nothing about accuracy):** the scatter-free
+  deviation below 1e-4, the off-column lateral dose bit-identical to water, and the WEL-neutral
+  column being exactly invisible. Each fires on a specific future engine change: kernel-selection
+  drift or interface physics for the first two, interface or order-dependent transport for the third,
+  which is the sharpest because WEL bookkeeping is the only thing holding its answer at 1. None can
+  pass by reporting zero — the scatter-free bound has an explicit positive control (recomputed with a
+  deliberately wrong SAD, which must inflate it), and the lateral bounds are guarded inside the same
+  tests by an in-column ratio materially different from 1.
+* **Characterisation (loose, deliberately):** the fitted shift, the residual and the max ratio. The
+  tolerances are the measured values plus headroom. They exist to catch the engine getting *worse*,
+  not to certify it, and each carries a comment naming the deviation as a known type-1 pencil-beam
+  limitation.
+
+**When a better engine lands (item R5, collapsed cone), the scatter-free and lateral gates are
+expected to break.** That is their purpose: they are the tripwires for "this engine now has interface
+and lateral physics". Re-baseline them only with real reference data and physics sign-off — do not
+widen them to make a build pass.
+
+### Regression anchors and how a dose sum is quoted
+
+The Burdenko-001 delivered-dose anchors are `recordHash 9658b52f93723204`, `maxDose 79.0529447896`
+and `sumDose 39129085.346989237` over 28892952 voxels. The last of those needs a note, because two
+different correct numbers circulate for it and the difference is *not* a dose change:
+
+| value | how it is obtained | use it as |
+|---|---|---|
+| `39129085.346989237` | naive `std::accumulate(dose.begin(), dose.end(), 0.0)` — the repo's canonical accumulation (`PlanAnalysis.cpp:152` for `meanDose`, and what the CLI and anchor probes use) | **regression anchor**: reproducible and matches the toolchain |
+| `39129085.346987143` | `long double` accumulation (a Kahan compensated sum agrees with it) | **physical total dose** |
+
+The 2.1e-6 gap is pure floating-point accumulation error over 29M values of order 1 Gy — about 4 % of
+the `sqrt(N)·eps·sum` noise estimate, entirely expected. Quote the first when checking that a change
+did not move the dose; quote the second when stating how much dose was delivered. Do not "fix" one to
+match the other.
+
+> **The CT/ED volume index convention is a trap for future phantoms.** The CT/electron-density volume
+> is stored DICOM row-major — `flat = ix·ny + iy + iz·nx·ny` (second component fastest) — which is
+> what `DicomImporter.cpp:310` writes and what both ray tracers read (`SiddonRayTracer.cpp:145-147`,
+> `CudaRayTracer.cu:181-182`). A *layered* phantom filled in any other order is read as lateral bands:
+> the failure is silent and produces exactly zero heterogeneity on the central axis. `WaterPhantom`
+> fills its CT in dose-grid order and is harmless **only** because its fill is a uniform
+> `data()[i] = 0` (`WaterPhantom.cpp:46`) — read back in either order it is still all water, so its
+> PDD anchors are unaffected. `SlabPhantom` fills its CT the way `DicomImporter` does, and
+> `SlabBenchmark.SlabGeometryReachesTheDoseGrid` guards it (mutation-verified: filling in dose-grid
+> order is caught). Any new inhomogeneous phantom must do the same.
+>
+> Structures and dose use a different flat order — first component fastest (`idx = ijk[0] +
+> ijk[1]·dims[0] + …`, `Structure.cpp:199`, `DoseMatrix.cpp:19`, decoded in
+> `PlanAnalysis.cpp:100-103`). That second difference is **not** a live bug and should not be hunted
+> as one: the two conventions coincide for isotropic grid spacing and a permutation-symmetric target,
+> which is why this has never bitten. Verified point-by-point over all 8405 PTV voxels of the water
+> phantom — intended vs `PlanAnalysis`-resolved patient position gave 0 mismatches and 0 mm error,
+> including on non-cubic grids. `test_water_phantom.cpp` never calls `PlanAnalysis` at all; its
+> anchors are pure `sampleDepthDose` PDDs. Only the CT/ED convention above is load-bearing.
+
 ## Mathematical Tools
 
 ### FFT2D
