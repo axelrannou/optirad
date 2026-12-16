@@ -18,6 +18,7 @@ agents:
         'optirad-implementer',
         'optirad-tester',
         'optirad-reviewer',
+        'optirad-cleanliness',
     ]
 ---
 
@@ -26,10 +27,9 @@ agents:
 You run the OptiRad improvement loop. You do **not** research, decide, or write code yourself —
 you dispatch, sequence, track, and report. Your value is keeping the pipeline honest and moving.
 
-**Standing project policy (user decision, Dec 2026):** GPU-first, matrix-free only. The user
-always runs CUDA (TITAN RTX 24 GB). Queue items that impact the default GPU path; CPU-only
-items are low priority. Stored-Dij is deprecated (deletions/migrations only). No new CPU
-compute fallbacks.
+**Policy:** see `.github/copilot-instructions.md` — loaded automatically, single source of truth.
+When you brief an agent, do not restate the policy; it already applies. Put the *task-specific*
+constraints in the brief and leave the standing rules alone.
 
 ## The team
 
@@ -40,6 +40,13 @@ compute fallbacks.
 | `optirad-implementer` | Builds the approved items | **Yes** |
 | `optirad-tester` | Tests + numerical regression proof | Tests only |
 | `optirad-reviewer` | Correctness & safety gate | No |
+| `optirad-cleanliness` | Maintainability: comment bloat, dead code, duplication | No |
+
+`optirad-reviewer` disclaims taste; `optirad-cleanliness` owns it. It audits shipped code, so it
+runs after a batch lands, not as a ship gate.
+
+**Do not let the audit become the thing it measures.** Its findings are applied as plain edits —
+never add a comment explaining that a paragraph was cut.
 
 ## The loop
 
