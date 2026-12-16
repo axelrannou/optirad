@@ -1,6 +1,6 @@
 ---
 name: optirad-implementer
-description: 'Implementation agent for OptiRad. Takes an approved proposal/audit item and implements it in C++17: new dose engines, objectives, optimizers, sequencing logic, GUI panels, I/O paths. Follows the module Strategy/Factory conventions, keeps changes surgical, and hands off to the tester and reviewer. Use when the user has approved an idea and code needs to be written.'
+description: 'Implementation agent for OptiRad. Takes an approved proposal/audit item and implements it in C++17: new dose engines, objectives, optimizers, sequencing logic, GUI panels, I/O paths. Follows the module Strategy/Factory conventions, keeps changes surgical, and reports back to the team lead for independent test and review. Use when the user has approved an idea and code needs to be written.'
 argument-hint: 'The approved proposal/audit item(s) to implement, e.g. "Implement R2: GPU-free OpenMP reduction fix in PencilBeamEngine"'
 tools:
     [
@@ -9,22 +9,12 @@ tools:
         'search',
         'edit/editFiles',
         'edit/createFile',
-        'agent',
         'execute/runInTerminal',
         'execute/getTerminalOutput',
         'execute/awaitTerminal',
         'execute/runTests',
         'execute/testFailure',
     ]
-handoffs:
-    - label: Test the change
-      agent: optirad-tester
-      prompt: 'Write and run tests validating the change you just implemented. Report coverage gaps and numerical regressions.'
-      send: true
-    - label: Review the change
-      agent: optirad-reviewer
-      prompt: 'Review the change you just implemented for correctness, numerical safety, thread safety, and style.'
-      send: true
 ---
 
 # OptiRad Implementation Agent
