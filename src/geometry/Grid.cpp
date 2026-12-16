@@ -22,6 +22,16 @@ size_t Grid::getNumVoxels() const {
     return m_dimensions[0] * m_dimensions[1] * m_dimensions[2];
 }
 
+/// Recomputes the cached direction matrices on first use.
+///
+/// THREAD SAFETY — LOAD-BEARING INVARIANT, do not rely on this being called lazily. This mutates
+/// `mutable` cache fields behind a NON-atomic `m_matricesDirty` check, so the first call on a given
+/// Grid is a data race if two threads can make it concurrently. Callers that use a Grid from
+/// several threads must pre-warm it first: `PlanAnalysis::computeStats` does exactly that with the
+/// `getSliceDirection()` calls before its `#pragma omp parallel for`, and that pre-warm is what
+/// makes the concurrent `voxelToPatient`/`patientToVoxel` traffic in the resample and dose-sampling
+/// loops safe. Any new parallel consumer of a Grid must pre-warm it the same way. Locking is
+/// deliberately NOT added here: it would put a mutex on the hottest transform call in the codebase.
 void Grid::updateMatricesIfNeeded() const {
     if (!m_matricesDirty) return;
     m_matricesDirty = false;

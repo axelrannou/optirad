@@ -91,7 +91,10 @@ LeafSequencingPipelineResult LeafSequencingPipeline::run(
 
     // Compute plan statistics for the deliverable dose
     double prescribedDose = plan.getPrescribedDose();
-    if (prescribedDose <= 0.0) prescribedDose = 66.0; // fallback if not set
+    // Shared constant, not a local guess: the CLI and the GUI recompute the course aggregate from
+    // these same stats, and a per-structure 66 Gy / aggregate 60 Gy split silently reports two
+    // different prescriptions for one plan whenever the plan carries none.
+    if (prescribedDose <= 0.0) prescribedDose = PlanQualityIndices::kDefaultPrescriptionGy;
 
     if (result.deliverableDose) {
         result.deliverableStats = PlanAnalysis::computeStats(

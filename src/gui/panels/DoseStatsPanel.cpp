@@ -3,6 +3,7 @@
 #include "../Layout.hpp"
 #include "DoseStatsCsv.hpp"
 #include "utils/Logger.hpp"
+#include <cstring>
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <algorithm>
@@ -97,6 +98,7 @@ void DoseStatsPanel::renderTabBarExportButton() {
 void DoseStatsPanel::computeStats() {
     m_stats.clear();
     m_compareStats.clear();
+    m_quality = PlanQualityIndices{};
 
     auto& dm = m_state.doseStore;
     int selIdx = dm.getSelectedIdx();
@@ -104,8 +106,10 @@ void DoseStatsPanel::computeStats() {
     if (!sel || !sel->dose || !sel->grid || !m_state.patientData) return;
 
     // Primary dose stats (cached in GuiAppState)
-    double rxDose = (m_state.plan && m_state.plan->getPrescribedDose() > 0)
-                    ? m_state.plan->getPrescribedDose() : 60.0;
+    const bool rxAssumed =
+        !(m_state.plan && m_state.plan->getPrescribedDose() > 0);
+    double rxDose = rxAssumed ? PlanQualityIndices::kDefaultPrescriptionGy
+                              : m_state.plan->getPrescribedDose();
     m_stats = m_state.getOrComputeStats(selIdx, *m_state.patientData, rxDose);
 
     // Comparison dose stats (also cached)
@@ -114,6 +118,8 @@ void DoseStatsPanel::computeStats() {
     if (cmp && cmp->dose && cmp->grid) {
         m_compareStats = m_state.getOrComputeStats(cmpIdx, *m_state.patientData, rxDose);
     }
+
+    m_quality = PlanAnalysis::computePlanQualityIndices(m_stats, rxDose, rxAssumed);
 }
 
 void DoseStatsPanel::render() {
@@ -150,7 +156,101 @@ void DoseStatsPanel::render() {
 
     renderStatsTable();
 
+    ImGui::Spacing();
+    renderPlanQuality();
+
     ImGui::End();
+}
+
+// Course-level plan-quality block. These are geometric descriptors computed on estimated, not
+// commissioned, beam data: reporting only, with no clinical interpretation.
+void DoseStatsPanel::renderPlanQuality() {
+    ImGui::Separator();
+    ImGui::TextUnformatted("Plan quality indices");
+    ImGui::SameLine();
+    // ASCII only: the app's sole font is ProggyClean via AddFontDefault, which has no U+2014 and
+    // renders it as '?'. An em dash here would turn the sentence that exists to stop a reader
+    // treating these numbers as clinical into "estimated dose ? not clinical".
+    // `RenderedGuiStrings.AreAsciiOnly` (tests/gui) enforces this for every ImGui call in src/gui.
+    ImGui::TextDisabled("(geometric descriptors on estimated dose - not clinical)");
+
+    if (!m_quality.valid) {
+        // The specific reason from computePlanQualityIndices, not a hardcoded generic: a target
+        // whose indices were zeroed because the dose grid cannot resolve it does HAVE indices, and
+        // "needs one target with indices" sends the reader looking for a missing structure.
+        ImGui::TextDisabled("Unavailable: %s",
+                            m_quality.note.empty()
+                                ? "needs one target with indices and exactly one body convention "
+                                  "(imported EXTERNAL or generated BODY, not both)"
+                                : m_quality.note.c_str());
+        return;
+    }
+    const auto& q = m_quality;
+    if (ImGui::BeginTable("PlanQualityTable", 2,
+                          ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                              layout::contentTableFlags)) {
+        ImGui::TableSetupColumn("Quantity");
+        ImGui::TableSetupColumn("Value");
+        ImGui::TableHeadersRow();
+
+        auto row = [&](const char* label, const char* fmt, double v) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted(label);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::Text(fmt, v);
+        };
+        auto textRow = [&](const char* label, const std::string& v) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted(label);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::Text("%s", v.c_str());
+        };
+
+        textRow("Target", q.targetName);
+        textRow("Body", q.bodyName + " [" + q.bodySource + "]");
+        textRow("Target well covered",
+                q.targetWellCovered ? "yes"
+                                    : "NO - largest target used as fallback");
+        // The prescription is the divisor of every index below, so an assumed one must not render
+        // like a stated one. Kept as a text row rather than a numeric one precisely so the
+        // annotation cannot be dropped by a future "make it a number" refactor.
+        {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted("Prescription (Gy)");
+            ImGui::TableSetColumnIndex(1);
+            if (q.prescriptionIsFallback) {
+                // ASCII and semicolon on purpose: see the font note above `renderPlanQuality`.
+                ImGui::Text("%.2f  (assumed; plan carries no prescription)",
+                            q.prescribedDoseGy);
+            } else {
+                ImGui::Text("%.2f", q.prescribedDoseGy);
+            }
+        }
+        row("Target volume (cm3)", "%.2f", q.targetVolumeCm3);
+        row("Body volume (cm3)", "%.2f", q.bodyVolumeCm3);
+        row("Integral dose (Gy*cm3)", "%.1f", q.integralDoseGyCm3);
+        row("Mean body dose (Gy)", "%.2f", q.meanBodyDoseGy);
+        row("V_RI (cm3)", "%.2f", q.referenceIsoDoseVolumeCm3);
+        row("V_50% (cm3)", "%.2f", q.halfRefIsoDoseVolumeCm3);
+        row("CI coverage ratio", "%.3f", q.conformityIndex);
+        row("HI", "%.3f", q.homogeneityIndex);
+        row("Paddick CI", "%.3f", q.paddickCI);
+        row("R50", "%.3f", q.r50);
+        row("Gradient index", "%.3f", q.gradientIndex);
+        row("DSC", "%.3f", q.doseGradientScore);
+        ImGui::EndTable();
+    }
+    if (q.bodySource == "generated-body") {
+        ImGui::TextWrapped(
+            "Integral dose is integrated over the auto-generated BODY, whose flood-fill closes "
+            "internal cavities (lung air, airways) into the envelope while the -300 HU threshold "
+            "and largest-connected-component filter drop low-density tissue an imported contour "
+            "keeps. The two envelopes differ in both directions, so this number is NOT comparable "
+            "with one measured on an imported EXTERNAL contour; do not compare or pool them.");
+    }
 }
 
 void DoseStatsPanel::exportStatsCSV() {
@@ -182,6 +282,20 @@ void DoseStatsPanel::exportStatsCSV() {
     const std::string filename =
         (fs::path(outDir) / ("DoseStats_" + sanitizeFilename(patientID) + "_" +
                               sanitizeFilename(doseName) + ".csv")).string();
+    // Course-level aggregate in a sibling file: the per-structure table below has a fixed column
+    // count, and key/value rows appended to it would make the whole export unparseable.
+    const std::string qualityFilename = planQualityCsvPath(filename);
+
+    // The sibling is opened and verified FIRST, for the same reason `PatientPanel`'s export does:
+    // `std::ofstream`'s constructor truncates, so opening the per-structure file before the sibling
+    // was known to be writable destroyed the previous good export and then bailed out on the failed
+    // sibling. With this order a failed sibling leaves both files exactly as they were.
+    std::ofstream qf(qualityFilename);
+    if (!qf) {
+        Logger::error("DoseStats CSV export: cannot open plan-quality file for writing: "
+                      + qualityFilename);
+        return;
+    }
     std::ofstream f(filename);
     if (!f) {
         Logger::error("DoseStats CSV export: cannot open file for writing: " + filename);
@@ -190,6 +304,10 @@ void DoseStatsPanel::exportStatsCSV() {
 
     writeDoseStatsCsvHeader(f);
     writeDoseStatsCsvRows(f, doseName, m_stats);
+    f.close();
+
+    writePlanQualityCsvHeader(qf);
+    writePlanQualityCsvRow(qf, doseName, m_quality);
 
     Logger::info("DoseStats CSV export: written to " + filename);
 }
@@ -284,7 +402,12 @@ void DoseStatsPanel::renderStatsTable() {
         }
     };
 
-    constexpr int numCols = 16;
+    // 16 established columns (Structure, Voxels, Coverage, Min, Max, Mean, D2, D5, D95, D98,
+    // V20, V40, V50, V60, CI, HI) plus the plan-quality family and the per-structure reason.
+    // Derived, not hand-counted, so the declared count cannot drift from the TableSetupColumn
+    // calls below. The +1 is the Note column, which is not in qualityColumns (it is a string).
+    const auto qualityColumns = doseStatsQualityColumns(StructureDoseStats{});
+    const int numCols = 16 + static_cast<int>(qualityColumns.size()) + 1;
 
     layout::pushDenseTable();
     if (ImGui::BeginTable("DoseStatsTable", numCols,
@@ -309,6 +432,15 @@ void DoseStatsPanel::renderStatsTable() {
         ImGui::TableSetupColumn("V60Gy (%)");
         ImGui::TableSetupColumn("CI");
         ImGui::TableSetupColumn("HI");
+        // Plan-quality columns (geometric descriptors on estimated dose; not clinical).
+        // Hidden by default so the table keeps its existing width for the established columns.
+        // The header list and the per-row values both come from doseStatsQualityColumns(), so
+        // they cannot drift apart; the mapping itself is pinned by a unit test.
+        for (const auto& qc : qualityColumns)
+            ImGui::TableSetupColumn(qc.header, ImGuiTableColumnFlags_DefaultHide);
+        // Why a structure has no indices, when it has none. Hidden by default like the rest of the
+        // family; see doseStatsNoteCell for the case it exists to cover.
+        ImGui::TableSetupColumn(kNoteColumnHeader, ImGuiTableColumnFlags_DefaultHide);
         ImGui::TableHeadersRow();
 
         for (size_t i = 0; i < m_stats.size(); ++i) {
@@ -369,6 +501,47 @@ void DoseStatsPanel::renderStatsTable() {
                     renderDiff(s.homogeneityIndex, cs->homogeneityIndex, "%+.3f", s.name);
             } else {
                 ImGui::TextDisabled("-");
+            }
+
+            // Plan-quality columns, rendered straight from the same list that declared the
+            // headers, so a header can only ever carry its own field. "-" where a metric is
+            // undefined for this structure (the target-only indices on an OAR, or a zero
+            // denominator) — never a misleading 0.
+            const auto rowColumns = doseStatsQualityColumns(s);
+            const auto cmpColumns = cs ? doseStatsQualityColumns(*cs)
+                                       : std::vector<DoseStatsQualityColumn>{};
+            for (size_t q = 0; q < rowColumns.size(); ++q) {
+                ImGui::TableSetColumnIndex(col++);
+                const double v = rowColumns[q].value;
+                if (v > 0.0) {
+                    ImGui::Text(rowColumns[q].valueFmt, v);
+                    // Provenance tag for the integral-dose column only, keyed to its header rather
+                    // than its position. Emitted BEFORE the diff is suppressed, because the tag is
+                    // most needed exactly when the comparison is invalid.
+                    const bool isIntegralDose =
+                        std::strcmp(rowColumns[q].header, kIntegralDoseColumnHeader) == 0;
+                    if (cs && isIntegralDose && !s.bodySource.empty())
+                        ImGui::TextDisabled("[%s]", s.bodySource.c_str());
+                    // The generated BODY's integral dose is not comparable with an imported
+                    // EXTERNAL's, so a diff across the two conventions would be meaningless.
+                    if (cs && isIntegralDose && !s.bodySource.empty() && !cs->bodySource.empty() &&
+                        s.bodySource != cs->bodySource) continue;
+                    if (cs && cmpColumns[q].value > 0.0)
+                        renderDiff(v, cmpColumns[q].value, "%+.3f", s.name);
+                } else {
+                    ImGui::TextDisabled("-");
+                }
+            }
+
+            // The per-structure reason. Rendered as text, not a number, and deliberately NOT as a
+            // "-": a dash is what an organ-at-risk shows, and the whole point of this column is to
+            // distinguish "not a target" from "a target this dose grid cannot resolve".
+            ImGui::TableSetColumnIndex(col++);
+            const std::string note = doseStatsNoteCell(s);
+            if (note.empty()) {
+                ImGui::TextDisabled("-");
+            } else {
+                ImGui::TextWrapped("%s", note.c_str());
             }
         }
 

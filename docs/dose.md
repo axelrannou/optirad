@@ -919,7 +919,7 @@ different correct numbers circulate for it and the difference is *not* a dose ch
 
 | value | how it is obtained | use it as |
 |---|---|---|
-| `39129085.346989237` | naive `std::accumulate(dose.begin(), dose.end(), 0.0)` — the repo's canonical accumulation (`PlanAnalysis.cpp:152` for `meanDose`, and what the CLI and anchor probes use) | **regression anchor**: reproducible and matches the toolchain |
+| `39129085.346989237` | naive `std::accumulate(dose.begin(), dose.end(), 0.0)` — the repo's canonical accumulation (`PlanAnalysis.cpp:502` for `meanDose`, and what the CLI and anchor probes use) | **regression anchor**: reproducible and matches the toolchain |
 | `39129085.346987143` | `long double` accumulation (a Kahan compensated sum agrees with it) | **physical total dose** |
 
 The 2.1e-6 gap is pure floating-point accumulation error over 29M values of order 1 Gy — about 4 % of
@@ -940,7 +940,7 @@ match the other.
 >
 > Structures and dose use a different flat order — first component fastest (`idx = ijk[0] +
 > ijk[1]·dims[0] + …`, `Structure.cpp:199`, `DoseMatrix.cpp:19`, decoded in
-> `PlanAnalysis.cpp:100-103`). That second difference is **not** a live bug and should not be hunted
+> `PlanAnalysis.cpp:450-453`). That second difference is **not** a live bug and should not be hunted
 > as one: the two conventions coincide for isotropic grid spacing and a permutation-symmetric target,
 > which is why this has never bitten. Verified point-by-point over all 8405 PTV voxels of the water
 > phantom — intended vs `PlanAnalysis`-resolved patient position gave 0 mismatches and 0 mm error,

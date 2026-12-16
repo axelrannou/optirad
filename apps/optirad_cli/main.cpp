@@ -474,6 +474,29 @@ int runInteractive(WorkflowState& state) {
                 std::to_string(state.leafSequences.size()) + " beams sequenced" : "not done") << "\n";
             std::cout << "Phase-space:    " << (!state.phaseSpaceSources.empty() ?
                 std::to_string(state.phaseSpaceSources.size()) + " beams loaded" : "not loaded") << "\n";
+            // Course-level plan-quality indices for the best statistics the state holds: the
+            // deliverable (sequenced) dose if there is one, otherwise the arc/VMAT result.
+            {
+                const std::vector<StructureDoseStats>* qs = nullptr;
+                const char* qsLabel = nullptr;
+                if (!state.deliverableStats.empty()) {
+                    qs = &state.deliverableStats;
+                    qsLabel = "deliverable";
+                } else if (state.arcResult && !state.arcResult->stats.empty()) {
+                    qs = &state.arcResult->stats;
+                    qsLabel = "arc";
+                }
+                if (qs) {
+                    const bool rxAssumed =
+                        !(state.plan && state.plan->getPrescribedDose() > 0.0);
+                    const double rx = rxAssumed
+                                          ? PlanQualityIndices::kDefaultPrescriptionGy
+                                          : state.plan->getPrescribedDose();
+                    std::cout << "\n--- Plan Quality Indices (" << qsLabel << " dose) ---\n";
+                    PlanAnalysis::printPlanQualityIndices(
+                        PlanAnalysis::computePlanQualityIndices(*qs, rx, rxAssumed));
+                }
+            }
             if (state.stf) {
                 state.stf->printSummary();
                 std::cout << "\nTo proceed: STF is ready for dose calculation\n";
@@ -622,6 +645,16 @@ int leafSeq(const std::vector<std::string>& args, WorkflowState& state) {
 
         std::cout << "\n--- Deliverable Dose Statistics ---\n";
         PlanAnalysis::print(state.deliverableStats);
+        // Course-level aggregate (geometric descriptors on estimated dose; not clinical).
+        {
+            const bool rxAssumed =
+                !(state.plan && state.plan->getPrescribedDose() > 0.0);
+            const double rx = rxAssumed
+                                  ? PlanQualityIndices::kDefaultPrescriptionGy
+                                  : state.plan->getPrescribedDose();
+            PlanAnalysis::printPlanQualityIndices(
+                PlanAnalysis::computePlanQualityIndices(state.deliverableStats, rx, rxAssumed));
+        }
 
     } catch (const std::exception& e) {
         std::cerr << "\nError: " << e.what() << "\n";
@@ -733,6 +766,9 @@ int arcSeq(const std::vector<std::string>& args, WorkflowState& state) {
                       << " | delivery time: " << seq.totalTimeSec << " s\n";
             std::cout << "\n--- Arc Dose Statistics ---\n";
             PlanAnalysis::print(result->stats);
+            // Course-level aggregate (geometric descriptors on estimated dose; not clinical).
+            PlanAnalysis::printPlanQualityIndices(
+                PlanAnalysis::computePlanQualityIndices(result->stats, cfg.base.targetDose, false));
             state.doseResult = result->dose;
             state.arcResult = result;
         } catch (const std::exception& e) {
@@ -782,6 +818,9 @@ int arcSeq(const std::vector<std::string>& args, WorkflowState& state) {
                   << result->initialLeafObjective << " -> " << result->finalLeafObjective << std::fixed << "\n";
         std::cout << "\n--- Arc Dose Statistics ---\n";
         PlanAnalysis::print(result->stats);
+        // Course-level aggregate (geometric descriptors on estimated dose; not clinical).
+        PlanAnalysis::printPlanQualityIndices(
+            PlanAnalysis::computePlanQualityIndices(result->stats, cfg.base.targetDose, false));
 
         state.doseResult = result->dose;
         state.arcResult = result;
@@ -970,6 +1009,9 @@ int optimize(const std::vector<std::string>& args, WorkflowState& state) {
         }
 
         PlanAnalysis::print(result.stats);
+        // Course-level aggregate (geometric descriptors on estimated dose; not clinical).
+        PlanAnalysis::printPlanQualityIndices(
+            PlanAnalysis::computePlanQualityIndices(result.stats, targetDose, false));
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << "\n";
         return 1;

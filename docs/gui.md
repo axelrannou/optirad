@@ -77,6 +77,32 @@ Internally holds:
 - `DVHView` and `BevView` — Specialized dose-analysis and beam-eye displays
 - 10 Panels — Patient, Planning, STF, PhaseSpace, Optimization, DoseStats, DVH, LeafSequencing, Beam, Log
 
+#### Rendered GUI text is ASCII-only
+
+The application loads exactly one font, `io.Fonts->AddFontDefault()` — the embedded ProggyClean
+bitmap font, whose glyph coverage is 0x0020-0x00FF. A codepoint outside that range has no glyph, and
+ImGui's substitution for ProggyClean draws as `?`. **Every string that reaches an `ImGui::Text*` call
+must therefore be ASCII**, including strings that arrive indirectly (a `note` built in `core` and
+printed by a panel counts). This is not cosmetic: the first non-ASCII GUI strings this project had
+were the clinical hedge itself, `"(geometric descriptors on estimated dose — not clinical)"` with a
+U+2014 EM DASH, which on screen read `estimated dose ? not clinical` — the one sentence whose job is
+to stop a reader treating reporting numbers as clinical became unreadable.
+
+Strings written to `std::cout` / `std::ostream` — the CLI printers in `PlanAnalysis`, `Logger`
+messages — are **not** constrained: a terminal renders U+2014 fine, and those keep their em dashes.
+That is why the CLI and the panel now word the prescription annotation slightly differently
+(`(assumed - …)` vs `(assumed; …)`).
+
+Enforced by two tests in `tests/gui/test_panel_layout.cpp`:
+
+* `RenderedGuiStrings.AreAsciiOnly` scans the source of every file under `src/gui` that calls `ImGui`
+  and fails on a non-ASCII character inside a string literal (comments, char literals and raw strings
+  are skipped, so prose in a comment may still use typographic dashes). It catches the literal before
+  it can be rendered, including strings that reach ImGui only via a helper.
+* `DefaultFontHasNoEmDashGlyph` pins the premise at runtime — the default font really does lack
+  U+2014 — so the source rule can be relaxed deliberately, with the test failing first, if a font
+  with wider coverage is ever loaded.
+
 ### GuiAppState
 
 Central shared state container for the GUI. It builds on the shared workflow-state model and adds async task handling, multi-dose bookkeeping, and GUI refresh state.
@@ -321,6 +347,42 @@ Shown in the Planning panel when an RTPLAN was imported with the patient.
   - V20, V40, V50, V60
   - CI, HI (for targets)
   - Included CT voxel count, total structure voxel count, and coverage percentage
+  - Plan-quality columns, hidden by default and enabled from the table header menu:
+    `Vol (cm3)`, `ID (Gy*cm3)` (integral dose), `PaddickCI`, `R50`, `GI`, `DSC`, `Note`.
+    `Note` is the per-structure reason its conformity family could **not** be measured on this dose
+    grid, and it is empty for every measurable structure. It is a column rather than something
+    inferable from the numbers because an unmeasurable target renders `PaddickCI`/`R50`/`GI`/`DSC` as
+    `-` — byte-identical to an organ-at-risk. The CLI and both CSVs already carried the reason; the
+    table did not, so in the mixed case (one measurable target, one unmeasurable) the aggregate is
+    valid with an **empty** aggregate note and the thin target's reason reached no GUI surface at all.
+- A **Plan quality indices** block under the table shows the course-level aggregate
+  (`PlanQualityIndices`): prescription, selected target and body, **whether the selected target is
+  well covered** (`targetWellCovered` — `NO - largest target used as fallback` when no target
+  reached the coverage gate, which is when the indices below are least trustworthy), body volume,
+  integral dose, mean body dose, `V_RI`/`V_50%`, and the four indices. The same flag is printed by
+  `PlanAnalysis::printPlanQualityIndices` (CLI) and exported as the `TargetWellCovered` column.
+  The prescription row is annotated `(assumed; plan carries no prescription)` when the plan states
+  no prescription and `PlanQualityIndices::kDefaultPrescriptionGy` was substituted. The prescription
+  is the **divisor** of CI/HI/`PaddickCI`/`R50`/`GI`, so a fabricated one printed bare is
+  indistinguishable from a plan that genuinely prescribes 60 Gy and gets quoted as one; the flag is
+  `PlanQualityIndices::prescriptionIsFallback`, is a caller assertion rather than something the value
+  can reveal, and reaches all three surfaces (panel row, CLI line, `PrescriptionIsAssumed` CSV
+  column).
+
+The plan-quality columns and the aggregate block are **geometric descriptors computed on
+estimated, not commissioned, beam data** — reporting only, with no clinical interpretation, and
+labelled as such in the panel. `CI` in the table remains the legacy *coverage ratio*
+(`V_ref_in_target / V_target`); Paddick's conformity index is the separate `PaddickCI` column.
+Undefined metrics render as `-`, never as a misleading `0`.
+
+The integral-dose cell carries the body's provenance tag (`[imported-external]` or
+`[generated-body]`), and a diff against a comparison dose is suppressed when the two bodies use
+different conventions. The generated BODY fills lung air and other internal cavities into the
+envelope but also drops low-density tissue that the −300 HU threshold and largest-connected-
+component filter reject, so the envelopes differ in **both** directions and integral dose is not
+comparable across them — measured A/B on three patients the gap was −0.06 %, −0.34 % and +0.04 %,
+with no consistent sign. `docs/core.md` is authoritative for the volume conventions and the body
+convention.
 
 The Dose Statistics panel, DVH panel, and both CSV exports use the **same CT
 structure voxel centres inside every loaded dose grid**. Dose values are
@@ -337,6 +399,25 @@ selected for the comparison overlay.
 
 CSV `NumVoxels` is the included CT sample count. `TotalStructureVoxels` and
 `Coverage(%)` are appended to report the full mask size and included percentage.
+The plan-quality family is appended after those — `Vol(cm3)`, `ID(Gy*cm3)`, `BodySource`,
+`PaddickCI`, `R50`, `GI`, `DSC`, `VRI(cm3)`, `V50(cm3)`, `VTVdg(cm3)`, `Note` — so an old reader
+keeps its column positions for everything it already knew about. `Note` is empty for every
+measurable structure and names the reason when a target's conformity family could **not** be
+measured on this dose grid (see the thin-target caveat below) — without it, a zeroed
+`PaddickCI`/`R50`/`GI` triple reads as "no conformity" rather than "not measurable". `VTVdg(cm3)` is the dose-lattice target
+volume that `PaddickCI` and `R50` were actually divided by; `Vol(cm3)` is the CT-sampled volume and
+belongs with the Dx/Vx columns, so the two are deliberately different numbers on anisotropic grids. Integral dose is in **Gy·cm³**, not Gy.
+The **course-level** aggregate is written to a sibling file, `<stats stem>_PlanQuality.csv`: one
+header row and one row per dose, with `Valid`, `TargetWellCovered` and `PrescriptionIsAssumed` flags.
+`PrescriptionIsAssumed` is a separate column rather than a suffix on `Prescription(Gy)` so that the
+number stays parseable as a double; it is empty, like every other measurement field, when the
+aggregate is invalid — with no indices computed, no divisor was ever applied. It is deliberately not
+appended to the per-structure table — `key,value` lines in a fixed-width CSV make the whole file
+unparseable (`Expected 30 fields, saw 2`), which would take the per-structure table down with them.
+Where an aggregate is unavailable its measurement columns are empty, not `0`, and its `Note`
+carries the **specific** reason from `PlanQualityIndices::note` — not the generic "needs one target
+with indices", which is wrong in the case that matters most (a target whose indices were zeroed
+because the dose grid cannot resolve it does have indices).
 Existing CSVs must be regenerated from the dose maps; their aggregate statistics
 cannot be corrected by editing voxel counts. Standalone pipeline/CLI analysis
 retains its single-dose coverage unless comparison grids are supplied explicitly.

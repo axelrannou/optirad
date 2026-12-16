@@ -75,6 +75,14 @@ The implementation is organized around a small set of slice-level helpers:
 - The implementation operates slice-by-slice in the axial direction.
 - The default threshold is tuned for a robust BODY envelope rather than fine anatomical segmentation.
 - Internal low-density regions such as lungs or air cavities are intentionally filled so the resulting structure represents the external patient boundary.
+  - Consequence for reporting: this envelope is not a superset of a vendor EXTERNAL contour. It
+    includes dose × volume in voxels an EXTERNAL contour excludes (the filled cavities), but the
+    −300 HU threshold and largest-connected-component filter also leave out low-density tissue the
+    contour keeps, so integral dose over it is **not** comparable with an imported-EXTERNAL integral
+    dose and has no consistent sign — measured A/B on three patients it came out −0.06 %, −0.34 %
+    and +0.04 %. `PlanAnalysis` tags the provenance (`bodySource` =
+    `generated-body` vs `imported-external`) and refuses to aggregate when both are present; see
+    [Core module — the body convention for integral dose](core.md).
 - This module currently focuses on external contour generation only; it is not a general-purpose anatomical segmentation framework.
 
 ## Usage Example

@@ -161,6 +161,18 @@ bool Application::init() {
     float fontSize = 20.0f * m_dpiScale;
     ImFontConfig fontConfig;
     fontConfig.SizePixels = fontSize;
+    // FONT COVERAGE IS A HARD CONSTRAINT ON EVERY RENDERED STRING. AddFontDefault is the embedded
+    // ProggyClean bitmap font, whose glyph ranges are 0x0020-0x00FF only. A codepoint outside that
+    // range has no glyph and ImGui substitutes its fallback, which for ProggyClean draws as '?'.
+    // So any non-ASCII character in a string that reaches ImGui — an em dash, a degree sign, an
+    // arrow — silently renders as a question mark on screen. That already bit this codebase once:
+    // the clinical hedge "(geometric descriptors on estimated dose - not clinical)" was written with
+    // an em dash and displayed as "estimated dose ? not clinical", i.e. the sentence that exists to
+    // stop a reader treating reporting numbers as clinical became unreadable. Keep rendered GUI text
+    // ASCII. Strings going to std::cout / std::ostream (CLI printers, Logger) are unaffected and may
+    // use typographic characters. Enforced by `RenderedGuiStrings.AreAsciiOnly` (tests/gui), which
+    // scans every file under src/gui that calls ImGui, and `DefaultFontHasNoEmDashGlyph`, which pins
+    // the premise so the rule can be relaxed deliberately if a wider font is ever loaded here.
     io.Fonts->AddFontDefault(&fontConfig);
     
     if (!ImGui_ImplGlfw_InitForOpenGL(m_window, true)) {

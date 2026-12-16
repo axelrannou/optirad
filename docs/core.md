@@ -449,6 +449,477 @@ struct OptimizationConfig {
 
 These pipeline types keep CLI and GUI behavior aligned while isolating the treatment-planning business logic from presentation code.
 
+## Plan Analysis (`PlanAnalysis`)
+
+`PlanAnalysis::computeStats` samples every structure's CT voxel centres inside every loaded dose
+grid (trilinearly), sorts the samples, and reports per-structure statistics plus a set of geometric
+plan-quality descriptors. `PlanAnalysis::computePlanQualityIndices` aggregates the latter across
+structures into one course-level `PlanQualityIndices`.
+
+> **These indices are geometric descriptors computed on estimated, not commissioned, beam data.**
+> They are reporting quantities. Nothing here is a clinical criterion, and none of them should be
+> used to characterise a plan for treatment without clinical validation.
+
+### Per-structure fields
+
+| Field | Definition | Applies to |
+|---|---|---|
+| `minDose`, `maxDose`, `meanDose`, `stdDose` | over the sampled doses (`minDose` clamps the GPU path's ~1e-16 negative interpolation artefact to 0) | all |
+| `d2`, `d5`, `d50`, `d95`, `d98` | dose covering x% of the volume, linear interpolation between ranks | all |
+| `v20`, `v40`, `v50`, `v60` | % volume receiving ≥ x Gy | all |
+| `conformityIndex` | **coverage ratio** `V_ref_in_target / V_target` — *not* Paddick's CI; kept with this meaning for backward compatibility | targets |
+| `homogeneityIndex` | `(D2 − D98) / D50` | targets |
+| `volumeCm3` | `numVoxels × CT voxel volume`; per-axis spacing, no isotropy assumed | all |
+| `integralDoseGyCm3` | `Σ dose_i × CT voxel volume` [Gy·cm³] | all |
+| `bodySource` | `"imported-external"` \| `"generated-body"` \| `""` | externals |
+| `paddickCI` | `(V_TV,RI)² / (V_TV · V_RI)` — all three volumes on the **dose grid**, so CI ≤ 1 | targets |
+| `r50` | `V_50% / V_target` — both on the **dose grid**, so R50 ≥ 1 when the target is inside the 50 % isodose | targets |
+| `gradientIndex` | `Σ_i V_RI,i / V_PI,i` over the isodoses at 1.0, 0.9 … 0.2 × Rx — both volumes per term on the **dose grid** | targets |
+| `doseGradientScore` | `(V_100% / V_50%)^(1/3)` | targets |
+| `refIsoDoseVolumeCm3`, `halfRefIsoDoseVolumeCm3` | V_RI and V_50% over the whole dose grid, so the ratios above are auditable | targets |
+| `targetVolumeDoseGridCm3` | the V_TV those ratios actually used (dose-lattice), so R50 and DSC can be reproduced from the reported volumes alone — `volumeCm3` is CT-sampled and would not. **Not CI**: Paddick's CI needs `V_TV,RI` as well, and that intersection volume is never exported, so CI cannot be recomputed from this table | targets |
+
+**The isodose levels are formed as `prescribedDose * k / 10.0` with integer `k`, not
+`(k/10.0) * prescribedDose`, and `k == 10` returns `prescribedDose` unchanged.** This is a
+**latent-bug fix, not a reported-value change**: on the data on disk it changes nothing, and it is
+recorded here so that a future plan which *does* hit it is understood rather than re-litigated. It
+still needs clinical sign-off before the indices are used, for the reasons at the top of this section
+— but not because these numbers moved.
+
+*How the bug works.* The fraction form is one ulp off at some prescriptions, in **both** directions.
+At **rx = 63 Gy** (the Burdenko cohort's own prescription) `0.8 * 63.0` = `50.400000000000006` while
+a vendor voxel decoded as `5040 * 0.01` is exactly `50.4`, so a shell sitting precisely on the 80 %
+level failed `>=` and was dropped from `V_RI` **and** `V_PI`; levels 40 % and 20 % are off the same
+way. Level 70 % is off the other way — `(7/10) * 63.0` = `44.099999999999994`, one ulp *below* the
+level, which **admits** voxels strictly under 44.1 that belong to no shell. The old form was not a
+pure under-count.
+
+*What it actually cost, measured.* All 37 patients on disk with an RTDOSE were compared, taking rx
+from the RTPLAN through the importer's own predicate and testing thresholds against the actual
+decoded dose buffer:
+
+* 14 of 37 have at least one level whose threshold *double* differs between the two forms —
+  rx 48 → {8, 7, 6, 4, 3, 2}; rx 63 → {8, 7, 4, 2}; rx 45 → {7}; rx 61.2 → {8, 7, 6, 4, 3, 2};
+  rx 59.4 → {8, 4, 2}; rx 41 → {8, 6, 4, 3, 2}; rx 36.9 → {9, 7}; rx 66 → {8, 7, 4, 2};
+  rx 61.8 → {9}; rx 42 → {9}. rx 54 / 60 / 61.5 / 64 / 67.65 / 65.999901 are identical at all nine
+  levels. Regenerate that table from the prescription set alone (the set is what the importer
+  resolves from each directory's RTPLAN; it is listed here so the arithmetic is auditable without a
+  DICOM tree):
+
+  ```
+  python3 -c "rx=[36.9,41,42,45,48,54,59.4,60,61.2,61.5,61.8,63,64,65.999901,66,67.65]; \
+  L=[9,8,7,6,5,4,3,2]; \
+  print([(r,[k for k in L if r*k/10.0!=(k/10.0)*r]) for r in rx])"
+  ```
+
+  Note the two counts this sentence compresses: **14 of 37 is a *directory* count** (the 37 patients
+  share only 16 distinct prescriptions — 60 Gy alone appears 11 times), and of those 14 directories,
+  the differing thresholds come from **10 distinct** prescriptions. The per-rx table above is by
+  prescription, not by patient.
+* **Voxels sitting exactly on a moved level: 0, in every one of the 37 patients** (0 across 264 M
+  dose voxels). **ΔV_RI = 0 at all nine levels for all 37.** The closest any voxel comes to a moved
+  level is 1.20e-11 Gy (4D_LUNG_ANON41964, rx 48) and 2.99e-4 Gy (Burdenko-022, rx 61.8) — at least
+  10³ ulps away everywhere.
+
+So the honest statement is: **the fix changes no reported index on any plan on disk.** It removes a
+one-ulp misclassification that fires only when a shell lands exactly on a level — which vendor data
+quantised to 0.01 Gy by `DoseGridScaling` *can* produce, and the rx = 63 fixture demonstrates. Do not
+conflate that fixture with the cohort measurement: the fixture **simulates** on-level voxels (it
+places voxels exactly on levels so the misclassification is forced to fire), while the cohort
+measurement says this data contains **none**. Both statements are true; they are different claims, and
+a count of simulated on-level voxels is not a count of affected patients.
+
+*Why the exact form rather than a tolerance.* `rx * k / 10.0` changes only *which double* approximates
+the level, never what the level means. A relative tolerance (`d >= thr * (1 - eps)`) instead admits a
+**band** — it also counts voxels genuinely below the level by up to `eps · thr`, so the answer depends
+on the size of a constant nobody commissioned and cannot be tuned safe in both directions.
+
+### Isodose threshold rounding (auditable numbers)
+
+`rx * k / 10.0` is the correctly-rounded double of the decimal level for **every whole-Gy
+prescription**. The two alternative orderings are not. Counted over **rx = 1…1000 Gy × the nine
+levels (9 000 pairs)** — the range is whole-Gy prescriptions from 1 to 1000 inclusive; 819 pairs is
+rx 1…91 and 900 is rx 1…100, so a claim must name its range:
+
+| range (rx) | pairs | `rx*k/10` (used) | `(k/10)*rx` | `(rx/10)*k` |
+|---|---|---|---|---|
+| 1…91 | 819 | **0** | **194** | **189** |
+| 1…100 | 900 | **0** | **214** | **210** |
+| 1…1000 | 9 000 | **0** | **2149** | **2020** |
+
+Regenerate with:
+
+```
+python3 -c "from fractions import Fraction as F; L=[10,9,8,7,6,5,4,3,2]; r=range(1,1001); \
+print(sum(rx*k/10.0!=float(F(rx*k,10)) for rx in r for k in L), \
+      sum((k/10.0)*rx!=float(F(rx*k,10)) for rx in r for k in L), \
+      sum((rx/10.0)*k!=float(F(rx*k,10)) for rx in r for k in L))"
+```
+
+`float(Fraction(rx*k,10))` is correctly rounded by the language, so the reference is the exact
+decimal level and the comparison is not itself a float artefact. Earlier text in this file, in
+`PlanAnalysis.cpp` and in `test_plan_quality.cpp` quoted "50 of the 819" and "48 of 819"; **no
+definition of the comparison yields 50 or 48** and those figures have been struck.
+
+Residual, against a **named** reference (the two readings differ, so "within one ulp" without one is
+meaningless). Over a deterministic lattice of 40 000 prescriptions in 0.5…100 Gy × the nine levels
+(360 000 pairs):
+
+* against the **exact binary** value of `rx·k/10`: exact 86.0 % of the time, **0** pairs beyond 1 ulp,
+  worst gap 1 ulp;
+* against the correctly-rounded **decimal** level — the physically meaningful reference, since a plan
+  states "80 % of 63 Gy" as a decimal and a vendor stores 0.01 Gy integers: exact 77.7 % of the time,
+  **570** of 360 000 pairs beyond 1 ulp, worst gap **2 ulp**.
+
+`k == 10` returns the prescription unchanged. That branch is **defensive, not load-bearing for this
+cohort**: `rx * 10 / 10.0 != rx` for 14.46 % of doubles drawn uniformly from [0.5, 1000] Gy, but for
+**0 of the 99 996** prescriptions on a 0.1 Gy grid up to 10 000 Gy, and for none of the 37
+prescriptions in `data/dicom/` (two of those — 67.65 and 65.999901 Gy — are off the 0.1 Gy grid and
+are still identity-stable). It is kept because it is correct and free, not because the cohort needs
+it. `PlanQualityIndices.ReferenceIsodoseIsThePrescriptionItself` now pins it with a prescription for
+which the identity genuinely fails; before that test the branch was unexercised and deleting it left
+the suite green.
+
+A **known-clean alternative** is recorded rather than implemented: compare in stored cGy units,
+`round(d / scaling) >= round(rx * k * 100 / 10)`. Because DICOM dose lives on a 0.01 Gy grid both
+sides are integers and the comparison is exact — no ulp question at all. It needs `DoseGridScaling`
+to reach this path, which it currently does not.
+
+Pinned by `PlanQualityIndices.ShellExactlyOnAnIsodoseLevelAt63GyIsCounted`, which reports GI
+14.216666666666667 against the old form's 15.083333333333334 **on a fixture built to place voxels
+exactly on levels**. **No dose value changes** — only which voxels a level counts — and the
+delivered-dose anchors are bitwise unchanged.
+
+"Targets" means the exact-set predicate `type contains "TARGET"` **or** `name contains
+PTV/CTV/GTV` — deliberately not `Structure::isTarget()`, which also accepts type `PTV`/`CTV`/`GTV`.
+The two predicates are not equivalent and `src/validation/DoseDecisionMetrics.cpp` mirrors this one
+because it consumes the same producer.
+
+### Volume conventions
+
+* **Every volume in the CI family** (`V_TV`, `V_TV,RI`, `V_RI`, `V_50%`, `V_PI,i`) is counted on
+  the **dose grid** and scaled by the **dose-grid** voxel volume. The target mask is resampled
+  CT→dose by `PlanAnalysis::resampleTargetMaskOntoDoseGrid`, which returns the **same dose-index
+  set** as `Grid::resampleMaskNearestToGrid` — the target-driven nearest-neighbour mapping the
+  pencil-beam engine uses — but walks the mask's own voxels instead of the whole dose grid.
+  `V_TV,RI`/`V_PI,i` are read from the *native* dose values on that lattice (no interpolation,
+  since the samples already sit on dose voxel centres).
+
+  The two functions are deliberately **separate**, not one sped up: `PencilBeamEngine` consumes
+  `Grid::resampleMaskNearestToGrid`, and any change to its output would move the target footprint
+  and with it the canonical dose anchors. The reporting path cannot touch that map, so it gets a
+  second implementation of it. On Burdenko-001 (CT 512×512×198 @ 0.7461²×1.25 mm, imported RTDOSE
+  356×207×186 @ 1×1×1.25 mm = 13.7 M dose voxels) the target-driven scan costs ~307 ms per target
+  regardless of mask size — 30 k voxels and 1.57 M voxels take the same time, because the cost is
+  the scan — while the source-driven one takes 0.95 ms for `GTV_FLAIR` and 44.8 ms for `Brain-PTV`
+  (6.8×–325× per target, 1229 ms → 61 ms over the four targets), and replaces a transient
+  CT-sized ~66 MB mask copy with a 1.7 MB dose-grid bitmap. `DoseDecisionMetrics` calls
+  `computeStats` once per dose offset in a bisection loop, so the saving compounds ~12–24×.
+  Equivalence is asserted over randomised mixed-grid cases (`ResampleMatchesTheEngineMappingOnRandomisedGrids`),
+  including the two places a separable per-axis preimage is easiest to get wrong: dose spacing an
+  exact integer multiple of the CT spacing (only one residue class of CT indices is reachable, and
+  when the origins are offset by half a CT step an exact tie decides which one wins — `std::round`
+  breaks ties away from zero), and a CT coarser than the dose grid (the
+  preimage of one CT voxel is a long run that is *not* centred on the dose voxel nearest the CT
+  centre). Masks with repeated voxel indices are included too: nearest-neighbour is a function, so
+  distinct CT voxels can never claim the same dose voxel, and only a duplicated mask can expose a
+  missing dedupe. Non-axis-aligned orientations fall back to the reference rather than being
+  approximated, because there the map genuinely does not factorise per axis.
+
+  Three declines send the fast path to the reference: non-axis-aligned orientation, a per-axis
+  preimage the forward scan finds non-contiguous, and the cost guard. Each is reported **once per
+  reason** when the environment variable `OPTIRAD_LOG_RESCALE_FALLBACK=1` is set, through
+  `Logger::info`:
+
+  ```
+  OPTIRAD_LOG_RESCALE_FALLBACK=1 <binary>     # one line per distinct decline reason
+  ```
+
+  It is opt-in and deduplicated because the resample runs once per target inside an OpenMP region, so
+  an unthrottled log would print per-target noise on every plan that declines. It is `Logger::info`
+  rather than `Logger::debug` because **`Logger::debug` is inert in every build configuration in this
+  tree, not just Release**: it is gated on `DEBUG`, and `DEBUG` is defined by no `CMakeLists.txt`, no
+  `.cmake`, and 0 times in `build/compile_commands.json` — `-DCMAKE_BUILD_TYPE=Debug` adds `-g` but
+  never `-DDEBUG`. (That applies to all 15 pre-existing `Logger::debug` call sites in `src/` as well;
+  their behaviour is unchanged here and is not implied to be observable.) Earlier text in this file
+  said the declines were "logged at `debug` level" and observable "only by timing" a Release binary —
+  that was wrong in both directions: the log could never appear, and the fallback is now genuinely
+  observable without timing anything.
+
+  The guard runs **before** the mask's bounding box is
+  folded, because the fold itself costs ~50 ms on a 4.8 M-voxel mask and a declined case used to pay
+  it and then do the scan anyway — 367 ms against the reference's 304 ms, i.e. slower than not
+  having the fast path at all.
+
+  The guard estimates the emission as `mask * prod_a max(1, |ctSp[a]/doseSp[a]|)` and declines when
+  that exceeds the dose grid's voxel count. The `max(1, .)` floor is the point: the previous bound
+  was `prod_a (ceil(|ctSp[a]/doseSp[a]|) + 1)`, which is a sound upper bound on the per-axis
+  preimage but charges +1 per axis even when the CT is finer than or matched to the dose grid, where
+  the true factor is 1. It therefore mis-declined essentially every real plan — a 0.75 mm CT against
+  a 1.25 mm dose grid scored 8x its real emission and fell back to a scan 7x slower than the path it
+  had just rejected. Over the cohort on disk the old bound declined **52** target rows; the new one
+  declines **1**, and that one is a case where the reference genuinely is the cheaper map.
+
+  **Scope of that 267-row denominator, and how to regenerate it.** The population is *every patient
+  directory on disk* — all **76** of them — not only those with an RTDOSE. A "target row" is one ROI
+  whose `ROIName` matches `PTV|CTV|GTV` (case-insensitive, the name-only half of the exact-set
+  predicate) and whose `ROIContourSequence` entry carries a non-empty `ContourSequence`, counted per
+  RT Structure Set instance found by `SOPClassUID`. That gives **267 rows over 76 directories**, with
+  old-bound declines **52**, new-bound declines **1**, and a decline band of **19**. The subset that
+  actually has an RTDOSE is smaller: **37 directories, 159 target rows, 19 old-bound declines, band
+  13**. Earlier text here said "267 target rows across every patient with an RTDOSE", which paired the
+  all-directories count with the RTDOSE-only label — the numbers were right, the scope label was not.
+  Regenerate the row counts with (run from the repo root; `pydicom` is already a dependency of the
+  validation scripts, not of OptiRad itself):
+
+  ```
+  python3 - <<'PY'
+  import re
+  from pathlib import Path
+  import pydicom                      # pip: pydicom
+  RTSS, RTDOSE = "1.2.840.10008.5.1.4.1.1.481.3", "1.2.840.10008.5.1.4.1.1.481.2"
+  root = Path("data/dicom")           # from the repo root
+  dirs = [p for p in sorted(root.iterdir()) if p.is_dir()]
+  all_rows = sop_rows = named_rows = n_sop = n_named = 0
+  for d in dirs:
+      ss, has_sop_dose = [], False
+      for f in (p for p in d.rglob("*") if p.is_file()):
+          try:
+              u = str(pydicom.dcmread(str(f), stop_before_pixels=True, force=True,
+                                      specific_tags=["SOPClassUID"]).get("SOPClassUID", ""))
+          except Exception:
+              continue
+          if u == RTSS: ss.append(f)
+          elif u == RTDOSE: has_sop_dose = True
+      n = 0
+      for f in ss:
+          ds = pydicom.dcmread(str(f), stop_before_pixels=True)
+          if "StructureSetROISequence" not in ds: continue
+          cmap = {str(c.ReferencedROINumber): c for c in ds.get("ROIContourSequence", [])}
+          for roi in ds.StructureSetROISequence:
+              rc = cmap.get(str(roi.ROINumber))
+              cs = rc.get("ContourSequence", None) if rc is not None else None
+              if cs is not None and len(cs) > 0 and \
+                 re.search(r"PTV|CTV|GTV", str(roi.ROIName), re.I): n += 1
+      all_rows += n
+      # "has an RTDOSE" is ambiguous on this tree and BOTH readings are reported: by SOPClassUID
+      # every directory has one (the patient1..N layouts carry a dose instance), by series-directory
+      # name only the 37 with an explicit RTDOSE folder do.
+      named = any(p.is_dir() and re.search(r"RTDOSE", p.name, re.I) for p in d.iterdir())
+      if has_sop_dose: n_sop += 1; sop_rows += n
+      if named: n_named += 1; named_rows += n
+  print(f"dirs={len(dirs)} target_rows_all={all_rows}")
+  print(f"  by SOPClassUID : dirs_with_rtdose={n_sop} rows={sop_rows}")
+  print(f"  by series name : dirs_with_rtdose={n_named} rows={named_rows}")
+  PY
+  ```
+
+  Expected:
+
+  ```
+  dirs=76 target_rows_all=267
+    by SOPClassUID : dirs_with_rtdose=76 rows=267
+    by series name : dirs_with_rtdose=37 rows=159
+  ```
+
+  Note what that means for the phrase "every patient with an RTDOSE": on this tree it is ambiguous,
+  and the two readings differ by a factor of two in row count. **267 is the all-directories figure and
+  159 is the explicit-RTDOSE-series figure.** The "37 patients with an RTDOSE" used for the isodose
+  threshold measurement above is the *by series name* reading, which is also the reading the importer
+  resolves when a directory carries a named RTDOSE series. The decline
+  counts (52 / 1 / 19 and 19 / 1 / 13) additionally need each row's CT and dose grid spacing and mask
+  size, i.e. a full import; they are the output of the guard sweep over the same 267 / 159 populations.
+  Re-measured on the
+  four cases the guard used to decline: CT 0.75->dose 1.25 mm (2.10 M mask) 69 ms vs the reference's
+  505 ms; CT 2->dose 1 mm (250 k) 13.8 vs 91.4; CT = dose 1 mm (901 k) 27.3 vs 42.2; and the one
+  case where declining is correct, CT 0.6->dose 2.5 mm (3.78 M mask), 50.2 vs 49.6 ms — the guard
+  still declines it, and the two are now within noise instead of the fast path costing 108 ms.
+  A wrong guess here costs time only: both branches are exact and agree voxel for voxel.
+
+  **The "never slower" guarantee is bounded, and the bound is stated.** At emission factor 1 the fast
+  path costs O(mask) *plus* a dose-grid-sized bitmap, so it loses once **mask/doseN exceeds roughly
+  0.6**: measured fast-vs-reference ratios of 0.88 at 0.70, 0.69 at 0.90 and 0.62 at 1.00, and a
+  42-combination sweep whose worst ref/fast is 0.876 with 6 of 42 below 0.98. The concrete case is
+  CT = dose at 1 mm with a 901 k mask: **27.6 ms fast against 23.2 ms reference**, stable over 7 reps.
+  So the correct claim is *"never slower for masks below ~60 % of the dose grid"*, not *"never
+  slower"*. It is **not reachable on this cohort** — the largest mask/doseN among non-declined target
+  rows is 0.360 — so no plan on disk regresses, and the guard is deliberately left as it is rather
+  than tightened to protect a case that does not occur.
+* This is a correctness requirement, not a convention choice. Paddick's CI ≤ 1 holds only because
+  `V_TV,RI ≤ min(V_TV, V_RI)`, and that inclusion is meaningless across two lattices. The previous
+  implementation counted `V_TV`/`V_TV,RI` on the CT lattice against a dose-lattice `V_RI`, which
+  gave **CI = 1.14 and R50 = 0.875 for a target with 100 % coverage** on a CT coarser than the dose
+  grid — "more than perfectly conformal", and a 50 % isodose volume smaller than the target inside
+  it. `CoarseCtGridKeepsPaddickBoundedAndR50AtLeastOne` is the fixture that fails on that code.
+* **Flat-index conventions differ in this codebase and both are in play here.** The CT/electron-
+  density *volume data* is stored DICOM row-major (second component fastest, `docs/dose.md`), while
+  **structure masks and dose data are first-component-fastest** (`idx = i + j·nx + k·nx·ny`;
+  `Structure.cpp:199`, `DoseMatrix.cpp:19`, decoded the same way in the sampling loop and in both
+  resamplers). The CI family uses the latter on both sides. The two coincide only
+  for isotropic spacing with a permutation-symmetric target, so an implementation that mixed them
+  would look right on most fixtures.
+* `volumeCm3` and `integralDoseGyCm3` are **not** part of the CI family: they stay on the CT
+  sampling, because they are per-structure quantities defined over the same samples as every Dx/Vx.
+* `V_100%/V_50%` inside DSC is a ratio of two dose-grid volumes, so the voxel volume cancels and
+  DSC is resolution-independent to first order.
+* **Nearest-neighbour resampling quantises a thin target to whole dose slices, and can miss it
+  entirely.** When the dose spacing is an exact integer multiple of the CT spacing along an axis,
+  only ONE residue class of CT indices is reachable. The map runs from the dose grid's side —
+  `Grid::resampleMaskNearestToGrid` loops over the dose voxels and asks which CT centre is nearest
+  to each — so dose centres at 0, 2, 4 … mm on a shared origin hit CT indices 0, 2, 4 … and every
+  odd CT slice is unreachable by *aliasing*: no tie occurs at all in that configuration. Exact ties
+  are the narrower, separate case: they need the two origins offset by half a CT step, and only then
+  does the tie rule pick the winning class — and `std::round` breaks ties AWAY FROM ZERO
+  (`round(2.5) = 3`, `round(-2.5) = -3`), a direction in index space, not "downward".
+  A target one unreachable slice thick therefore resamples to an
+  EMPTY dose mask despite 100 % dose coverage, which would silently report `paddickCI = 0`,
+  `r50 = 0`, `gradientIndex = 0` as if the plan had no conformity at all, and contradict the
+  `r50 >= 1` promise. That case is DETECTED and flagged (`indicesUnavailableReason`, carried into
+  `PlanQualityIndices::note`, surfaced by `print`, the Dose Statistics panel and both CSVs). There
+  is deliberately **no** fallback to the CT lattice — that is the mixed-lattice unsoundness above —
+  and no overlap sampling, which would inflate `V_TV` and change what the metric means.
+* The flag covers only the fully-empty case. A thin target that *does* land on a dose plane is
+  measurable but **quantised**: a 1 mm CT slice on a 2 mm dose grid is reported as a 2 mm slab
+  (`V_TV` overstated 2×), and a 3 mm target spanning CT slices 3…5 claims only the single dose
+  slice whose centre rounds to slice 4 (`V_TV` understated 1.5×). Both are inherent to
+  nearest-neighbour onto a coarser lattice, both move CI/R50/GI, and neither is detectable from the
+  numbers alone. Thick targets (several dose slices across) are unaffected. Pinned by
+  `ThinTargetOnADosePlaneIsMeasurableButQuantisedToWholeDoseSlices` and
+  `ThinTargetSpanningADosePlaneUnderstatesItsDoseLatticeVolume`.
+* With coverage below 100 %, `volumeCm3`/`integralDoseGyCm3` are the volumes of the *common*
+  region — the same caveat that already applies to every Dx/Vx. The CI family is scoped to the dose
+  grid instead: `comparisonGrids` restricts the Dx/Vx sampling but deliberately does **not** trim
+  the dose-lattice target mask, because `V_RI` is a whole-grid quantity by definition and trimming
+  only `V_TV` would mix scopes the way the old code mixed lattices.
+
+### How the aggregate picks its target and body
+
+`computePlanQualityIndices` reduces a whole structure set to one pair of structures, so the
+selection rule is part of the reported number:
+
+* **Eligibility** — a structure is a candidate target only if `targetVolumeDoseGridCm3 > 0`, i.e.
+  only if the target-only branch of `computeStats` actually ran for it. That field is the one thing
+  an organ at risk can never have, so it is what keeps a large OAR out of the target slot; asking
+  instead "did any index come out non-zero" is wrong in both directions. An OAR larger than every
+  target then cannot win the selection however large it is
+  (`LargeOarNeverBecomesTheAggregateTargetWhenNothingIsCovered`), and a plan where no voxel anywhere
+  reaches even 20 % of the prescription — whose indices are legitimately all **zero** — is still
+  selected and reported with `targetWellCovered == false` rather than reported as unavailable
+  (`ZeroDosePlanIsReportedAndFlaggedRatherThanAbsent`). A zero-dose plan must be loud, not absent.
+* **Coverage gate** — among the eligible candidates, the **largest by sampled volume that the
+  prescription actually covers**:
+  `conformityIndex >= PlanQualityIndices::kMinTargetCoverage` (0.9). The gate is load-bearing. On
+  Burdenko-001 the largest "target" is `Brain-PTV` at 1092 cm³ — a whole-brain ROI named like a
+  target that the focal 63 Gy prescription covers over only 0.87 % of its volume (measured
+  0.8721 %; a 2.6 % figure would need rx ~57.5 Gy, and sweeping the dose resolution from 1 to 5 mm
+  gives 0.67-0.85 %, so 2.6 % is not reproducible on this data). Without the gate
+  the aggregate would report *that* structure's indices and look authoritative. The gate is
+  deliberately on `conformityIndex` (a CT-sampled coverage ratio) and not on any dose-lattice
+  volume, so a target whose dose-lattice indices are unmeasurable is excluded by eligibility above,
+  not by the gate. If **no** target
+  passes the gate, the largest is used anyway and `targetWellCovered == false`, rather than the
+  aggregate silently returning nothing. That flag is **surfaced**, not just stored: it is printed by
+  `printPlanQualityIndices` ("Target well covered: NO"), shown as a row in the Dose Statistics
+  panel, and exported as the `TargetWellCovered` column of the plan-quality CSV — because a fallback
+  aggregate is exactly the case a reader needs to be warned about.
+* **An assumed prescription is labelled as assumed**, by the same logic and on the same three
+  surfaces. When a plan carries no prescription the reporting path substitutes
+  `PlanQualityIndices::kDefaultPrescriptionGy`; printed bare, `Prescription: 60.00 Gy` is
+  indistinguishable from a plan that genuinely prescribes 60 Gy, and the number is the **divisor** of
+  CI/HI/PaddickCI/R50/GI. `prescriptionIsFallback` is therefore a caller assertion passed to
+  `computePlanQualityIndices` — it cannot be inferred from the value, which is why the parameter is
+  required rather than defaulted — and it renders as `(assumed - plan carries no prescription)` in
+  the CLI and `(assumed; plan carries no prescription)` in the panel, and as the
+  `PrescriptionIsAssumed` CSV column. The two differ because the panel's only font is ProggyClean
+  (`AddFontDefault`, coverage 0x0020-0x00FF), which has no em dash and would print `?`; the CLI writes
+  to a terminal and keeps the em dash. See "Rendered GUI text is ASCII-only" in `docs/gui.md`.
+* **Body** — the largest external structure, and only if every external present carries the same
+  `bodySource` (see below).
+* `kMinTargetCoverage` is a reporting heuristic for "which structure was the prescription meant
+  for". It is **not** a clinical acceptance criterion and must not be quoted as one.
+
+### The body convention for integral dose
+
+Integral dose depends on what "body" means, and OptiRad has two possible envelopes:
+
+* **`imported-external`** — an EXTERNAL contour from the patient's RTSTRUCT.
+* **`generated-body`** — the `BODY` that `BodyContourGenerator` auto-creates when the RTSTRUCT has
+  no EXTERNAL structure (`DicomImporter` calls it in that case). Its per-slice mask thresholds the
+  CT at −300 HU, **flood-fills exterior air in from the border, and then fills every remaining
+  enclosed non-body pixel** — i.e. lung air, airways and sinuses become part of the envelope.
+
+A cavity-filling envelope is not simply a superset of an imported contour: the same generator
+thresholds the CT at −300 HU and keeps only the largest connected component, so it also *drops*
+low-density tissue an imported EXTERNAL contour includes. The two effects largely cancel, and
+which one wins is patient-dependent. A controlled A/B — same patient, same dose, imported EXTERNAL
+vs generated BODY — measured:
+
+| case | imported (Gy·cm³) | generated (Gy·cm³) | Δ |
+|---|---|---|---|
+| Burdenko-001 | 43861.87 | 43835.64 | −0.06 % |
+| JOHN_DOE | 49193.95 | 49026.38 | −0.34 % |
+| 4D_LUNG_ANON41964 | 12006.12 | 12010.95 | +0.04 % |
+
+Two of three go **down**, so there is no direction to state: the honest conclusion is that integral
+dose is **not comparable across body conventions**, not that one convention is larger. Comparing a
+`generated-body` number against a vendor number measured on a real EXTERNAL contour is therefore
+not a physics discrepancy — it is a convention mismatch. For that reason:
+
+* `bodySource` tags the provenance on the structure row itself (CSV column `BodySource`), not only
+  in the aggregate block;
+* `PlanQualityIndices` refuses to aggregate (`valid == false`) when both conventions are present at
+  once, rather than silently picking one;
+* the Dose Statistics panel prints the tag next to the number and states that the two conventions
+  are not comparable.
+
+The distinction is detected through `Structure::isPreRasterized()`: `BodyContourGenerator` writes
+mask voxel indices directly and is the only production code that sets the flag, while RTSTRUCT
+contours are rasterised later and leave it false. The validation phantoms pre-rasterise their
+synthetic bodies too, and are correctly labelled `generated-body`.
+
+### Determinism
+
+The isodose counting pass is parallel over the dose grid, with **integer** accumulators combined
+serially after the parallel region. Integer addition is associative and commutative, so the counts
+— and every ratio derived from them — are bit-identical for any thread schedule and for a
+sequential (no-OpenMP) build. Integral dose is a plain sequential sum over the already-sorted
+samples, so its accumulation order is fixed by the sort, not by sampling order.
+`PlanQualityIndices.IsodoseCountsAreThreadScheduleIndependent` asserts the new fields with exact
+equality at 1 thread and at max threads.
+
+### Output surfaces
+
+| Surface | What it shows |
+|---|---|
+| `PlanAnalysis::print` | per-structure block, with `PaddickCI / R50 / GI / DSC` for targets and `Vol / Integral dose [bodySource]` for everything |
+| `PlanAnalysis::printPlanQualityIndices` | the course-level aggregate |
+| CLI `optimize` | prints both, after the per-structure table |
+| CLI `arcSeq` (DAO and `--from-rtplan`) | prints the aggregate after the arc table |
+| CLI `leafSeq` | prints the aggregate after the deliverable table |
+| CLI `info` | prints the aggregate for the deliverable dose if present, else the arc result |
+| `DoseStatsPanel` | table columns `Vol (cm3)`, `ID (Gy*cm3)`, `PaddickCI`, `R50`, `GI`, `DSC` (hidden by default, enabled from the table menu) plus a "Plan quality indices" block, which includes a **Target well covered** row; when the aggregate is unavailable the block shows the **specific** reason rather than a generic one |
+| `DoseStatsCsv.hpp` | the same columns **appended** after `Coverage(%)` so old column positions hold, plus a trailing `Note` on both files: per-structure it carries `indicesUnavailableReason`, at course level `PlanQualityIndices::note`. The course-level aggregate goes to a **sibling file** (`<stats file stem>_PlanQuality.csv`), one row per dose, with `Valid`, `TargetWellCovered` and `PrescriptionIsAssumed` columns — it is *not* appended to the per-structure table, whose fixed column count would make the whole file unparseable |
+
+The GUI's plan-quality columns are declared and filled from one shared list
+(`doseStatsQualityColumns()`), and `test_panel_layout.cpp` pins both the header strings and that
+each header carries its own field — the mapping is the part most likely to be silently mis-wired.
+
+### Definitions and citations
+
+Two of the definitions carry an *attribution* — the naming is conventional and uncontroversial —
+but **neither locator has been verified**, and they are marked as such wherever they appear:
+
+* Paddick CI — attributed to Paddick, *J Neurosurg* 93(Suppl 3):219–222 (2000). **Locator
+  unverified.**
+* DSC — attributed to Paddick & Lippitz, *J Neurosurg* 105(Suppl):194–201 (2006). **Locator
+  unverified.**
+
+R50 and the gradient index are stated in the header comments in our own words as the conventional
+definitions (RTOG SBRT normative language for R50; the 0.9…0.2 isodose sum for GI). They are
+deliberately **not** cited: no locator for them could be verified, and an unverifiable locator is
+worse than none. The same rule now applies to the two above — this codebase has been burned twice by
+fabricated references, so the doi strings are struck entirely and only the attribution is kept.
+
 ## Usage Example
 
 ```cpp

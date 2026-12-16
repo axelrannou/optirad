@@ -22,7 +22,8 @@ void DVHPanel::recompute() {
 
     // Primary dose (cached in GuiAppState)
     double rxDose = (m_state.plan && m_state.plan->getPrescribedDose() > 0)
-                    ? m_state.plan->getPrescribedDose() : 60.0;
+                    ? m_state.plan->getPrescribedDose()
+                    : PlanQualityIndices::kDefaultPrescriptionGy;
     m_stats = m_state.getOrComputeStats(selIdx, *m_state.patientData, rxDose);
     double maxDose = sel->dose->getMax();
     m_dvhMaxDose = static_cast<float>(maxDose);

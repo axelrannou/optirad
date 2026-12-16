@@ -35,20 +35,29 @@ DvhEndpointDelta makeDelta(const std::string& label, double reference, double ev
  * Target test matching `PlanAnalysis::computeStats` EXACTLY, because that is the code that decides
  * whether CI/HI get filled at all. Do NOT "clean this up" into `Structure::isTarget()`.
  *
- * The codebase has two different target predicates and they are NOT equivalent:
+ * This codebase has THREE different target predicates, not two, and they are not equivalent. Named
+ * by function rather than by line number on purpose: the line anchors here have drifted three times
+ * in one session, and a stale pointer in a comment whose whole job is "do not unify these" is worse
+ * than no pointer.
  *
- *  - EXACT-SET semantics (this one, and the two sites in PlanAnalysis.cpp:176-179 and :249-252):
- *      type contains "TARGET"  OR  name contains PTV/CTV/GTV
- *  - `Structure::isTarget()` (Structure.hpp:82-89), used by DoseStatsPanel.cpp:268 and
- *      StructureRenderer.cpp:890:
- *      type contains TARGET/PTV/CTV/GTV  OR  name contains PTV/CTV/GTV
+ *  - EXACT-SET (this one). `type contains "TARGET"` OR `name contains PTV/CTV/GTV`. Produced by the
+ *      local `isTarget` inside `PlanAnalysis::computeStats` (which gates CI/HI) and re-derived by
+ *      the identical local inside `PlanAnalysis::print`. Both are locals, not a shared helper, so
+ *      grep for `find("TARGET")` in PlanAnalysis.cpp to find them.
+ *  - `Structure::isTarget()` (Structure.hpp). `type contains TARGET/PTV/CTV/GTV` OR `name contains
+ *      PTV/CTV/GTV`. Callers: `OptimizationPanel.cpp`, `OptimizationLogging.cpp`,
+ *      `NormalTissueObjective.cpp`, `ObjectiveBuilder.cpp` — the OPTIMISATION side of the app.
+ *  - NAME-ONLY. `name contains PTV/CTV/GTV`, type never consulted. Defined as local lambdas in
+ *      `DoseStatsPanel.cpp` and `StructureRenderer.cpp` (colouring / diff-sign decisions). This is
+ *      the third predicate; it is NOT `Structure::isTarget()` and does not call it.
  *
- * The difference is the TYPE field: `Structure::isTarget()` also accepts type "PTV"/"CTV"/"GTV",
- * the exact-set one accepts only type "TARGET". A structure with type "PTV" and a name like
- * "Target A" is a target to the renderer and NOT to PlanAnalysis - so PlanAnalysis leaves its
- * homogeneityIndex at 0. If this predicate adopted `Structure::isTarget()` semantics,
- * `computeDvhDeltas` would emit CI/HI delta rows for a structure whose indices were never computed,
- * reporting a spurious 0 -> 0 "index" rather than failing.
+ * The difference that matters here is the TYPE field: `Structure::isTarget()` also accepts type
+ * "PTV"/"CTV"/"GTV", the exact-set one accepts only type "TARGET", and the name-only one ignores
+ * type entirely. A structure with type "PTV" and a name like "Target A" is a target to the renderer
+ * and NOT to PlanAnalysis - so PlanAnalysis leaves its homogeneityIndex at 0. If this predicate
+ * adopted `Structure::isTarget()` semantics, `computeDvhDeltas` would emit CI/HI delta rows for a
+ * structure whose indices were never computed, reporting a spurious 0 -> 0 "index" rather than
+ * failing.
  *
  * This one must keep matching the PRODUCER. Unifying the predicates is a separate, already-declined
  * item; if it is ever done, the producer has to move with it.

@@ -208,7 +208,8 @@ struct GuiAppState {
 
     /// Analyse every loaded dose on the same CT samples in their common grid coverage.
     const std::vector<StructureDoseStats>& getOrComputeStats(
-            int entryIdx, const PatientData& patient, double prescribedDose = 60.0) {
+            int entryIdx, const PatientData& patient,
+            double prescribedDose = PlanQualityIndices::kDefaultPrescriptionGy) {
         static const std::vector<StructureDoseStats> empty;
         auto* entry = doseStore.getEntry(entryIdx);
         if (!entry || !entry->dose || !entry->grid) return empty;

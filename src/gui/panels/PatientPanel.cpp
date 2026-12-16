@@ -679,21 +679,43 @@ void PatientPanel::exportAllStatsCSV() {
 
     const std::string filename =
         (fs::path(outDir) / ("DoseStats_" + sanitizeFilename(patientID) + "_All.csv")).string();
+
+    // The course-level aggregates go to a sibling file, one row per dose: the per-structure table
+    // below has a fixed column count, and key/value rows appended to it would make the whole
+    // export unparseable.
+    const std::string qualityFilename = planQualityCsvPath(filename);
+
+    // The sibling is opened and verified FIRST. The per-structure file is the artifact a previous
+    // successful export already produced, and `std::ofstream`'s constructor truncates it, so
+    // opening it before the sibling was known to be writable destroyed the good export and then
+    // bailed out on the failed sibling — leaving an empty, header-less CSV where a usable one was.
+    // With this order a failed sibling leaves the per-structure export exactly as it was.
+    std::ofstream qf(qualityFilename);
+    if (!qf) {
+        Logger::error("DoseStats CSV export: cannot open plan-quality file for writing: "
+                      + qualityFilename);
+        return;
+    }
     std::ofstream f(filename);
     if (!f) {
         Logger::error("DoseStats CSV export: cannot open file for writing: " + filename);
         return;
     }
 
-    double rxDose = (m_state.plan && m_state.plan->getPrescribedDose() > 0)
-                    ? m_state.plan->getPrescribedDose() : 60.0;
+    const bool rxAssumed =
+        !(m_state.plan && m_state.plan->getPrescribedDose() > 0);
+    double rxDose = rxAssumed ? PlanQualityIndices::kDefaultPrescriptionGy
+                              : m_state.plan->getPrescribedDose();
 
+    writePlanQualityCsvHeader(qf);
     writeDoseStatsCsvHeader(f);
     for (int i = 0; i < dm.count(); ++i) {
         const auto* entry = dm.getEntry(i);
         if (!entry || !entry->dose || !entry->grid) continue;
         const auto& stats = m_state.getOrComputeStats(i, *m_state.patientData, rxDose);
         writeDoseStatsCsvRows(f, entry->name, stats);
+        writePlanQualityCsvRow(qf, entry->name,
+                               PlanAnalysis::computePlanQualityIndices(stats, rxDose, rxAssumed));
     }
 
     Logger::info("DoseStats CSV export: written to " + filename);

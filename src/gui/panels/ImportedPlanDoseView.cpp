@@ -334,8 +334,9 @@ bool ImportedPlanDoseView::installScaledFromInstalledResult(const ImportedPlan& 
     for (size_t i = 0; i < scaled->dose->size(); ++i) scaled->dose->data()[i] *= f;
     if (m_state.patientData)
         scaled->stats = PlanAnalysis::computeStats(*scaled->dose, *m_state.patientData, *srcGrid,
-                                                   m_state.importedPlan ? m_state.importedPlan->getPrescribedDose()
-                                                                        : 60.0);
+                                                   m_state.importedPlan
+                                                       ? m_state.importedPlan->getPrescribedDose()
+                                                       : PlanQualityIndices::kDefaultPrescriptionGy);
 
     char scaledName[160];
     snprintf(scaledName, sizeof(scaledName), "%s scaled x%.4f", base.c_str(), f);

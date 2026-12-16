@@ -60,6 +60,14 @@ target_include_directories(test_plan_analysis PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_plan_analysis PRIVATE optirad_workflow GTest::gtest_main)
 add_test(NAME PlanAnalysisTest COMMAND test_plan_analysis)
 
+add_executable(test_plan_quality core/test_plan_quality.cpp)
+target_include_directories(test_plan_quality PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_plan_quality PRIVATE optirad_workflow GTest::gtest_main)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(test_plan_quality PRIVATE OpenMP::OpenMP_CXX)
+endif()
+add_test(NAME PlanQualityIndicesTest COMMAND test_plan_quality)
+
 add_executable(test_imported_plan_converter core/test_imported_plan_converter.cpp)
 target_link_libraries(test_imported_plan_converter PRIVATE optirad_workflow GTest::gtest_main)
 add_test(NAME ImportedPlanConverterTest COMMAND test_imported_plan_converter)
@@ -443,6 +451,9 @@ add_test(NAME VmatTest COMMAND test_vmat)
 if(TARGET optirad_gui)
     add_executable(test_panel_layout gui/test_panel_layout.cpp)
     target_link_libraries(test_panel_layout PRIVATE optirad_gui GTest::gtest_main)
+    # The font-coverage guard scans the GUI sources, so it needs to know where they are.
+    target_compile_definitions(test_panel_layout PRIVATE
+        OPTIRAD_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
     add_test(NAME PanelLayoutTest COMMAND test_panel_layout)
 
     add_executable(test_delivery_playback gui/test_delivery_playback.cpp)
