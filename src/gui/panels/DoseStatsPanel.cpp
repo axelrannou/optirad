@@ -180,8 +180,7 @@ void DoseStatsPanel::renderPlanQuality() {
         // "needs one target with indices" sends the reader looking for a missing structure.
         ImGui::TextDisabled("Unavailable: %s",
                             m_quality.note.empty()
-                                ? "needs one target with indices and exactly one body convention "
-                                  "(imported EXTERNAL or generated BODY, not both)"
+                                ? PlanQualityIndices::kGenericUnavailableNote
                                 : m_quality.note.c_str());
         return;
     }

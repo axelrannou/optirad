@@ -117,13 +117,11 @@ __global__ void traceDepths(TraceGrid grid, Point source, const Point* targets, 
     // the current crossing of each axis (still the division form, so the first crossing stays exact) and
     // every step advances the selected one by stepAlpha = spacing / |direction|. The exhausted axes
     // carry +inf, which the min below can never select, replacing the per-step index-range test.
-    // The recurrence accumulates rounding the division form does not. Measured over the Burdenko-001
-    // arc (86.7 M rays of a real CT grid, walks up to ~1230 steps): 0.51 % of depths stay bitwise
-    // identical, max relative deviation 5.6e-10, RMS 7.4e-13. VoxelRecord::d is a float, whose ULP at
-    // these depths is ~6e-8 relative: the deviation is ~100x finer than that at the worst ray and
-    // ~1e5x finer at the RMS. So it takes a near-tie to matter, and only 0.0003 % of rays (255 of
-    // 86.7 M) do flip the record rounding by 1 ULP; the delivered dose grid is 99.9995 % bitwise
-    // unchanged. See docs/dose.md for the dose and gamma consequences.
+    // The recurrence accumulates rounding the division form does not, so the radiological depths are
+    // NOT bitwise identical to the division form. The deviation stays far below the float resolution
+    // of VoxelRecord::d (whose ULP is ~1e-7 relative at these depths), so only a near-tie can flip
+    // the stored rounding; the measured deviation, the fraction of depths that stay identical and the
+    // dose-grid consequences are in docs/dose.md under "Matrix-free fluence dose".
     double nextAlpha[3], stepAlpha[3];
     for (int axis = 0; axis < 3; ++axis) {
         nextAlpha[axis] = CUDART_INF;

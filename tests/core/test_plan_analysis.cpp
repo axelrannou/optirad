@@ -236,8 +236,9 @@ namespace {
 
 /// A deliberately strict, quote-aware CSV reader: it splits on commas outside double quotes and
 /// refuses the file if any row's field count differs from the header's. That refusal is exactly
-/// what `pandas.read_csv` does ("Expected 30 fields, saw 2"), so a file that parses here parses
-/// there — the check the export needs is uniform width, not just "the numbers are in there".
+/// what `pandas.read_csv` does (for the current per-structure header width: "Expected 32 fields,
+/// saw 2"), so a file that parses here parses there — the check the export needs is uniform width,
+/// not just "the numbers are in there".
 struct CsvTable {
     std::vector<std::string> header;
     std::vector<std::vector<std::string>> rows;

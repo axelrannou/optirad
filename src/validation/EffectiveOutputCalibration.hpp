@@ -56,12 +56,13 @@ public:
         size_t minVoxels = 16;
 
         /// Fit-quality gate. A well-determined output calibration is a *constant* ratio, so the
-        /// spread of the surviving ratios is small: on a matched plan/vendor pair the MAD is at the
-        /// 0.5 % level. When the two dose cubes are structurally different (a partial or boost
+        /// spread of the surviving ratios is small. When the two dose cubes are structurally
+        /// different (a partial or boost
         /// RTDOSE grid, a different plan, a wrong machine model), the median still returns a number
         /// - but it averages over a distribution that has no single scale, and applying it makes the
         /// agreement worse rather than better. These thresholds flag that case: the estimate is
-        /// reported, marked poor, and must not be presented as trustworthy.
+        /// reported, marked poor, and must not be presented as trustworthy. The typical spread on a
+        /// matched pair is in docs/gui.md.
         double maxMadFraction = 0.025;  ///< poor when MAD > 2.5 % of the factor
         double maxIqrFraction = 0.05;   ///< poor when IQR > 5 % of the factor
     };
@@ -134,34 +135,32 @@ public:
      * prescription.
      *
      * A whole-course PLAN summation always contains the prescription: the prescription is the dose
-     * level the target is meant to receive and the plan's hot spot sits at or above it. The
-     * Burdenko cohort's empirical floor is 0.968x (Burdenko-019: RTDOSE max 65.47 Gy against a
-     * 67.65 Gy prescription; the other clean patients ran 62.4-69.1 Gy against 60-66 Gy Rx, at or
-     * above their own Rx). A grid whose maximum is far below the
-     * prescription is therefore not the plan's whole-course dose at all - it is a partial or
-     * boost-only grid (Burdenko-029: RTDOSE max 10.53 Gy against a 64 Gy prescription, 0.16x).
+     * level the target is meant to receive and the plan's hot spot sits at or above it. A grid whose
+     * maximum is far below the prescription is therefore not the plan's whole-course dose at all -
+     * it is a partial or boost-only grid.
      *
      * This cannot be caught by the estimator's MAD/IQR fit-quality gate, and that is the point of
      * checking it here: a partial grid can be internally *consistent* - a uniform scale over the
-     * region it covers - so its ratio distribution is tight and the fit comes back green (029
-     * returned factor 1.4874 with MAD 2.35 %, under the 2.5 % threshold) while being the wrong
-     * reference entirely. The refusal is also the right verdict rather than a poorFit flag: the
-     * reference itself is untrustworthy, and no rescaling of the recomputation against a
-     * different dose makes physical sense.
+     * region it covers - so its ratio distribution is tight, the fit comes back green, and the
+     * result is still the wrong reference entirely. The refusal is also the right verdict rather
+     * than a poorFit flag: the reference itself is untrustworthy, and no rescaling of the
+     * recomputation against a different dose makes physical sense.
      *
      * The check is one-sided (too LOW only): multi-course and boost plans legitimately carry an
      * RTDOSE maximum above the prescription. When the plan carries no prescription (ImportedPlan::
      * prescribedDose <= 0, e.g. an RTPLAN without a target dose reference), the check is skipped -
      * there is nothing to compare against, and the estimator needs the plan's own dose scale
      * downstream anyway.
+     *
+     * The cohort evidence that sets the threshold (which patients sit above and below it) is in
+     * docs/gui.md, not here.
      */
     static Integrity checkPrescriptionSanity(const DoseMatrix& vendorDose, const ImportedPlan& plan);
 
     /// The refusal threshold of checkPrescriptionSanity(): vendor max below this fraction of the
-    /// prescription is refused. 0.9 leaves a ~7 % margin under the cohort's empirical floor of
-    /// 0.968x (Burdenko-019) while still catching the observed partial grids (029 at 0.16x, 030 at
-    /// 0.547x); the nearest refusal sits far below the threshold, so the gap between the two
-    /// populations is wide.
+    /// prescription is refused. It sits under the observed floor for whole-course grids and above
+    /// the observed partial grids, so the two populations are separated with margin; the cohort
+    /// figures behind that placement are in docs/gui.md.
     static constexpr double kMinVendorMaxToPrescription = 0.9;
 
     /// Human-readable summary of the selection rule, for the run log and the UI.

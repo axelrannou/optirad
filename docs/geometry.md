@@ -304,8 +304,14 @@ back to the same sequential loop when OpenMP is unavailable. The grid costs one 
 voxel of the index space (51 MB for a 512x512x198 CT) in place of the red-black tree the
 previous version kept for the patient surface.
 
-**Measured cost of the rewrite** (TITAN RTX host, 8 cores, Release build, output voxel set
-byte-identical before and after in every case):
+**Cost of the rewrite** (TITAN RTX host, 8 cores, Release build, output voxel set
+byte-identical before and after in every case) — *attributed, not reproducible in-repo*. Neither
+column can be re-derived from the tree: the "before" implementation no longer exists, and nothing in
+`src/` or `apps/` times the `dilateVoxels` call or the plan-prep run, so there is no command that
+prints the "after" figures either. What *is* reproducible in-repo is the output-set identity itself —
+`SlabPhantom`/`test_dilation_ops` pin the dilated voxel set, and running the CLI on Burdenko-001
+reproduces the result-voxel counts quoted in the table. Treat the seconds as history, not as a
+regression target.
 
 | What was timed | Before | After | Speedup |
 |---|---|---|---|

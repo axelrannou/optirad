@@ -288,10 +288,11 @@ std::vector<size_t> BodyContourGenerator::collectSliceVoxelIndices(const std::ve
         for (size_t row = 0; row < nRows; ++row) {
             size_t maskIdx = row + col * nRows;
             if (mask[maskIdx]) {
-                // The mask uses Volume layout (transposed from DICOM row-major).
-                // Volume::at(row, col) = DICOM(DICOM_row=col, DICOM_col=row)
-                // Flat index must use DICOM order: i + j * nRows where i=DICOM_row, j=DICOM_col
-                // Therefore: voxelIdx = col + row * nRows + slice * nRows * nCols
+                // createSliceMask read the cell (row, col) at row + col * nRows, i.e. Volume::at's
+                // first-component-fastest order applied to a buffer DICOM stored row-major. Emitting
+                // col + row * nRows swaps the pair back onto the same Volume::at index the contour
+                // rasteriser uses. The two swaps cancel only when nRows == nCols; see the
+                // collectSliceVoxelIndices declaration for why neither order may be "simplified".
                 size_t voxelIdx = col + row * nRows + sliceIdx * sliceStride;
                 indices.push_back(voxelIdx);
             }

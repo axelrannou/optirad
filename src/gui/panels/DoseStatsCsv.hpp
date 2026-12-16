@@ -84,11 +84,12 @@ inline void writeDoseStatsCsvRows(std::ofstream& f, const std::string& doseName,
 
 /// Header of the SIBLING course-level file.
 ///
-/// The aggregate deliberately does NOT live in the per-structure CSV. That file's header declares
-/// a fixed number of columns, and appending `key,value` rows (or `#` comment lines) to it makes
-/// the whole export unparseable — a strict reader fails with "Expected 30 fields, saw 2" and the
-/// per-structure table, which is what downstream consumers actually load, is lost with it. One row
-/// per dose here, with the same width whether or not the aggregate is valid.
+/// The aggregate deliberately does NOT live in the per-structure CSV. Every row of that file has
+/// the width of `writeDoseStatsCsvHeader`, and appending `key,value` rows (or `#` comment lines)
+/// to it makes the whole export unparseable — a strict reader fails with
+/// "Expected 32 fields, saw 2" and the per-structure table, which is what downstream consumers
+/// actually load, is lost with it. One row per dose here, with the same width whether or not the
+/// aggregate is valid.
 ///
 /// `Valid` is 0 when no target/body pair could be selected; every measurement field is then EMPTY
 /// rather than 0, so a reader cannot mistake "not computed" for "measured zero". `Note` carries the
@@ -124,8 +125,7 @@ inline void writePlanQualityCsvRow(std::ofstream& f, const std::string& doseName
         // structure instead of a grid too coarse for the target. The generic wording is only a
         // last resort for a note that was never set.
         f << ',' << csvQuote(q.note.empty()
-              ? std::string("unavailable: needs one target with indices and exactly one body "
-                            "convention (imported EXTERNAL or generated BODY, not both)")
+              ? std::string("unavailable: ") + PlanQualityIndices::kGenericUnavailableNote
               : q.note) << '\n';
         return;
     }

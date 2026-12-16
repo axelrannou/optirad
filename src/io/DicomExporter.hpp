@@ -18,8 +18,8 @@ namespace optirad {
 ///   - Encodes each aperture segment as a pair of control points (step-and-shoot).
 ///   - Stores MLC leaf positions in bankA/bankB order matching the DICOM MLCX convention.
 ///
-/// Requires DCMTK at build time (OPTIRAD_HAS_DCMTK). Falls back to a no-op stub
-/// that logs an error when DCMTK is not available.
+/// Requires DCMTK at build time (OPTIRAD_HAS_DCMTK). Falls back to a stub
+/// that logs an error and returns false when DCMTK is not available.
 class DicomExporter : public IDataExporter {
 public:
     DicomExporter() = default;

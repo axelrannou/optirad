@@ -519,7 +519,10 @@ decoded dose buffer:
 * **Voxels sitting exactly on a moved level: 0, in every one of the 37 patients** (0 across 264 M
   dose voxels). **ΔV_RI = 0 at all nine levels for all 37.** The closest any voxel comes to a moved
   level is 1.20e-11 Gy (4D_LUNG_ANON41964, rx 48) and 2.99e-4 Gy (Burdenko-022, rx 61.8) — at least
-  10³ ulps away everywhere.
+  10³ ulps away everywhere. *Attributed, not reproducible by a single in-repo command*: regenerate by
+  importing each of the 37 (the `pydicom` script further down this section identifies the population)
+  and, for each of the nine levels, counting voxels whose decoded dose lies between the two threshold
+  doubles and comparing the resulting `V_RI`.
 
 So the honest statement is: **the fix changes no reported index on any plan on disk.** It removes a
 one-ulp misclassification that fires only when a shell lands exactly on a level — which vendor data
@@ -557,9 +560,9 @@ print(sum(rx*k/10.0!=float(F(rx*k,10)) for rx in r for k in L), \
 ```
 
 `float(Fraction(rx*k,10))` is correctly rounded by the language, so the reference is the exact
-decimal level and the comparison is not itself a float artefact. Earlier text in this file, in
-`PlanAnalysis.cpp` and in `test_plan_quality.cpp` quoted "50 of the 819" and "48 of 819"; **no
-definition of the comparison yields 50 or 48** and those figures have been struck.
+decimal level and the comparison is not itself a float artefact. The mismatch count depends on the
+exact form of the comparison — `rx*k/10.0`, `k/10.0*rx` and `rx/10.0*k` are three different
+expressions and give three different answers — so quote the expression alongside the number.
 
 Residual, against a **named** reference (the two readings differ, so "within one ulp" without one is
 meaningless). Over a deterministic lattice of 40 000 prescriptions in 0.5…100 Gy × the nine levels
@@ -608,8 +611,13 @@ because it consumes the same producer.
   The two functions are deliberately **separate**, not one sped up: `PencilBeamEngine` consumes
   `Grid::resampleMaskNearestToGrid`, and any change to its output would move the target footprint
   and with it the canonical dose anchors. The reporting path cannot touch that map, so it gets a
-  second implementation of it. On Burdenko-001 (CT 512×512×198 @ 0.7461²×1.25 mm, imported RTDOSE
-  356×207×186 @ 1×1×1.25 mm = 13.7 M dose voxels) the target-driven scan costs ~307 ms per target
+  second implementation of it. The millisecond figures in this paragraph are *attributed, not
+  reproducible by a single in-repo command* — neither `resampleTargetMaskOntoDoseGrid` nor
+  `Grid::resampleMaskNearestToGrid` is instrumented, and the `OPTIRAD_LOG_RESCALE_FALLBACK` line
+  described below reports the decline *reason*, not a duration; regenerate with an external
+  profiler over the two maps on that plan. On Burdenko-001 (CT 512×512×198 @ 0.7461²×1.25 mm,
+  imported RTDOSE 356×207×186 @ 1×1×1.25 mm = 13.7 M dose voxels) the target-driven scan costs
+  ~307 ms per target
   regardless of mask size — 30 k voxels and 1.57 M voxels take the same time, because the cost is
   the scan — while the source-driven one takes 0.95 ms for `GTV_FLAIR` and 44.8 ms for `Brain-PTV`
   (6.8×–325× per target, 1229 ms → 61 ms over the four targets), and replaces a transient
@@ -640,16 +648,14 @@ because it consumes the same producer.
   rather than `Logger::debug` because **`Logger::debug` is inert in every build configuration in this
   tree, not just Release**: it is gated on `DEBUG`, and `DEBUG` is defined by no `CMakeLists.txt`, no
   `.cmake`, and 0 times in `build/compile_commands.json` — `-DCMAKE_BUILD_TYPE=Debug` adds `-g` but
-  never `-DDEBUG`. (That applies to all 15 pre-existing `Logger::debug` call sites in `src/` as well;
-  their behaviour is unchanged here and is not implied to be observable.) Earlier text in this file
-  said the declines were "logged at `debug` level" and observable "only by timing" a Release binary —
-  that was wrong in both directions: the log could never appear, and the fallback is now genuinely
-  observable without timing anything.
+  never `-DDEBUG`. (That applies to all `Logger::debug` call sites in `src/` as well.)
 
   The guard runs **before** the mask's bounding box is
   folded, because the fold itself costs ~50 ms on a 4.8 M-voxel mask and a declined case used to pay
   it and then do the scan anyway — 367 ms against the reference's 304 ms, i.e. slower than not
-  having the fast path at all.
+  having the fast path at all. (Those three figures are *attributed, not reproducible by a single
+  in-repo command* — the fold is not instrumented; regenerate with an external profiler over a
+  declined case.)
 
   The guard estimates the emission as `mask * prod_a max(1, |ctSp[a]/doseSp[a]|)` and declines when
   that exceeds the dose grid's voxel count. The `max(1, .)` floor is the point: the previous bound
@@ -667,8 +673,8 @@ because it consumes the same producer.
   RT Structure Set instance found by `SOPClassUID`. That gives **267 rows over 76 directories**, with
   old-bound declines **52**, new-bound declines **1**, and a decline band of **19**. The subset that
   actually has an RTDOSE is smaller: **37 directories, 159 target rows, 19 old-bound declines, band
-  13**. Earlier text here said "267 target rows across every patient with an RTDOSE", which paired the
-  all-directories count with the RTDOSE-only label — the numbers were right, the scope label was not.
+  13**. The all-directories figures and the RTDOSE-only figures are different populations — quote the
+  scope with the number.
   Regenerate the row counts with (run from the repo root; `pydicom` is already a dependency of the
   validation scripts, not of OptiRad itself):
 
@@ -730,7 +736,10 @@ because it consumes the same producer.
   counts (52 / 1 / 19 and 19 / 1 / 13) additionally need each row's CT and dose grid spacing and mask
   size, i.e. a full import; they are the output of the guard sweep over the same 267 / 159 populations.
   Re-measured on the
-  four cases the guard used to decline: CT 0.75->dose 1.25 mm (2.10 M mask) 69 ms vs the reference's
+  four cases the guard used to decline — *attributed, not reproducible by a single in-repo command*
+  (regenerate by timing `resampleTargetMaskOntoDoseGrid` against
+  `Grid::resampleMaskNearestToGrid` on those spacing pairs):
+  CT 0.75->dose 1.25 mm (2.10 M mask) 69 ms vs the reference's
   505 ms; CT 2->dose 1 mm (250 k) 13.8 vs 91.4; CT = dose 1 mm (901 k) 27.3 vs 42.2; and the one
   case where declining is correct, CT 0.6->dose 2.5 mm (3.78 M mask), 50.2 vs 49.6 ms — the guard
   still declines it, and the two are now within noise instead of the fast path costing 108 ms.
@@ -739,7 +748,8 @@ because it consumes the same producer.
   **The "never slower" guarantee is bounded, and the bound is stated.** At emission factor 1 the fast
   path costs O(mask) *plus* a dose-grid-sized bitmap, so it loses once **mask/doseN exceeds roughly
   0.6**: measured fast-vs-reference ratios of 0.88 at 0.70, 0.69 at 0.90 and 0.62 at 1.00, and a
-  42-combination sweep whose worst ref/fast is 0.876 with 6 of 42 below 0.98. The concrete case is
+  42-combination sweep whose worst ref/fast is 0.876 with 6 of 42 below 0.98 (*attributed, not
+  reproducible by a single in-repo command* — regenerate by timing both maps over a spacing sweep). The concrete case is
   CT = dose at 1 mm with a 901 k mask: **27.6 ms fast against 23.2 ms reference**, stable over 7 reps.
   So the correct claim is *"never slower for masks below ~60 % of the dose grid"*, not *"never
   slower"*. It is **not reachable on this cohort** — the largest mask/doseN among non-declined target
@@ -754,7 +764,7 @@ because it consumes the same producer.
 * **Flat-index conventions differ in this codebase and both are in play here.** The CT/electron-
   density *volume data* is stored DICOM row-major (second component fastest, `docs/dose.md`), while
   **structure masks and dose data are first-component-fastest** (`idx = i + j·nx + k·nx·ny`;
-  `Structure.cpp:199`, `DoseMatrix.cpp:19`, decoded the same way in the sampling loop and in both
+  `Structure::rasterizeContourOnSlice`, `DoseMatrix::at`, decoded the same way in the sampling loop and in both
   resamplers). The CI family uses the latter on both sides. The two coincide only
   for isotropic spacing with a permutation-symmetric target, so an implementation that mixed them
   would look right on most fixtures.
@@ -811,7 +821,9 @@ selection rule is part of the reported number:
   `conformityIndex >= PlanQualityIndices::kMinTargetCoverage` (0.9). The gate is load-bearing. On
   Burdenko-001 the largest "target" is `Brain-PTV` at 1092 cm³ — a whole-brain ROI named like a
   target that the focal 63 Gy prescription covers over only 0.87 % of its volume (measured
-  0.8721 %; a 2.6 % figure would need rx ~57.5 Gy, and sweeping the dose resolution from 1 to 5 mm
+  0.8721 % — *attributed, not reproducible by a single in-repo command*: regenerate by loading
+  Burdenko-001, computing the delivered dose and reading `CI` on the `Brain-PTV` row;
+  a 2.6 % figure would need rx ~57.5 Gy, and sweeping the dose resolution from 1 to 5 mm
   gives 0.67-0.85 %, so 2.6 % is not reproducible on this data). Without the gate
   the aggregate would report *that* structure's indices and look authoritative. The gate is
   deliberately on `conformityIndex` (a CT-sampled coverage ratio) and not on any dose-lattice
@@ -852,7 +864,9 @@ A cavity-filling envelope is not simply a superset of an imported contour: the s
 thresholds the CT at −300 HU and keeps only the largest connected component, so it also *drops*
 low-density tissue an imported EXTERNAL contour includes. The two effects largely cancel, and
 which one wins is patient-dependent. A controlled A/B — same patient, same dose, imported EXTERNAL
-vs generated BODY — measured:
+vs generated BODY — measured (*attributed, not reproducible by a single in-repo command*: regenerate
+by loading each patient twice, once with its imported EXTERNAL and once with the generated BODY, and
+reading the integral dose from the Dose Statistics panel or the `ID(Gy*cm3)` CSV column):
 
 | case | imported (Gy·cm³) | generated (Gy·cm³) | Δ |
 |---|---|---|---|

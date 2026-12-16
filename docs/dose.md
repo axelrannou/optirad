@@ -239,11 +239,13 @@ The `traceDepths` kernel walks the CT grid with an **incremental** DDA: each axi
 `(plane - source) / direction` — three double divisions — at every one of the ~200-1200 steps a
 clinical ray takes. Only the *advance* is incremental; the first crossing of each axis is still the
 division form, so the entry point stays exact and drift is confined to the recurrence. The CPU
-`SiddonRayTracer` reference is *not* incremental in this sense: it collects every crossing with the
-division form (its `step = sp / |d|` at `SiddonRayTracer.cpp:74` is computed and never used), so the
+`SiddonRayTracer` reference is *not* incremental in this sense: `SiddonRayTracer::trace` collects
+every crossing with the division form and keeps no per-axis advance, so the
 kernel and the reference now agree by accuracy rather than by construction — which is exactly why
 `ForwardAndAdjointMatchCpuWithAsymmetricKernels` is the test that would notice a bad recurrence.
-Measured on the TITAN RTX over a full Burdenko-001 delivered-dose run: 316.6 s -> 211.6 s of
+Measured on the TITAN RTX over a full Burdenko-001 delivered-dose run — *attributed, not reproducible
+by a single in-repo command* (the kernel figure needs a CUDA profiler over the run): 316.6 s ->
+211.6 s of
 `traceDepths` kernel time (**1.50x**), end-to-end 193.2 s -> 142.1 s (**1.36x**). Those totals are
 from the A/B harness, which traces the arc twice per run to prove run-to-run determinism: **392
 launches carrying 1.232 G rays**. The production workflow traces once per control point, so it is
@@ -313,7 +315,9 @@ is now fixed by construction:
   the region (throwing out of an OpenMP region would abort). The cost is host memory: each in-flight
   beam holds its permuted copy (~72 MiB per 3.1 M records) plus the counting-sort histogram and
   cursor, which are sized by the voxel grid (~110 MiB each on the 28.9 M-voxel clinical grid) —
-  ~300 MiB per thread. Measured peak RSS on Burdenko-001 at matched 8 threads: 17.70 GiB (serial
+  ~300 MiB per thread. Measured peak RSS on Burdenko-001 at matched 8 threads — *attributed, not
+  reproducible by a single in-repo command* (regenerate by running the CLI on that plan and sampling
+  `VmHWM` from `/proc/<pid>/status`): 17.70 GiB (serial
   build) vs 18.66 GiB (parallel), +0.96 GiB; at 1 thread both builds peak at 15.62 GiB, and the
   parallel build alone rises to 18.66 GiB (+3.04 GiB) as the region's working set and the per-thread
   arenas appear. Lower `DoseCalcOptions::numThreads` if a host cannot carry it.
@@ -337,7 +341,9 @@ is now fixed by construction:
 This changes consumption only: the records, `recordHash()`, the kernel math and `--fmad=false` are
 untouched. Where the old order summed the same terms, results are bitwise identical (measured: the
 JOHN_DOE 4-field dose dump matched to the bit); where the transpose re-groups terms, the difference
-is last-bit only (~1e-13 relative on the fluence-image adjoint). Measured on the TITAN RTX: the
+is last-bit only (~1e-13 relative on the fluence-image adjoint). Measured on the TITAN RTX —
+*attributed, not reproducible by a single in-repo command* (regenerate by timing the adjoint phase of
+`optimize` / `arcSeq --dao-iter` on those plans): the
 4-field IMRT optimize loop is at parity; the deterministic transpose costs ~5 % on the IMRT adjoint
 phase and ~6 % on a 36-beam arc stage's adjoint phase (gather cost unchanged), which shows up as
 ~+8-10 % on a full DAO run — the price of reproducibility on the primary GPU path.
@@ -350,7 +356,8 @@ phase and ~6 % on a 36-beam arc stage's adjoint phase (gather cost unchanged), w
 record build. CUDA's default `cudaDeviceScheduleAuto` resolves to *spin* whenever the number of
 contexts does not exceed the logical CPU count, so on an 8-core host those waits busy-polled the
 GPU: a Burdenko-001 delivered-dose run measured **662 % CPU (user time 957 s against 150 s of
-wall)** while the device was the bottleneck, which starves the serial phases of the same run and is
+wall)** while the device was the bottleneck (*attributed*; the same run is quantified under
+"Measured" further down this section, which carries the regeneration route), which starves the serial phases of the same run and is
 why the GUI pegs every core during "Compute dose from RTPLAN leaves".
 
 `configureCudaDeviceScheduling()` (`dose/CudaDeviceScheduling.hpp`) switches the device to
@@ -409,36 +416,31 @@ failing later with a CUDA error at the first dose calculation. Dose calculation 
 driver, so nothing that worked before stops working; only the failure moves earlier and becomes a
 loader message.
 
-**Measured** (TITAN RTX, Burdenko-001 delivered dose, 196 beams / 28.9 M voxels, identical
+**Measured** — attributed, not reproducible by a single in-repo command (it needs the TITAN RTX and
+the Burdenko-001 delivered dose; regenerate by running the CLI on that plan while sampling process
+CPU and `time`): TITAN RTX, Burdenko-001 delivered dose, 196 beams / 28.9 M voxels, identical
 `--gpu-memory-mb 20000` on both sides, 3 interleaved repetitions of a binary that mirrors
-`computeDomainCoveredFinalDose`): CPU **662-666 % -> 133-134 %**, user time **957-960 s ->
-161-162 s**, system time unchanged (~40 s), wall time **150.0 s -> 150.1 s** (2:30.42/2:29.79/2:29.94
-vs 2:30.25/2:30.04/2:30.02) — the wake latency of blocking sync is invisible here because the waits
-are long (per-beam traces), not short. Sampled instantaneously over the run, the process spends 90 %
-of its wall time under 200 % CPU after the change versus 11 % before; the peaks (~780 %) are the
-CPU-bound record-assembly phases, which are identical on both sides. `recordHash()`
-(`9658b52f93723204`) and the dose-grid bits are unchanged, as they must be — a scheduling mode
-selects how a thread waits, not what the device computes — verified bitwise identical on this
-configuration at 1/4/8 build threads and across repeated runs. Asserted by
-`test_cuda_device_scheduling` (`CudaDeviceScheduling.*`), which checks the flag through
-`cudaGetDeviceFlags`, proves the apply leaves the primary context uncreated, and guards the wiring in
-both `main()`s and all three funnels; `test_cuda_device_scheduling_flags` (registered twice, with a
-pre-existing `YIELD` and `SPIN`) pins the schedule-field masking.
+`computeDomainCoveredFinalDose`: CPU **662-666 % -> 133-134 %**, user time
+**957-960 s -> 161-162 s**, system time unchanged (~40 s), wall time **150.0 s -> 150.1 s**
+(2:30.42/2:29.79/2:29.94 vs 2:30.25/2:30.04/2:30.02) — the wake latency of blocking sync is invisible
+here because the waits are long (per-beam traces), not short. Sampled instantaneously over the run,
+the process spends 90 % of its wall time under 200 % CPU after the change versus 11 % before; the
+peaks (~780 %) are the CPU-bound record-assembly phases, which are identical on both sides.
+`recordHash()` (`9658b52f93723204`) and the dose-grid bits are unchanged, as they must be — a
+scheduling mode selects how a thread waits, not what the device computes — verified bitwise identical
+on this configuration at 1/4/8 build threads and across repeated runs. That hash is one of the
+attributed Burdenko cross-checks labelled as such under "Regression anchors and how a dose sum is
+quoted"; the in-repo gate a change like this clears is the phantom PDD suite named there.
 
-**Measured** (TITAN RTX, Burdenko-001 delivered dose, 196 beams / 28.9 M voxels, identical
-`--gpu-memory-mb 20000` on both sides, 3 interleaved repetitions of a binary that mirrors
-`computeDomainCoveredFinalDose`): CPU **662-666 % -> 133-134 %**, user time **957-960 s ->
-161-162 s**, system time unchanged (~40 s), wall time **150.0 s -> 150.1 s** (2:30.42/2:29.79/2:29.94
-vs 2:30.25/2:30.04/2:30.02) — the wake latency of blocking sync is invisible here because the waits
-are long (per-beam traces), not short. Sampled instantaneously over the run, the process spends 90 %
-of its wall time under 200 % CPU after the change versus 11 % before; the peaks (~780 %) are the
-CPU-bound record-assembly phases, which are identical on both sides. `recordHash()`
-(`9658b52f93723204`) and the dose-grid bits are unchanged, as they must be — a scheduling mode
-selects how a thread waits, not what the device computes — verified bitwise identical on this
-configuration at 1/4/8 build threads and across repeated runs. Asserted by
-`test_cuda_device_scheduling` (`CudaDeviceScheduling.*`), which checks the flag through
-`cudaGetDeviceFlags`, re-checks it after a CUDA backend has created the context, and guards the
-wiring in both `main()`s and both engine funnels.
+Asserted by `test_cuda_device_scheduling` (`CudaDeviceScheduling.*`), which checks the flag through
+`cudaGetDeviceFlags`, re-checks it after a CUDA backend has created the context
+(`FlagSurvivesDeviceWork`), proves the apply leaves the primary context uncreated
+(`ApplyDoesNotCreateThePrimaryContext`, via `cuDevicePrimaryCtxGetState`), and guards the wiring in
+both `main()`s and all three funnels (`CudaDeviceSchedulingWiring.DoseFunnelsConfigureBeforeDeviceWork`
+— `PencilBeamEngine::buildFluenceModel`, `PencilBeamEngine::calculateDoseDirect` and
+`FluenceDoseModel::enableCuda`). `test_cuda_device_scheduling_flags` pins the schedule-field masking;
+the apply is one-shot, so CTest registers that binary **three** times — with a pre-existing `YIELD`,
+with a pre-existing `SPIN`, and pristine for the concurrent-first-call race.
 
 ### DoseMatrix
 
@@ -804,7 +806,7 @@ The type-1 pencil beam scores dose as a function of radiological (water-equivale
 describing the part of the interface response the model cannot represent at all.
 
 **Before quoting any number below, note what is and is not a measurement.** For a *laterally uniform*
-slab the central-axis dose separates exactly (`PencilBeamEngine.cpp:742-755`):
+slab the central-axis dose separates exactly (`PencilBeamEngine::buildFluenceModel`):
 `dose(d) = f(WEL(d)) · g(d)`, because at a fixed geometric depth every voxel shares the same
 inverse-square factor and the same lateral kernel coordinates and only the radiological depth
 differs. Two of the columns in the table follow from that algebra alone:
@@ -818,7 +820,11 @@ differs. Two of the columns in the table follow from that algebra alone:
   break it, and precision or interpolation changes can only shrink it — not as evidence.
 
 **Measured** (TITAN RTX, 100 mm square field, SSD 90 cm, 2.5 mm dose grid, 1.5 mm fluence pixel,
-50 mm slab spanning 75–125 mm depth, normalised at 30 mm, fit window distal to the slab):
+50 mm slab spanning 75–125 mm depth, normalised at 30 mm, fit window distal to the slab). Regenerate
+with `ctest -R SlabPhantomBenchmark -V` — `SlabBenchmark`'s `printComparison` prints, per case, the
+fit window, the WEL shift, the best rigid shift, the fit residual, `max |ratio−1|` and the
+scatter-free deviation, followed by a per-depth table. The **gap** column below is not printed: it is
+the WEL shift minus the best rigid shift, derived here from the two printed columns.
 
 | case | WEL shift | fitted rigid shift | **gap** | residual after shift | max \|slab/water − 1\| | scatter-free (tripwire) |
 |------|-----------|--------------------|---------|----------------------|------------------------|-------------------------|
@@ -833,16 +839,21 @@ inconsistency of the model rather than noise. That gap is engine-dependent and n
 
 Separately, versus homogeneous water at the *same geometric depth*, distal dose at 200 mm
 (normalised at 30 mm) is water 0.395, lung 0.450 (+14 %), bone 0.366 (−7 %) — the correct physical
-direction, and a check a tolerance on the numbers above would miss if the sign flipped.
+direction, and a check a tolerance on the numbers above would miss if the sign flipped. Printed by
+`SlabBenchmark.DistalDoseMovesInThePhysicallyCorrectDirection`.
 
 **Lateral density response — also an identity, and an earlier revision wrongly called it a
 measurement.** The uniform-slab geometry cannot say anything about lateral scatter: at fixed depth
 the radiological depth is the same at every x, so the profile shape is `f(WEL) · kernel` and the edge
 position cannot depend on density by construction (the 50 % field edge at 200 mm is 63.25 mm for
-water, lung and bone alike — that equality proves nothing). Giving `SlabLayer` a lateral extent and
+water, lung and bone alike — that equality proves nothing; printed by
+`SlabBenchmark.LateralEdgeAtSlabDepthIsCharacterised`). Giving `SlabLayer` a lateral extent and
 putting a lung column at x ∈ [0, 30) mm looks like it breaks that symmetry, and the measured profile
+(the figures below are printed by `SlabBenchmark.LateralDensityResponseIsRayPathOnly`; regenerate with
+`ctest -R SlabPhantomBenchmark -V`)
 is striking — the ratio column/water is **exactly 1.0 to the last bit** outside the column
-(max |ratio−1| = 0.000e+00), 1.1396 → 1.1421 inside, transitioning in a **single 2.5 mm cell** with
+(max |ratio−1| = 0.000e+00), 1.1396 → 1.1421 inside, transitioning in **two 2.5 mm cells — one at
+each edge** (`transitionCells == 2`) with
 no penumbra tail. But it is still algebra: in the matrix-free model `dose(v) = Σ_b K(v,b)·d_v`, and
 `K` and the fluence are identical between the two phantoms (both have ED > 0.05 at the surface along
 every ray, so the SSD calculator returns the same mean SSD and hence the same kernel index; `fx`/`fz`
@@ -913,34 +924,64 @@ widen them to make a build pass.
 
 ### Regression anchors and how a dose sum is quoted
 
-The Burdenko-001 delivered-dose anchors are `recordHash 9658b52f93723204`, `maxDose 79.0529447896`
-and `sumDose 39129085.346989237` over 28892952 voxels. The last of those needs a note, because two
-different correct numbers circulate for it and the difference is *not* a dose change:
+**The in-repo regression gate is the phantom suite, not the patient numbers.** Two sets of
+compile-time constants in `tests/`, asserted in three places, are what a dose-affecting change is
+actually checked against:
+
+| gate | constants | asserted by |
+|---|---|---|
+| CUDA direct central-axis PDD | `PDD_GOLDEN_50/100/150/200/300` = 83.5772 / 63.8177 / 48.4354 / 36.6492 / 20.9101 (`tests/validation/test_water_phantom.cpp:12-16`) | `WaterPhantomBenchmark.DirectDoseCentralAxisPddGoldenAnchor`, 1e-4 relative |
+| matrix-free gather PDD at the 0.5 mm fluence pixel | `PDD_GOLDEN_FINE_50/100/150/200/300` = 83.588702 / 63.837257 / 48.457485 / 36.670764 / 20.927185 (`test_water_phantom.cpp:100-104`) | `WaterPhantomFinePixel.CentralAxisPddGoldenAnchor`, 1e-4 relative, plus a 1e-2 cross-check against the coarse set in the same test |
+| slab harness reducing to water | the same `PDD_GOLDEN_FINE_*` values, duplicated at `tests/validation/test_slab_phantom.cpp:310` | `SlabPhantomHomogeneousReduction.MatchesWaterPhantomPddAnchors`, 1e-4 relative |
+
+They are self-contained: both phantoms build their own water cube and layered CT in code, so no
+patient data and no `data/dicom/` input is involved and `ctest` reaches them on any machine. The
+honest caveat is that they *assert* only in a CUDA-enabled build — every case carrying one of these
+anchors opens with `#ifndef OPTIRAD_HAS_CUDA GTEST_SKIP()` (all seven in `test_water_phantom.cpp`,
+and the anchor-bearing cases in `test_slab_phantom.cpp`; the three slab cases that check WEL
+arithmetic, lateral extent and the HU→RED knots need no backend and always run), because the
+harnesses run the production matrix-free pipeline. A build without `OPTIRAD_ENABLE_CUDA` passes the
+PDD anchors by skipping, so that part of the gate is live only where the backend is compiled in. By
+contrast `test_fluence_dose_model`'s JOHN_DOE case and `DicomImporterTest` do read `data/dicom/` (the
+former skips when it is absent, the latter fails), so neither belongs to the always-on gate.
+
+**The Burdenko-001 figures below are attributed measurements, not that gate.** `data/dicom/` is
+private and gitignored, and nothing in `src/`, `apps/`, `tests/` or `scripts/` computes these three
+values — an out-of-tree probe produced them. The whole-grid sum is never taken anywhere in the tree,
+and the whole-grid maxima the tree does print (`LeafSequencingPipeline` and `DicomImporter` log
+`std::to_string(getMax())`, 6 decimals) are too coarse to reproduce the digits quoted here. They are
+a useful cross-check when that dataset is present on the machine that holds it, and a record of what
+shipped; they cannot be regenerated by CI, and a change that moves them is not thereby broken unless
+the phantom gate above says so. They are
+`recordHash 9658b52f93723204`, `maxDose 79.0529447896` and `sumDose 39129085.346989237` over
+28892952 voxels. The last of those needs a note, because two different correct numbers circulate for
+it and the difference is *not* a dose change:
 
 | value | how it is obtained | use it as |
 |---|---|---|
-| `39129085.346989237` | naive `std::accumulate(dose.begin(), dose.end(), 0.0)` — the repo's canonical accumulation (`PlanAnalysis.cpp:502` for `meanDose`, and what the CLI and anchor probes use) | **regression anchor**: reproducible and matches the toolchain |
+| `39129085.346989237` | naive `std::accumulate(dose.begin(), dose.end(), 0.0)` over the whole delivered grid — the repo's canonical accumulation *form* (`PlanAnalysis::computeStats` uses it for `meanDose`, which the CLI prints); the whole-grid sum itself is taken by the out-of-tree probe | **attributed cross-check**: matches the toolchain that produced it; regenerable only with the private dataset and that probe |
 | `39129085.346987143` | `long double` accumulation (a Kahan compensated sum agrees with it) | **physical total dose** |
 
 The 2.1e-6 gap is pure floating-point accumulation error over 29M values of order 1 Gy — about 4 % of
-the `sqrt(N)·eps·sum` noise estimate, entirely expected. Quote the first when checking that a change
-did not move the dose; quote the second when stating how much dose was delivered. Do not "fix" one to
-match the other.
+the `sqrt(N)·eps·sum` noise estimate, entirely expected. Quote the first when checking on the machine
+that holds the dataset that a change did not move *that plan's* dose; quote the second when stating
+how much dose was delivered. Do not "fix" one to match the other.
 
 > **The CT/ED volume index convention is a trap for future phantoms.** The CT/electron-density volume
 > is stored DICOM row-major — `flat = ix·ny + iy + iz·nx·ny` (second component fastest) — which is
-> what `DicomImporter.cpp:310` writes and what both ray tracers read (`SiddonRayTracer.cpp:145-147`,
-> `CudaRayTracer.cu:181-182`). A *layered* phantom filled in any other order is read as lateral bands:
+> what `DicomImporter::importCTVolume` writes (a straight copy of the DICOM pixel order) and what
+> both ray tracers read (`SiddonRayTracer::trace`, `traceDepths` in `CudaRayTracer.cu`). A *layered*
+> phantom filled in any other order is read as lateral bands:
 > the failure is silent and produces exactly zero heterogeneity on the central axis. `WaterPhantom`
 > fills its CT in dose-grid order and is harmless **only** because its fill is a uniform
-> `data()[i] = 0` (`WaterPhantom.cpp:46`) — read back in either order it is still all water, so its
+> `data()[i] = 0` (`WaterPhantom::compute`) — read back in either order it is still all water, so its
 > PDD anchors are unaffected. `SlabPhantom` fills its CT the way `DicomImporter` does, and
 > `SlabBenchmark.SlabGeometryReachesTheDoseGrid` guards it (mutation-verified: filling in dose-grid
 > order is caught). Any new inhomogeneous phantom must do the same.
 >
 > Structures and dose use a different flat order — first component fastest (`idx = ijk[0] +
-> ijk[1]·dims[0] + …`, `Structure.cpp:199`, `DoseMatrix.cpp:19`, decoded in
-> `PlanAnalysis.cpp:450-453`). That second difference is **not** a live bug and should not be hunted
+> ijk[1]·dims[0] + …`, `Structure::rasterizeContourOnSlice`, `DoseMatrix::at`, decoded in the
+> sampling loop of `PlanAnalysis::computeStats`). That second difference is **not** a live bug and should not be hunted
 > as one: the two conventions coincide for isotropic grid spacing and a permutation-symmetric target,
 > which is why this has never bitten. Verified point-by-point over all 8405 PTV voxels of the water
 > phantom — intended vs `PlanAnalysis`-resolved patient position gave 0 mismatches and 0 mm error,

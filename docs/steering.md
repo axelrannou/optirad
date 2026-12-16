@@ -220,7 +220,20 @@ margin, because both return `m_targetCoords` itself — a carried margin must ne
 second time, and an empty carried margin reproduces the old no-target outcome exactly.
 
 **Measured effect** (Burdenko-001, TITAN RTX, 8 threads, interleaved reps against a freshly
-built 08bfa51 binary with the same flags; dilations counted from `dilateVoxels` log lines):
+built 08bfa51 binary with the same flags; dilations counted from the `Performing 3D dilation` lines
+`dilateVoxels` prints) — *attributed, not reproducible by a single in-repo command*. Nothing in
+`src/` or `apps/` times the `plan --from-rtplan` run or the `plan` + `arcSeq` workflow end to end:
+`createPlan` in `apps/optirad_cli` carries no clock, and every elapsed-time line the CLI prints is a
+single phase, never the workflow — the DAO progress table's `Time(s)` column (`ArcPipeline`'s refine
+loop), `LeafSequencingPipeline`'s completion line, `OptimizationPipeline`'s and `LBFGSOptimizer`'s
+optimize lines, `PencilBeamEngine`'s model-preparation and direct-dose lines, and
+`CudaFluenceBackend`'s CSR-build line. None of them spans `plan` or `plan` + `arcSeq`, and the GUI's
+"Plan created in Ns" status is not the CLI. Both seconds columns therefore came from an external
+shell timer around the run, and the "before" column additionally needs revision 08bfa51 checked out
+and rebuilt. What *is* reproducible from the current tree is the **dilation counts** — `dilateVoxels` prints one
+`Performing 3D dilation` line per actual dilation, so counting those lines over the same two
+workflows reproduces 5 → 1 — and that is the claim the change rests on. Treat the seconds as history,
+not as a regression target:
 
 | Workflow | Dilations before | after | Wall time before | after |
 |---|---|---|---|---|

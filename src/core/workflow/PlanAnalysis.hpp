@@ -72,10 +72,10 @@ struct StructureDoseStats {
     /// directions — the generated BODY adds cavity voxels an EXTERNAL contour excludes and drops
     /// low-density tissue the −300 HU threshold and largest-connected-component filter discard —
     /// so integral dose is NOT comparable across body conventions and the two must never be
-    /// compared with each other or pooled. Measured on three patients (same dose, imported
-    /// EXTERNAL vs generated BODY) the difference came out −0.06 %, −0.34 % and +0.04 %: there is
-    /// no sign of a systematic bias in either direction, which is exactly why no direction is
-    /// claimed here.
+    /// compared with each other or pooled. A controlled A/B on real patients (same dose, imported
+    /// EXTERNAL vs generated BODY) shows no systematic bias in either direction, which is exactly
+    /// why no direction is claimed here; the per-patient figures are in docs/core.md, "The body
+    /// convention for integral dose".
     double integralDoseGyCm3 = 0.0;
 
     /// What the integral dose of this structure was integrated over. Only set for structures
@@ -221,6 +221,24 @@ struct PlanQualityIndices {
     /// considered the plan's target by the aggregate. 0.9 is a reporting heuristic for "this is the
     /// structure the prescription was meant for", not a clinical acceptance criterion.
     static constexpr double kMinTargetCoverage = 0.9;
+
+    /// The reason reported when a body is present, the body provenance is single, and no structure
+    /// was measured on the dose grid and none carries an `indicesUnavailableReason` — i.e. the
+    /// structure set simply contains no target. This is a reachable input, not a last resort: a set
+    /// with a generated BODY and only OARs takes exactly this branch. `computePlanQualityIndices`
+    /// names a more specific cause for the other three ways the aggregate can be invalid, so this is
+    /// the branch left over, not the branch that should never fire — and it is the ONLY home of that
+    /// wording: the producer, the CLI printer,
+    /// the plan-quality CSV and the Dose Statistics panel all point here rather than each carrying
+    /// its own copy, which is how the CLI ended up reporting a shorter sentence than the CSV and the
+    /// GUI for the same invalid aggregate.
+    ///
+    /// This is the message BODY. Each surface applies its own prefix — the note fields and the CLI
+    /// and CSV print "unavailable: " before it, the panel prints "Unavailable: " — so the prefix is
+    /// deliberately not part of the constant.
+    static constexpr const char* kGenericUnavailableNote =
+        "needs one target with indices and exactly one body convention "
+        "(imported EXTERNAL or generated BODY, not both)";
 
     /// The prescription used when a plan carries none (`Plan::getPrescribedDose() <= 0`).
     ///

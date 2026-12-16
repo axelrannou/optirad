@@ -230,7 +230,10 @@ Shown in the Planning panel when an RTPLAN was imported with the patient.
   about in the panel: absolute dose is then calibrated against that RTDOSE, so comparisons against
   it validate shape only, not absolute output.
 - **Fit-quality gate.** A well-determined calibration is a *constant* ratio, so the spread of the
-  surviving ratios is small (MAD at the 0.5 % level on a matched pair). When MAD > 2.5 % or IQR > 5 %
+  surviving ratios is small — *attributed, not reproducible by a single in-repo command*: MAD at the
+  0.5 % level on a matched plan/vendor pair (observed on the Burdenko cohort; regenerate by importing
+  a patient, running "Compute dose from RTPLAN leaves" and reading the MAD from the logged estimate).
+  When MAD > 2.5 % or IQR > 5 %
   of the factor, the estimate is shown in amber with "poor fit quality — inspect before applying":
   a structurally mismatched pair (a partial or boost-only RTDOSE grid, a different plan, a wrong
   machine model) still yields a median, but one that averages over a distribution with no single
@@ -241,22 +244,42 @@ Shown in the Planning panel when an RTPLAN was imported with the patient.
   finite `DoseGridScaling`, `ReferencedRTPlanSequence` matching the imported RTPLAN's SOPInstanceUID,
   consistent FrameOfReferenceUID). The prescription-sanity arm compares the loaded dose grid itself:
   a whole-course PLAN summation must reach at least the prescription, so an RTDOSE whose maximum is
-  below 90 % of `ImportedPlan::prescribedDose` is refused as a partial or boost-only grid (the
-  Burdenko-029 class: a 10.5 Gy max against a 64 Gy prescription that was internally consistent
-  enough to pass the fit-quality gate with MAD 2.35 %). The check is one-sided — boost and
+  below 90 % of `ImportedPlan::prescribedDose` (`EffectiveOutputCalibration::kMinVendorMaxToPrescription`)
+  is refused as a partial or boost-only grid. The check is one-sided — boost and
   multi-course plans legitimately exceed the prescription — and is skipped when the plan carries no
   prescription. A refusal is shown with its
   reason — an RTDOSE referencing another plan (e.g. a MIM subtraction file) is not this plan's dose,
   and a ratio against it would be meaningless, not merely inaccurate. The calibration state is
   patient-scoped: loading another patient clears it, so a factor from one patient can never be shown
   or applied against another's RTDOSE.
+  - **Cohort evidence for the 0.9 threshold** — *attributed, not reproducible by a single in-repo
+    command* (it is a manual sweep over `data/dicom/`, which is gitignored): the population is the
+    **30** Burdenko plans on disk, each carrying RTDOSE + RTPLAN + RTSTRUCT, and all 30 pass the
+    DICOM-attribute arm above, so every one of them reaches the prescription-sanity arm. Regenerate
+    by importing each patient and reading the two numbers off the UI: the RTDOSE maximum is the
+    `Max (Gy)` column of the `Imported (DICOM)` row in the Patient panel's dose table
+    (`DoseEntry::maxDoseGy`, from `DoseMatrix::getMax()`), and the prescription is the `%.2f Gy` in
+    the Planning panel's "Imported RTPLAN" header (`ImportedPlan::prescribedDose`). Nothing logs the
+    maximum on the passing path — `checkPrescriptionSanity` only builds a refusal reason, and that
+    reason (which quotes the maximum, the percentage and the prescription together) is rendered in
+    the panel, never written to the log.
+    27 of the 30 grids reach at least their own prescription. The floor is Burdenko-019 at **0.968x**
+    (RTDOSE max 65.47 Gy against a 67.65 Gy prescription). The two refusals sit far below:
+    Burdenko-029 at **0.16x** (10.53 Gy max against a 64 Gy prescription) and Burdenko-030 at
+    **0.547x**. 029 is the case this arm exists for — it was internally consistent enough to pass the
+    fit-quality gate (MAD 2.35 %, under the 2.5 % threshold) while being the wrong
+    reference entirely. The gap between 0.968x and 0.9 is the threshold's margin; the gap between
+    0.9 and 0.547x is what makes the placement unambiguous on this data.
 - **Provenance.** Every estimate is logged with the factor, its source (RTDOSE SOPInstanceUID and
   RTPLAN UID), whether it was applied, the fit-quality verdict, and the selection rule, so a run log
   answers "was this dose calibrated against the same file it is later compared to?".
 - **What the number means on real data.** It is *metric-dependent*, and the spread is information:
   on Burdenko-001 the median-ratio fit over the high-dose region gives **≈0.891** on the current
   tree, the iso-point ratio gives **0.880**, and both lie inside the fitted IQR (per-slice medians
-  range 0.884–0.904). Expect **≈0.88–0.89** for that pair depending on the metric quoted — 0.876
+  range 0.884–0.904) — *attributed, not reproducible by a single in-repo command*: regenerate the
+  median-ratio figure by importing Burdenko-001, running "Compute dose from RTPLAN leaves" and
+  reading the logged factor; the iso-point ratio and per-slice medians are not printed anywhere.
+  Expect **≈0.88–0.89** for that pair depending on the metric quoted — 0.876
   (an independent audit's inference) is not the target of this estimator.
 
 ### PlanningPanel
@@ -413,7 +436,8 @@ header row and one row per dose, with `Valid`, `TargetWellCovered` and `Prescrip
 number stays parseable as a double; it is empty, like every other measurement field, when the
 aggregate is invalid — with no indices computed, no divisor was ever applied. It is deliberately not
 appended to the per-structure table — `key,value` lines in a fixed-width CSV make the whole file
-unparseable (`Expected 30 fields, saw 2`), which would take the per-structure table down with them.
+unparseable (`Expected 32 fields, saw 2`, at the current `writeDoseStatsCsvHeader` width), which
+would take the per-structure table down with them.
 Where an aggregate is unavailable its measurement columns are empty, not `0`, and its `Note`
 carries the **specific** reason from `PlanQualityIndices::note` — not the generic "needs one target
 with indices", which is wrong in the case that matters most (a target whose indices were zeroed

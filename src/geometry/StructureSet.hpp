@@ -28,9 +28,10 @@ public:
     
     /// Exact target-type predicate for the margin path: the type is exactly one of
     /// PTV, GTV, CTV, TARGET. Single home for the dilation, its pre-scan and the plan
-    /// margin fingerprint, so those can never disagree. (Structure::isTarget() and
-    /// PatientData::computeTargetIsocenter() use looser rules; unifying them is a
-    /// separate decision — do not add new variants here.)
+    /// margin fingerprint, so those can never disagree. (Structure::isTarget() is looser — it also
+    /// accepts a name match and a type containing PTV/CTV/GTV; PatientData::computeTargetIsocenter()
+    /// is narrower — it omits the type "TARGET". Unifying them is a separate decision — do not add
+    /// new variants here.)
     static bool isTargetType(const std::string& type) {
         return type == "PTV" || type == "GTV" || type == "CTV" || type == "TARGET";
     }

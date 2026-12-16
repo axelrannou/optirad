@@ -196,7 +196,10 @@ SMLC *objective* value is untouched: only the reported deliverable dose (and its
 by `T · (MU_beam − w_del)` per bixel, i.e. up to `T · MU_beam` where the beam is fully shielded, which is
 a *relative* increase well above T for low-dose structures.
 
-Measured on JOHN_DOE SMLC (9 beams, 135 segments, 121.1 MU, `--threads 1`) with the machine's
+Measured on JOHN_DOE SMLC (9 beams, 135 segments, 121.1 MU, `--threads 1`) — *attributed, not
+reproducible by a single in-repo command*: regenerate by running `leafSeq` on that plan twice, once
+with `apply_leaf_transmission: true` in the machine file and once with it off, and comparing the
+reported deliverable-dose statistics. With the machine's
 T = 0.018 and `apply_leaf_transmission: true`, versus the same machine file with the switch off — the
 optimizer, the leaf sequence and the MU are **identical** in the two runs, so only the deliverable-dose
 model differs. Two independent runs of that comparison agree on: final objective unchanged; deliverable

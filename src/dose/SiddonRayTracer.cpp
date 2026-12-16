@@ -71,7 +71,6 @@ RayTraceResult SiddonRayTracer::trace(
 
         // Compute all plane crossings between alphaMin and alphaMax
         double aStart = std::min(a1, aN);
-        double step = sp / std::abs(d);
 
         // Find the first plane crossing >= alphaMin
         int iStart, iEnd;

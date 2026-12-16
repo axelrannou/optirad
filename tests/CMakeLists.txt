@@ -352,8 +352,8 @@ add_test(NAME CudaDeviceSchedulingTest COMMAND test_cuda_device_scheduling)
 # must be REPLACED, not OR-ed (0x1|0x4 = 0x5 is rejected with CUDA_ERROR_INVALID_VALUE, which would
 # push the code into the cudaSetDeviceFlags fallback and create the context early). The pre-state
 # has to be seeded before the process's only apply and the apply is one-shot, so each mode runs in
-# its own process and CTest registers the binary twice. CUDA-only: without a device there is no
-# primary context to seed.
+# its own process and CTest registers the binary three times (Yield, Spin, Race). CUDA-only:
+# without a device there is no primary context to seed.
 if(OPTIRAD_ENABLE_CUDA)
     add_executable(test_cuda_device_scheduling_flags
         dose/test_cuda_device_scheduling_flags.cpp

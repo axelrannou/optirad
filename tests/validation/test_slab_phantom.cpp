@@ -36,7 +36,7 @@ namespace {
 // WHAT THE NUMBERS MEAN — read before quoting any of them.
 //
 // For a laterally uniform slab the model's central-axis dose separates exactly:
-//     dose(d) = f(WEL(d)) * g(d),   g(d) = ((SAD)/(SAD + d))^2 * ...   (PencilBeamEngine.cpp:742-755)
+//     dose(d) = f(WEL(d)) * g(d),   g(d) = ((SAD)/(SAD + d))^2 * ...   (PencilBeamEngine::buildFluenceModel)
 // because at a fixed geometric depth every voxel shares the same inverse-square factor and the same
 // lateral kernel coordinates, and only the radiological depth differs from water. Two consequences:
 //
@@ -409,9 +409,9 @@ TEST_F(SlabBenchmark, DistalDoseMovesInThePhysicallyCorrectDirection) {
 // MEASURED RESULT (200 mm depth, 2.5 mm sampling, 100 mm field, SSD 90 cm):
 //   * ratio column-phantom / water-phantom is EXACTLY 1.0 (bit-identical, not approximately) at
 //     every sampled x outside the column and its one-cell transition;
-//   * inside the column the ratio is a smooth 1.1396 -> 1.1426 across x in [0, 30);
-//   * the transition between the two is a SINGLE 2.5 mm grid cell - there is no lateral penumbra
-//     around the density step at all.
+//   * inside the column the ratio is a smooth 1.1396 -> 1.1421 across x in [0, 30);
+//   * each edge transition is a SINGLE 2.5 mm grid cell - two in all, one per edge (the
+//     transitionCells == 2 assertion) - so there is no lateral penumbra around the density step.
 //
 // So the engine's lateral density response is a pure ray-path (radiological-depth) step with zero
 // lateral scatter redistribution.

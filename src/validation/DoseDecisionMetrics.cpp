@@ -35,21 +35,49 @@ DvhEndpointDelta makeDelta(const std::string& label, double reference, double ev
  * Target test matching `PlanAnalysis::computeStats` EXACTLY, because that is the code that decides
  * whether CI/HI get filled at all. Do NOT "clean this up" into `Structure::isTarget()`.
  *
- * This codebase has THREE different target predicates, not two, and they are not equivalent. Named
- * by function rather than by line number on purpose: the line anchors here have drifted three times
- * in one session, and a stale pointer in a comment whose whole job is "do not unify these" is worse
- * than no pointer.
+ * This codebase has SIX target predicates with genuinely different semantics, not two, and none of
+ * them is equivalent to any other. They are written out ten times, so several call sites share a
+ * rule without sharing code. Listed by rule, with the implementations of each:
  *
- *  - EXACT-SET (this one). `type contains "TARGET"` OR `name contains PTV/CTV/GTV`. Produced by the
- *      local `isTarget` inside `PlanAnalysis::computeStats` (which gates CI/HI) and re-derived by
- *      the identical local inside `PlanAnalysis::print`. Both are locals, not a shared helper, so
- *      grep for `find("TARGET")` in PlanAnalysis.cpp to find them.
- *  - `Structure::isTarget()` (Structure.hpp). `type contains TARGET/PTV/CTV/GTV` OR `name contains
- *      PTV/CTV/GTV`. Callers: `OptimizationPanel.cpp`, `OptimizationLogging.cpp`,
- *      `NormalTissueObjective.cpp`, `ObjectiveBuilder.cpp` — the OPTIMISATION side of the app.
- *  - NAME-ONLY. `name contains PTV/CTV/GTV`, type never consulted. Defined as local lambdas in
- *      `DoseStatsPanel.cpp` and `StructureRenderer.cpp` (colouring / diff-sign decisions). This is
- *      the third predicate; it is NOT `Structure::isTarget()` and does not call it.
+ *  - EXACT-SET (this one): `type contains "TARGET"` OR `name contains PTV/CTV/GTV`. Three copies:
+ *      this function, the local `isTarget` inside `PlanAnalysis::computeStats` (which gates CI/HI),
+ *      and the identical local inside `PlanAnalysis::print`. All three are locals, not a shared
+ *      helper — grep for `find("TARGET")` to find them.
+ *  - BROADER: `Structure::isTarget()` — `type contains TARGET/PTV/CTV/GTV` OR `name contains
+ *      PTV/CTV/GTV`. One copy, called from `OptimizationPanel::render`, `OptimizationPanel::
+ *      prescription`, `OptimizationLogging::objectiveConfigurationWarnings`,
+ *      `NormalTissueObjective::build` and `ObjectiveBuilder::build` — the optimisation side.
+ *  - NAME-ONLY: `name contains PTV/CTV/GTV`, type never consulted. Two copies, as local lambdas
+ *      inside `DoseStatsPanel::renderStatsTable` (the `renderDiff` lambda) and inside
+ *      `StructureRenderer::render` (the `isTarget` lambda) — diff-sign and colouring decisions.
+ *      It is NOT `Structure::isTarget()` and does not call it.
+ *  - EXACT-TYPE-INCLUDING-TARGET: `StructureSet::isTargetType` — `type ==` one of PTV/GTV/CTV/TARGET,
+ *      name never consulted. One copy, reached through `StructureSet::countTargetVoxels`,
+ *      `StructureSet::hasTargetStructures` and `PhotonIMRTStfGenerator::dilateTargetCoords`; the
+ *      single home for the margin path and its fingerprint.
+ *  - EXACT-TYPE-EXCLUDING-TARGET: `type ==` one of PTV/GTV/CTV, name never consulted. Two copies:
+ *      `PatientData::computeTargetIsocenter` and the structure counter in `Plan::computeIsoCenter`.
+ *      Narrower than `StructureSet::isTargetType` by exactly the type "TARGET".
+ *  - EXACT-TYPE-PTV-ONLY: `type == "PTV"`, name never consulted. One copy, the objective-template
+ *      selector in `OptimizationPanel::buildTemplateObjectives`. Narrower than every rule above that
+ *      accepts a type at all, and it is the one that decides which structures GET objectives — so a
+ *      type-"TARGET" or type-"CTV" structure the optimiser would otherwise treat as a target gets no
+ *      template objective here.
+ *
+ * Not counted, because they classify rather than select: `RTStructParser::determineType` (writes the
+ * type from the name) and the RTSTRUCT priority assignment that reads it back; the
+ * `DoseReferenceType == "TARGET"` test in `DicomImporter`, which reads a DICOM tag value, not a
+ * structure type; and the GTV/CTV/PTV opacity chain in `StructureRenderer::render`, which ranks
+ * structures the `isTarget` lambda above already selected.
+ *
+ * All six are pairwise distinct, and the containment is worth knowing: BROADER is a strict superset
+ * of EXACT-SET (it also accepts a type containing PTV/CTV/GTV), NAME-ONLY is a strict subset of
+ * EXACT-SET (it ignores the type), and each of EXACT-TYPE-EXCLUDING-TARGET and
+ * EXACT-TYPE-PTV-ONLY is a strict subset of EXACT-TYPE-INCLUDING-TARGET (the latter also of BROADER).
+ * The exact-type rules are crossed with the name-based ones rather than nested in them: a type-"OAR"
+ * structure named "PTV_shifted" is a target to EXACT-SET and NAME-ONLY and to no exact-type rule,
+ * while a type-"PTV" structure named "Target A" is a target to BROADER and all three exact-type rules
+ * and to EXACT-SET not at all.
  *
  * The difference that matters here is the TYPE field: `Structure::isTarget()` also accepts type
  * "PTV"/"CTV"/"GTV", the exact-set one accepts only type "TARGET", and the name-only one ignores

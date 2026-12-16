@@ -1406,11 +1406,15 @@ TEST(PlanQualityIndices, ResampleMatchesTheEngineMappingOnRandomisedGrids) {
             if (variant == 2) {
                 mask = allVoxels(ct.getNumVoxels());
             } else if (variant == 3) {
-                // SHUFFLED mask order. Every other mask here is ascending, and the fast path emits
-                // in mask order, so an ascending mask makes an ascending (ambiguous) fast-path
-                // result — the order signal that proves the fast path ran would never fire. This
-                // variant exists to make it fire. Equivalence is still a set comparison, so shuffling
-                // cannot change what is asserted about the contents.
+                // SHUFFLED mask order. The fast path emits in MASK order, so the order signal that
+                // proves it ran is one-sided: an ascending result is ambiguous, not a refutation.
+                // Do not read an ascending mask as a silent signal, though — the CT->dose map is not
+                // order-preserving in general (different dimensions, spacings and origins), so the
+                // ascending masks elsewhere in this sweep already fire the signal. What shuffling
+                // adds is coverage of the cases where the map HAPPENS to preserve order — there,
+                // mask order and dose order coincide and only a shuffled mask separates the two
+                // paths. Equivalence is a set comparison, so shuffling cannot change what is
+                // asserted about the contents.
                 const double frac = 0.35;
                 for (size_t i = 0; i < ct.getNumVoxels(); ++i)
                     if (u(rng) < frac) mask.push_back(i);

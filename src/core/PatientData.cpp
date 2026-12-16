@@ -70,38 +70,26 @@ void PatientData::convertHUtoED() {
         return;
     }
     
-    // Piecewise-linear CT-HU -> relative electron density (RED) HLUT.
+    // Piecewise-linear CT-HU -> relative electron density (RED) HLUT. The knots below are the
+    // constraints, and each is load-bearing:
     //
-    // This is a deliberately NARROW fix to the previous mapping, not a re-calibration. The
-    // old map's lung/fat/soft-tissue segments (ED = 1 + HU/1000 below water, 1 + 0.001*HU up
-    // to HU 100) reproduce the physical density scaling (HU is itself defined from the linear
-    // attenuation relative to water, so mass density - and hence RED - is linear in HU for
-    // low-Z tissue) and were validated against vendor doses on patient data. They are kept
-    // unchanged to within floating-point rounding (the LUT interpolation differs from the old
-    // branch arithmetic by at most ~2 ULP). Only two regions were physically wrong and are
-    // corrected here:
+    //   -1000 -> 0.001   air floor. It must be strictly positive, not 0: an ED of exactly 0 makes
+    //                     air invisible to ray tracing. Physical RED of air is ~0.0012.
+    //    -700 -> 0.300   lung (ICRU-46 lung RED ~0.295).
+    //       0 -> 1.000   water, pinned EXACTLY - the golden water-phantom PDD anchors depend on it.
+    //     100 -> 1.100   soft tissue.
+    //    1000 -> 1.400   cortical bone, and CLAMPED above HU 1000. An open-ended slope here
+    //                     extrapolates to RED far above any physical tissue at the int16 maximum.
     //
-    //   -1000 -> 0.001   air floor. The old map gave ED exactly 0.0 below HU -1000, making air
-    //                     invisible to ray tracing. Physical RED of air is ~0.0012; 0.001 is
-    //                     used as the floor. From -1000 to -700 the mapping follows the old
-    //                     1 + HU/1000 density ramp (0.001 -> 0.300), so near-air voxels keep
-    //                     their physical density instead of jumping to a lung value.
-    //    -700 -> 0.300   lung (ICRU-46 lung RED ~0.295; matches the old map to rounding here).
-    //       0 -> 1.000   water, pinned exactly (golden water-phantom anchors depend on it).
-    //     100 -> 1.100   soft tissue, upper end of the old 0...100 segment, kept to rounding.
-    //    1000 -> 1.400   cortical bone. The old map extrapolated a 0.0005/HU slope without
-    //                     limit: RED 1.55 at HU 1000 and ~17.4 at the int16 maximum, both far
-    //                     above any physical tissue. Schneider W, Pedroni E and Lomax A,
-    //                     "The calibration of CT Hounsfield units for radiotherapy treatment
-    //                     planning", Phys. Med. Biol. 41(1):111-124 (1996) places cortical
-    //                     bone at RED ~1.25-1.40 (ICRU-46 compositions); the bone segment now
-    //                     runs linearly from 1.100 (HU 100) to 1.400 (HU 1000) and is CLAMPED
-    //                     above HU 1000 - no open-ended extrapolation.
+    // The low-Z segments follow the physical density scaling: HU is defined from the linear
+    // attenuation relative to water, so mass density - and hence RED - is linear in HU for low-Z
+    // tissue. The mapping is monotone non-decreasing, continuous, strictly positive, and clamped at
+    // both ends. The table and its rationale are documented in docs/core.md ("HU -> Electron Density
+    // Conversion"); guarded by tests/core/test_hu_to_ed.cpp.
     //
-    // The mapping is monotone non-decreasing, continuous, strictly positive, and clamped at
-    // both ends. It is evaluated through a per-HU lookup table (one entry per int16_t value,
-    // 512 KiB) so the per-voxel loop is a single load with no branches, allocations or
-    // function calls - this runs over CTs of up to ~35M voxels.
+    // It is evaluated through a per-HU lookup table (one entry per int16_t value, 512 KiB) so the
+    // per-voxel loop is a single load with no branches, allocations or function calls - this runs
+    // over CTs of up to ~35M voxels.
     static constexpr int kNumKnots = 5;
     static constexpr std::array<int, kNumKnots> kKnotHu = {
         -1000, -700, 0, 100, 1000};

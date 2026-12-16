@@ -555,13 +555,11 @@ CudaFluenceBackend::CudaFluenceBackend(FluenceDoseModel& model, size_t memoryBud
     // both are thread-safe and need no per-thread stream, because nothing here is asynchronous.
     //
     // Host memory is bounded by (threads x one in-flight beam). The working set per beam is the
-    // permuted copy (~72 MiB for a 3.1 M-record beam) plus permuteByVoxel's counting-sort histogram
-    // and cursor, which are sized by the *voxel grid*, not the record count (~110 MiB each on the
-    // 28.9 M-voxel clinical grid) — so ~300 MiB per thread, not just the record copy. Measured peak
-    // RSS on Burdenko-001 (3 interleaved rounds): 15.62 GiB at 1 thread vs 18.66 GiB at 8 (+3.04
-    // GiB, the remainder being glibc per-thread arenas); the serial baseline at the same 8 threads
-    // peaks at 17.70 GiB, so the parallel region itself adds ~0.96 GiB. Acceptable on a 62 GB
-    // planning host; the cap below keeps it bounded on hosts with more cores.
+    // permuted copy (sizeof(VoxelRecord) per record) plus permuteByVoxel's counting-sort histogram
+    // and cursor, which are uint32_t per voxel and therefore sized by the *voxel grid*, not the
+    // record count — so the grid term, not the record copy, dominates on a clinical grid. Measured
+    // peak RSS on real plans is in docs/dose.md, "Deterministic CUDA accumulation (CSR)". The cap
+    // below keeps the region bounded on hosts with many cores.
     const auto csrStart = std::chrono::steady_clock::now();
     const size_t beamCount = model.m_beams.size();
     std::vector<size_t> beamOffsets(beamCount + 1, 0);
@@ -575,14 +573,14 @@ CudaFluenceBackend::CudaFluenceBackend(FluenceDoseModel& model, size_t memoryBud
     std::atomic<bool> failed{false};
     // Cap the region's thread count by host memory. Each in-flight beam's working set is the
     // permuted copy plus permuteByVoxel's histogram and cursor, and those two vectors are sized by
-    // the *voxel grid*, not the record count: ~8 bytes/voxel + 24 bytes/record (measured: 8 M
-    // records on a 1 M-voxel grid = 544 MB, the same 8 M records on the 28.9 M-voxel clinical grid
-    // = 2 160 MB). With numThreads defaulting to all cores, a 96-core host would ask for tens of
-    // GB of transient memory and the OOM killer would reap the process mid-optimization (overcommit
-    // means no catchable bad_alloc). Rule: threads <= MemAvailable/2 / perThread (floor 1), and a
-    // hard cap of 16 — measured scaling is only ~4.7x at 8 threads on the clinical grid
-    // (random-write-bound scatter), so more threads buy little anyway. If MemAvailable cannot be
-    // read, the memory cap is skipped (the 16 cap still bounds the region).
+    // the *voxel grid*, not the record count: ~8 bytes/voxel (the two uint32_t vectors) + 24
+    // bytes/record (sizeof(VoxelRecord)), which is exactly the expression below. With numThreads
+    // defaulting to all cores, a 96-core host would ask for tens of GB of transient memory and the
+    // OOM killer would reap the process mid-optimization (overcommit means no catchable bad_alloc).
+    // Rule: threads <= MemAvailable/2 / perThread (floor 1), and a hard cap of 16 — the region is
+    // random-write-bound in the scatter, so more threads buy little (the measured scaling is in
+    // docs/dose.md, "Deterministic CUDA accumulation (CSR)"). If MemAvailable cannot be read, the memory cap is skipped
+    // (the 16 cap still bounds the region).
     int buildThreads = 1;
 #ifdef _OPENMP
     buildThreads = std::max(1, std::min(omp_get_max_threads(), static_cast<int>(beamCount)));

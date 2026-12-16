@@ -34,7 +34,7 @@ public:
      * Generate a BODY structure from a CT volume.
      *
      * @param ctVolume  The CT volume in Hounsfield Units
-     * @param huThreshold  HU threshold (voxels > threshold are body). Default: -400
+     * @param huThreshold  HU threshold (voxels > threshold are body). Default: DEFAULT_HU_THRESHOLD (-300)
      * @return A Structure with type "EXTERNAL", pre-computed voxel indices, and contour polygons
      */
     static std::unique_ptr<Structure> generate(const Volume<int16_t>& ctVolume,
@@ -79,14 +79,27 @@ private:
     static void keepLargestComponent(std::vector<bool>& mask, size_t nRows, size_t nCols);
 
     /**
-     * Collect 1-based voxel indices from the mask for a single slice.
-     * Uses the same column-major indexing as Structure::rasterizeContourOnSlice:
-     *   flatIndex = row + col * nRows + sliceIdx * nRows * nCols + 1
+     * Collect 0-based flat voxel indices from the mask for a single slice.
+     *
+     * Both this and Structure::rasterizeContourOnSlice emit Volume::at's flat index: the first
+     * component fastest, `first + second * dims[0]`, 0-based. They agree because that is the same
+     * expression, NOT because of any DICOM-row-major conversion - no code transposes anything
+     * between the CT buffer and a structure's index list.
+     *
+     * The two loops here are a matched pair of swaps, and that is what makes the result land on the
+     * right voxels. createSliceMask reads the mask cell (row, col) at `row + col * nRows`, which is
+     * Volume::at's order applied to a buffer that DICOM stored row-major; emitting
+     *   flatIndex = col + row * nRows + sliceIdx * nRows * nCols
+     * swaps the pair back. The two swaps cancel exactly when nRows == nCols, which holds for every CT
+     * currently shipped in `data/dicom/`. On a non-square in-plane grid they do not cancel,
+     * and the composition is not even a transpose - it is an index scramble, so the BODY lands on
+     * unrelated voxels. Do not "simplify" either expression to the other's order, and do not assume
+     * this is correct for a non-square CT.
      *
      * @param mask       Binary mask for the slice
      * @param nRows, nCols Slice dimensions
      * @param sliceIdx   Slice index
-     * @return Vector of 1-based voxel indices
+     * @return Vector of 0-based flat voxel indices
      */
     static std::vector<size_t> collectSliceVoxelIndices(const std::vector<bool>& mask,
                                                          size_t nRows, size_t nCols,

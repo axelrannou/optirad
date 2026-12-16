@@ -343,10 +343,9 @@ std::vector<size_t> PlanAnalysis::resampleTargetMaskOntoDoseGrid(
     // SCOPE OF THE GUARANTEE — the fast path is never slower than the reference ONLY for masks below
     // roughly 60 % of the dose grid. At emission factor 1 the fast path's cost is O(mask) PLUS a
     // dose-grid-sized bitmap, so once mask/doseN passes ~0.6 the bitmap dominates and the fast path
-    // loses: measured ref/fast ratios of 0.88 at 0.70, 0.69 at 0.90 and 0.62 at 1.00, and a
-    // 42-combination sweep whose worst case is 0.876 (6 of 42 below 0.98). One concrete case: CT =
-    // dose at 1 mm with a 901 k mask, 27.6 ms fast against 23.2 ms reference, stable over 7 reps.
-    // NOT REACHABLE ON THIS COHORT — the largest mask/doseN among non-declined target rows is 0.360,
+    // loses. The measured ratios and the concrete timings behind that bound are in docs/core.md,
+    // "Volume conventions". NOT REACHABLE ON THIS COHORT — the largest mask/doseN observed among
+    // non-declined target rows sits well inside the bound (the figure is in the same doc section),
     // so no plan on disk regresses; the guard is left as it is because tightening it would decline
     // real plans to protect a case that does not occur.
     //
@@ -658,8 +657,9 @@ std::vector<StructureDoseStats> PlanAnalysis::computeStats(
             // the engine's copy is deliberately left alone so its footprint cannot drift.
             //
             // Flat-index convention: both sides use FIRST-COMPONENT-FASTEST order
-            // (idx = i + j·nx + k·nx·ny — Structure.cpp:199 for the CT mask, DoseMatrix.cpp:19
-            // for the dose data, decoded identically in the sampling loop above). This is NOT the
+            // (idx = i + j·nx + k·nx·ny — Structure::rasterizeContourOnSlice for the CT mask,
+            // DoseMatrix::at for the dose data, decoded identically in the sampling loop above).
+            // This is NOT the
             // row-major order the CT/electron-density *volume data* is stored in (docs/dose.md);
             // the two coincide only for isotropic spacing with a permutation-symmetric target.
             // Scope: V_TV is the target's footprint on the dose grid, and V_RI (isoCounts) is
@@ -847,8 +847,7 @@ PlanQualityIndices PlanAnalysis::computePlanQualityIndices(
             out.note = "unavailable: " + unmeasurableTarget->name + " - " +
                        unmeasurableTarget->indicesUnavailableReason;
         else
-            out.note = "unavailable: needs one target with indices and exactly one body "
-                       "convention (imported EXTERNAL or generated BODY, not both)";
+            out.note = std::string("unavailable: ") + PlanQualityIndices::kGenericUnavailableNote;
         return out;
     }
 
@@ -969,8 +968,7 @@ void PlanAnalysis::printPlanQualityIndices(const PlanQualityIndices& q, std::ost
         // The specific reason when there is one (see PlanQualityIndices::note); the generic
         // wording only when nothing more specific could be determined.
         os << "  " << (q.note.empty()
-                          ? std::string("unavailable: needs one target with indices and exactly "
-                                        "one body convention")
+                          ? std::string("unavailable: ") + PlanQualityIndices::kGenericUnavailableNote
                           : q.note) << "\n";
         return;
     }

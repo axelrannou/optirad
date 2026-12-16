@@ -449,10 +449,26 @@ The one shipped file that carries the key is `machine_photons_TrueBeamSTx_6X_200
 estimated value rather than a commissioning measurement: an `inherits` child of `TrueBeamSTx_6X`
 that restates only `output_cGy_per_MU: 0.900`, the median per-plan effective output (std 0.0094,
 23/24 plans within ±2 %) estimated with the Q2 estimator (`EffectiveOutputCalibration`) over a 24-plan
-vendor-RTDOSE cohort from this institution's TrueBeam STx (Burdenko GBM cohort, Aug 2004 – Oct 2005,
-2–4 arcs, 36.9–69.1 Gy prescriptions, no dependence on beam count, dose level or date). Applying the
+vendor-RTDOSE cohort. *The 24-plan subset is attributed*: `data/dicom/` holds **30** Burdenko plans,
+every one of them carrying RTDOSE + RTPLAN + RTSTRUCT, every one with a parseable
+`TargetPrescriptionDose` and a readable RTDOSE maximum, so no completeness test selects 24 of them.
+One filter does reproduce the count exactly — restricting to **3-arc** plans leaves precisely 24, all
+of them 6-beam — but nothing in the tree records that as the criterion, so treat it as a candidate
+reading, not as the documented filter. What the data on disk does establish: RTPLAN
+`InstanceCreationDate` spans **2004-05-06 to 2005-10-21** (May 2004, not August), prescriptions run
+**36.9 to 67.65 Gy** (not 69.1), and `NumberOfBeams` per fraction group is 5, 6 or 7. The machine is
+named in the data, but as **`TrueBeamSN3221`** (beam-level `TreatmentMachineName`, all 30 plans) —
+which says TrueBeam, not "STx"; the STx part is *attributed*. The "2–4 arcs" claim **is** verifiable:
+`RTPlanRoboticArmSequence` is absent, but the number of `DYNAMIC` entries in `BeamSequence` is 2, 3 or
+4 (1, 24 and 5 plans respectively) and agrees with every plan's free-text `RTPlanLabel`. The
+"no dependence on beam count, dose level or date" finding cannot be re-derived, because the subset it
+was measured on cannot be recovered. Applying the
 per-patient factors moved median gamma(3 %/3 mm) from 87.35 % to 98.85 % (computed with per-patient
-factors; the single cohort median will score slightly differently). The file is offered as a
+factors; the single cohort median will score slightly differently). *The cohort figures in this
+paragraph are attributed, not reproducible by a single in-repo command* — regenerate the calibration
+by running the per-plan estimator over the cohort (import each patient, run "Compute dose from RTPLAN
+leaves", read the logged factor, take the median); the gamma figures additionally need
+`optirad_validate` against each vendor RTDOSE. The file is offered as a
 starting point for plans on that machine era; **per-plan Q2 estimation is still recommended** and the
 value has not been checked against an ionization-chamber commissioning measurement.
 
