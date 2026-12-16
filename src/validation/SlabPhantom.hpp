@@ -10,22 +10,6 @@
 namespace optirad {
 
 /**
- * Layered slab phantom for heterogeneity characterisation.
- *
- * Geometry matches `WaterPhantom`: isocenter at the origin, single open square field from
- * gantry 0 (beam along +y), water surface at y = -isocenterDepthMm. Layers stack from the
- * surface downward, so `layers[0]` starts at the surface. An empty layer list reproduces the
- * homogeneous water phantom exactly (same CT, same grid, same structures), which is what makes
- * the homogeneous-reduction check in the test suite a real gate.
- *
- * Densities are expressed as Hounsfield units and converted by `PatientData::convertHUtoED()`,
- * so the REDs used here are the codebase's own mapping knots, not invented values:
- *   HU       0 -> RED 1.000  (water, pinned exactly)
- *   HU    -700 -> RED 0.300  (lung; ICRU-46 lung RED ~0.295)
- *   HU    1000 -> RED 1.400  (cortical bone; Schneider et al., Phys. Med. Biol. 41:111, 1996)
- * `kHuLung` / `kHuBone` below are those knots.
- */
-/**
  * One slab of the phantom: a depth range, a density, and an optional lateral extent.
  *
  * `xMinMm`/`xMaxMm` are patient x in mm (the beam axis is at x = 0). Left at their defaults the
@@ -71,6 +55,19 @@ struct SlabPhantomResult {
     std::vector<double> welDepthMm;
 };
 
+/**
+ * Layered slab phantom for heterogeneity characterisation.
+ *
+ * Geometry matches `WaterPhantom`: isocenter at the origin, single open square field from
+ * gantry 0 (beam along +y), water surface at y = -isocenterDepthMm. Layers stack from the
+ * surface downward, so `layers[0]` starts at the surface. An empty layer list reproduces the
+ * homogeneous water phantom exactly (same CT, same grid, same structures), which is what makes
+ * the homogeneous-reduction check in the test suite a real gate.
+ *
+ * Densities are Hounsfield units converted by `PatientData::convertHUtoED()`, so the REDs
+ * here are the codebase's own mapping knots, not invented values — see kHuWater/kHuLung/
+ * kHuBone and docs/core.md, "HU → Electron Density Conversion".
+ */
 class SlabPhantom {
 public:
     /// Hounsfield knots of the codebase HU->RED map (`PatientData::convertHUtoED`).

@@ -48,14 +48,8 @@ inline std::vector<DoseStatsQualityColumn> doseStatsQualityColumns(const Structu
 }
 
 /// The per-structure "why are there no indices" cell, or empty when the indices are usable.
-///
-/// The numeric columns above cannot carry this case: when the dose grid cannot resolve a thin
-/// target, PaddickCI/R50/GI/DSC are all legitimately 0 and render as "-", which is exactly what an
-/// organ-at-risk renders. The reason travels in `StructureDoseStats::indicesUnavailableReason`, and
-/// the CLI and both CSVs already print it. The table had no column for it, so in the mixed case —
-/// one measurable target and one unmeasurable — the aggregate is valid with an empty note, the
-/// aggregate-level note row stays blank, and the thin target's reason reached no GUI surface at all.
-/// A reader then sees four dashes and concludes "not a target", not "not measurable on this grid".
+/// Why the numeric columns above cannot carry this case: see
+/// `StructureDoseStats::indicesUnavailableReason`.
 inline std::string doseStatsNoteCell(const StructureDoseStats& s) {
     return s.indicesUnavailableReason;
 }

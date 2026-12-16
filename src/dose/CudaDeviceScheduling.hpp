@@ -8,10 +8,10 @@ constexpr unsigned int cudaDeviceScheduleBlockingSyncBit = 0x4u;
 
 /// Puts the CUDA primary context of the current device in blocking-sync scheduling mode, so that
 /// cudaStreamSynchronize/cudaDeviceSynchronize park the calling thread on a futex instead of
-/// busy-polling the GPU. CudaRayTracer::depths() syncs once per beam from each OpenMP worker, so
-/// with the default cudaDeviceScheduleAuto (which spins whenever CUDA contexts <= logical CPUs)
-/// eight workers burned 662% CPU (957 s of user time against 150 s of wall) while the device was
-/// the bottleneck and starved the serial CPU phases of the same run.
+/// busy-polling the GPU. CudaRayTracer::depths() syncs once per beam from each OpenMP worker,
+/// so with the default cudaDeviceScheduleAuto (which spins whenever CUDA contexts <= logical
+/// CPUs) the workers spin while the device is the bottleneck. See docs/dose.md,
+/// "Blocking-sync device scheduling".
 ///
 /// Thread-safe, and idempotent in the normal case: once blocking sync is confirmed in effect, later
 /// calls are a single atomic load. A FAILED attempt is not latched - the dose funnels call this

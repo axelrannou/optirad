@@ -168,10 +168,7 @@ void DoseStatsPanel::renderPlanQuality() {
     ImGui::Separator();
     ImGui::TextUnformatted("Plan quality indices");
     ImGui::SameLine();
-    // ASCII only: the app's sole font is ProggyClean via AddFontDefault, which has no U+2014 and
-    // renders it as '?'. An em dash here would turn the sentence that exists to stop a reader
-    // treating these numbers as clinical into "estimated dose ? not clinical".
-    // `RenderedGuiStrings.AreAsciiOnly` (tests/gui) enforces this for every ImGui call in src/gui.
+    // ASCII only — see the font constraint at Application.cpp's AddFontDefault call.
     ImGui::TextDisabled("(geometric descriptors on estimated dose - not clinical)");
 
     if (!m_quality.valid) {

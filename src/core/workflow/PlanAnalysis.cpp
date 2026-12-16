@@ -62,57 +62,15 @@ constexpr int kIsoLevelTenths[kNumIsoLevels] = {10, 9, 8, 7, 6, 5, 4, 3, 2};
 /// (dropping voxels that are exactly on the level) while 0.7 lands one ulp LOW — `44.099999999999994`
 /// against a level of `44.1` — which ADMITS voxels strictly below the level that belong to no shell.
 ///
-/// IMPACT, MEASURED — this is a latent-bug fix, not a value-changing one. All 37 patients on disk
-/// with an RTDOSE were compared (rx from the RTPLAN through the importer's own predicate, thresholds
-/// against the actual decoded dose buffer): 14 of 37 have at least one level whose threshold double
-/// differs between the two forms, but the number of voxels sitting exactly on a moved level is ZERO
-/// in every one of the 37 (0 across 264 M dose voxels), and V_RI is identical at all nine levels for
-/// all 37. The closest any voxel comes to a moved level is 1.20e-11 Gy (4D_LUNG_ANON41964, rx 48) and
-/// 2.99e-4 Gy (Burdenko-022, rx 61.8) — at least 10^3 ulps away everywhere. So no reported index on
-/// any plan on disk moves. What the fix removes is the misclassification that fires WHEN a shell
-/// lands exactly on a level, which vendor data quantised to 0.01 Gy by DoseGridScaling can produce —
-/// the rx = 63 fixture below is exactly that case, and it is why the exact form is used rather than
-/// left as a theoretical concern.
-///
-/// The two candidate repairs are NOT equivalent, and the exact form was chosen over a tolerance:
-///  * `prescribedDose · k / 10.0` changes only *which double* approximates the level; it never
-///    changes what the level means. For every whole-Gy prescription it is bit-for-bit the
-///    correctly-rounded double of the decimal level: exhaustively over rx = 1…1000 Gy × the nine
-///    levels (9000 pairs) it mismatches 0 times, where `(k/10.0)·rx` mismatches 2149 and
-///    `(rx/10.0)·k` mismatches 2020. (Regenerate: see "Isodose threshold rounding" in docs/core.md,
-///    which records the exact command.) A voxel can then only be affected if it sits within one ulp
-///    of the level — which is precisely the set the bug was dropping or admitting.
-///  * A relative tolerance (`d >= thr * (1 - eps)`) instead ADMITS A BAND: it also counts voxels
-///    that are genuinely below the level by up to `eps · thr`, so it changes which voxels belong to
-///    the isodose as a function of a constant nobody commissioned. It cannot be tuned to be safe in
-///    both directions — any eps large enough to rescue 50.4 against 50.400000000000006 also lets in
-///    real dose below the level — and in a reporting path that promise would be unfalsifiable.
-///
-/// Residual, stated rather than hidden, and stated AGAINST A NAMED REFERENCE (the two readings
-/// differ, and "within one ulp" without saying which is meaningless):
-///  * Against the EXACT BINARY value of `rx · k` divided by ten, the integer form is the correctly
-///    rounded double 86.0 % of the time and never further than one ulp (0 pairs beyond 1 ulp) over a
-///    deterministic lattice of 40 000 prescriptions in 0.5…100 Gy × the nine levels.
-///  * Against the correctly-rounded DECIMAL level — the physically meaningful one, since a plan
-///    states "80 % of 63 Gy" as a decimal and a vendor stores 0.01 Gy integers — it is exact 77.7 %
-///    of the time, 570 of those same 360 000 pairs are beyond one ulp, and the worst gap is 2 ulp.
-///  Either way it is the best of the three orderings tested (`rx·k/10`, `(rx/10)·k`, `(k/10)·rx`);
-///  none is correctly rounded for every double, and making it so would need decimal or `long double`
-///  arithmetic in a path whose float-ordering is otherwise load-bearing for reproducibility.
-///
-/// KNOWN-CLEAN ALTERNATIVE, recorded so the next reader does not have to rediscover it (and NOT
-/// implemented — it would change the comparison from doubles to integers and is out of scope here):
-/// compare in stored cGy units, `round(d / scaling) >= round(rx * k * 100 / 10)`. Because DICOM dose
-/// lives on a 0.01 Gy grid, both sides are integers and the comparison is exact — no ulp question at
-/// all. It requires DoseGridScaling to reach this path, which it currently does not.
+/// IMPACT: a latent-bug fix, not a value-changing one. On every plan on disk no reported
+/// index moves — the cohort measurement, the ulp residuals against both named references,
+/// the rejected tolerance-band alternative and the cGy-exact alternative are all in
+/// docs/core.md, "Isodose threshold rounding" (which carries the regeneration commands).
 inline double isoThreshold(int k, double prescribedDose) {
-    // k == 10 IS the prescription: return it unchanged. DEFENSIVE, not load-bearing for this cohort:
-    // `rx * 10 / 10` differs from rx for 14.46 % of doubles drawn uniformly from [0.5, 1000] Gy, but
-    // for NONE of the 99 996 prescriptions on a 0.1 Gy grid up to 10 000 Gy, and none of the 37
-    // prescriptions in data/dicom/ (all of which satisfy rx * 10 / 10 == rx; two of them, 67.65 and
-    // 65.999901 Gy, are not on the 0.1 Gy grid but are still identity-stable). Kept because the
-    // reference isodose must be the prescription itself, not an approximation of it, and the branch
-    // is free. `PlanQualityIndices.ReferenceIsodoseIsThePrescriptionItself` covers it.
+    // k == 10 IS the prescription: return it unchanged. The reference isodose must be the
+    // prescription itself, not an approximation of it. Defensive, not load-bearing for any
+    // cohort on disk — see docs/core.md, "Isodose threshold rounding". Pinned by
+    // `PlanQualityIndices.ReferenceIsodoseIsThePrescriptionItself`.
     if (k == 10) return prescribedDose;
     return prescribedDose * static_cast<double>(k) / 10.0;
 }
@@ -129,10 +87,8 @@ std::array<size_t, kNumIsoLevels> countIsoLevels(const double* doseData, size_t 
     for (size_t k = 0; k < kNumIsoLevels; ++k)
         thresholds[k] = isoThreshold(kIsoLevelTenths[k], prescribedDose);
 
-    // Chunk-local integer counts combined serially after the parallel region. OpenMP has no
-    // reduction clause for std::array, and integer addition is associative and commutative, so
-    // the combined result is bit-identical for every thread schedule — and for a sequential
-    // build, where the pragma is simply ignored.
+    // Chunk-local integer counts combined serially after the parallel region; OpenMP has
+    // no reduction clause for std::array. See the integer-accumulator note above.
     std::array<size_t, kNumIsoLevels> counts{};
     #pragma omp parallel
     {
@@ -158,12 +114,10 @@ double voxelVolumeCm3(const Grid& grid) {
 /// Whether the resample fast path's fallbacks should be reported. Opt-in via the environment
 /// (`OPTIRAD_LOG_RESCALE_FALLBACK=1`), same convention as `OPTIRAD_FULL_PRECISION` in the CLI.
 ///
-/// WHY NOT `Logger::debug`: `Logger::debug` is compiled in only when `DEBUG` is defined, and NO
-/// build configuration in this tree defines it — not Release, not RelWithDebInfo, and not even
-/// `-DCMAKE_BUILD_TYPE=Debug` (CMake adds `-g`, never `-DDEBUG`). Every `Logger::debug` call in
-/// src/ is therefore inert everywhere, so a debug-level log cannot make a runtime decision
-/// observable to anyone. The fallback design was documented as observable; this is what makes the
-/// claim true.
+/// WHY NOT `Logger::debug`: `Logger::debug` is inert in EVERY build configuration in this
+/// tree — it is gated on DEBUG, which no CMakeLists.txt or .cmake defines (even
+/// -DCMAKE_BUILD_TYPE=Debug adds only -g). A debug-level log here would be unobservable.
+/// Full derivation: docs/core.md, "Volume conventions".
 ///
 /// WHY ONCE PER REASON: the resample runs once per target inside an OpenMP region over structures,
 /// so an unthrottled log would print per-target noise on every plan that declines. One line per
@@ -209,9 +163,7 @@ std::string bodySourceOf(const Structure& structure) {
 
 /// Inclusive dose-index range `[lo, hi]` along ONE axis that a masked CT index claims.
 /// `lo > hi` means the CT index is unreachable on the dose lattice. The sentinels are the widest
-/// possible inverted interval, so a fold of real ranges with `min`/`max` cannot be corrupted by
-/// them (an early version used lo = 1 / hi = 0 and silently widened every range that started at
-/// dose index 0 or 1).
+/// possible inverted interval, so a min/max fold of real ranges cannot be corrupted by them.
 struct AxisRange {
     int32_t lo = INT32_MAX;
     int32_t hi = INT32_MIN;
@@ -244,13 +196,9 @@ struct AxisPreimage {
 /// and the tie decides which residue class of CT indices is reachable (see the unreachable-slice
 /// note in PlanAnalysis.hpp).
 ///
-/// Built by ONE forward scan of the dose axis — `doseN` evaluations, so a few hundred calls for the
-/// whole Burdenko grid and, crucially, a cost independent of the mask size. An earlier version
-/// seeded each preimage at the dose index nearest the CT voxel's own centre and walked outwards;
-/// that is wrong whenever the CT is coarser than the dose grid, where the preimage of a CT index is
-/// a long run that is not centred on that seed, and the walk silently missed part of it — it
-/// disagreed with the reference on randomised cases, always by claiming MORE dose voxels than the
-/// reference did. The forward scan has no seed to get wrong.
+/// Built by ONE forward scan of the dose axis (doseN evaluations, cost independent of mask
+/// size). Do not replace it with a seed-and-walk from each CT voxel's nearest dose index: when
+/// the CT is coarser than the dose grid the preimage is a long run not centred on that seed.
 ///
 /// Contiguity is *verified*, not assumed: a constant-spacing axis-aligned map makes each preimage a
 /// single run, but if the data ever says otherwise (negative spacing, degenerate grid) the scan
@@ -332,14 +280,6 @@ std::vector<size_t> PlanAnalysis::resampleTargetMaskOntoDoseGrid(
     // dose voxel per unit of volume ratio, and `max(1, .)` floors that at 1 per axis so a CT finer
     // than (or matched to) the dose grid contributes its own size rather than an inflated multiple.
     //
-    // This replaces an earlier bound of prod_a (ceil(|ctSp[a]/doseSp[a]|) + 1), which is a sound
-    // upper bound on the per-axis preimage but charges +1 per axis even when the CT is FINER, where
-    // the true per-axis factor is 1. On the cohort that mis-declined essentially every real plan: a
-    // 0.75 mm CT against a 1 mm dose grid scored 8x its true emission and fell back to a scan 7x
-    // slower than the path it had just rejected. The estimate here is deliberately conservative in
-    // the same direction as the old bound (it never under-counts a coarse-CT blow-up), it just does
-    // not over-count a fine one.
-    //
     // SCOPE OF THE GUARANTEE — the fast path is never slower than the reference ONLY for masks below
     // roughly 60 % of the dose grid. At emission factor 1 the fast path's cost is O(mask) PLUS a
     // dose-grid-sized bitmap, so once mask/doseN passes ~0.6 the bitmap dominates and the fast path
@@ -400,11 +340,10 @@ std::vector<size_t> PlanAnalysis::resampleTargetMaskOntoDoseGrid(
     // dose voxel nearest to it" map is NOT: it keeps one dose voxel per CT voxel, so it under-counts
     // V_TV when the CT is coarser and over-counts it — overlap sampling — when the dose grid is.)
     //
-    // Dedupe is a bitmap over the dose grid (1 bit per voxel, 1.7 MB for a 13.7 M-voxel Burdenko
-    // dose grid) rather than a std::set — the set was already removed once for being slow — and
-    // rather than sort+unique, which would cost an O(V log V) sort of up to 13.7 M indices per
-    // target. The emission order is mask order; the only consumers count voxels and the counts are
-    // integers, so ordering cannot move a result. It is deterministic for a given mask.
+    // Dedupe uses `DoseIndexBitmap` (see its doc) rather than sort+unique, which would
+    // cost an O(V log V) sort of up to one index per dose voxel per target. Emission
+    // order is mask order; the only consumers count voxels, so ordering cannot move a
+    // result, and it is deterministic for a given mask.
     std::vector<size_t> mapped;
     mapped.reserve(ctVoxels.size());
     DoseIndexBitmap seen(doseN);
@@ -484,8 +423,6 @@ std::vector<StructureDoseStats> PlanAnalysis::computeStats(
 
     // Voxel counts on the DOSE grid at each isodose level (1.0, 0.9 … 0.2 × Rx). One pass over
     // the dose grid serves every target; index 0 is the reference isodose, index 5 the 50 % one.
-    // (This replaces the previous single ">= prescribed dose" scan, whose result was computed
-    // and never read.)
     const std::array<size_t, kNumIsoLevels> isoCounts =
         countIsoLevels(doseData, doseSize, prescribedDose);
 
@@ -647,28 +584,13 @@ std::vector<StructureDoseStats> PlanAnalysis::computeStats(
             // volume smaller than the target it contains). So the target mask is resampled onto
             // the dose lattice here, and V_TV, V_TV,RI and V_PI,i are counted there.
             //
-            // The resampling is the nearest-neighbour CT→dose map the pencil-beam engine uses, so
-            // the target's dose-lattice footprint is consistent across the codebase. Each dose
-            // voxel takes the value of the nearest CT voxel centre, which keeps V_TV a volume
-            // *estimate of the target* rather than a count of CT voxels that happen to touch one.
-            // It is computed by `resampleTargetMaskOntoDoseGrid` (source-driven, O(mask)) rather
-            // than by `Grid::resampleMaskNearestToGrid` (target-driven, O(dose grid)) because this
-            // runs once per target inside an OpenMP region; the two return the same index set, and
-            // the engine's copy is deliberately left alone so its footprint cannot drift.
-            //
-            // Flat-index convention: both sides use FIRST-COMPONENT-FASTEST order
-            // (idx = i + j·nx + k·nx·ny — Structure::rasterizeContourOnSlice for the CT mask,
-            // DoseMatrix::at for the dose data, decoded identically in the sampling loop above).
-            // This is NOT the
-            // row-major order the CT/electron-density *volume data* is stored in (docs/dose.md);
-            // the two coincide only for isotropic spacing with a permutation-symmetric target.
-            // Scope: V_TV is the target's footprint on the dose grid, and V_RI (isoCounts) is
-            // counted over the whole dose grid. Both are therefore "as much of it as the dose
-            // grid covers", which is the only comparison that keeps the CI bound meaningful.
-            // `comparisonGrids` deliberately does NOT trim this mask: it restricts the Dx/Vx
-            // sampling to the region shared by every loaded grid, but the isodose volumes here
-            // are whole-grid quantities by definition, so restricting V_TV to a common region
-            // while V_RI spans the whole grid would mix scopes instead of lattices.
+            // The resampling is the engine's own nearest-neighbour CT→dose map, applied by
+            // `resampleTargetMaskOntoDoseGrid` (see its doc for why a second implementation).
+            // Both sides use FIRST-COMPONENT-FASTEST flat indices (idx = i + j·nx + k·nx·ny),
+            // which is NOT the row-major order the CT volume data is stored in (docs/dose.md).
+            // V_TV is the target's dose-grid footprint and V_RI is a whole-grid quantity;
+            // `comparisonGrids` deliberately does NOT trim this mask — see docs/core.md,
+            // "Volume conventions".
             std::vector<size_t> tvOnDoseGrid =
                 resampleTargetMaskOntoDoseGrid(ctGrid, doseGrid, ctVoxels);
 
@@ -685,21 +607,10 @@ std::vector<StructureDoseStats> PlanAnalysis::computeStats(
                     tvOnDoseGrid.end());
             }
 
-            // A target with CT voxels and dose coverage can still have an EMPTY dose-lattice
-            // footprint, and that is not the same thing as a zero-conformity plan. When the dose
-            // spacing is an integer multiple of the CT spacing along an axis, only one residue
-            // class of CT indices is reachable by nearest neighbour: the map runs from the dose
-            // grid's side, so dose centres at 0, 2, 4 … mm on a shared origin hit CT indices 0, 2,
-            // 4 … and every odd CT slice is unreachable by aliasing (no tie is involved — a tie
-            // needs the origins offset by half a CT step, and only then does std::round's
-            // away-from-zero rule pick the winning class). A target thinner than one dose voxel
-            // along that axis therefore contributes nothing. V_TV = 0 would then silently report
-            // paddickCI = 0, r50 = 0 and gradientIndex = 0 — indistinguishable from a plan with no
-            // conformity at all, and in contradiction of the R50 ≥ 1 promise. Flag it instead:
-            // the indices stay 0 (there is nothing to divide), but the reason travels with them.
-            // Deliberately NO fallback to the CT lattice here — that is the mixed-lattice
-            // unsoundness the whole CI family exists to avoid — and no overlap sampling, which
-            // would inflate V_TV and change what the metric means.
+            // An EMPTY dose-lattice footprint is not a zero-conformity plan: nearest-
+            // neighbour resampling can miss a target thinner than the dose voxels along an
+            // axis entirely (see StructureDoseStats::paddickCI and docs/core.md, "Volume
+            // conventions"). Flag it; never fall back to the CT lattice or overlap-sample.
             if (tvOnDoseGrid.empty()) {
                 stats.indicesUnavailableReason =
                     "target thinner than the dose voxels along one axis - conformity indices "
@@ -800,16 +711,11 @@ PlanQualityIndices PlanAnalysis::computePlanQualityIndices(
     // focal brain plan) wins on size and the aggregate reports indices of the wrong structure.
     // If nothing passes the gate, the largest is still used and targetWellCovered says so.
     //
-    // "Was this structure's CI family measured?" is `targetVolumeDoseGridCm3 > 0`, not "any index
-    // is non-zero". The two differ in two ways that both matter:
-    //  * an OAR never enters the CI-family branch, so its value stays 0 and it can never be
-    //    mistaken for the plan's target however large it is (a HugeOAR bigger than every target is
-    //    the fixture that pins this);
-    //  * a target that WAS measured and whose indices are legitimately all zero — a plan where no
-    //    voxel anywhere reaches 20 % of the prescription, so every V_RI,i is empty — is still
-    //    selected and reported with `targetWellCovered == false`. Under the "any index non-zero"
-    //    reading that plan would report "no target available", which hides a badly-flagged target
-    //    behind an absence. A zero-dose plan must be loud, not absent.
+    // Eligibility is `targetVolumeDoseGridCm3 > 0`, NOT "any index is non-zero": an OAR can
+    // never have that field, so it cannot win the target slot however large it is; and a
+    // measured target whose indices are legitimately all zero (a zero-dose plan) is still
+    // selected and reported with targetWellCovered == false. A zero-dose plan must be loud,
+    // not absent. See docs/core.md, "How the aggregate picks its target and body".
     const StructureDoseStats* target = nullptr;
     const StructureDoseStats* bestCovered = nullptr;
     const StructureDoseStats* unmeasurableTarget = nullptr;
@@ -834,10 +740,8 @@ PlanQualityIndices PlanAnalysis::computePlanQualityIndices(
     if (bestCovered) target = bestCovered;
 
     if (!target || !body || bodyProvenanceConflict) {
-        // Name the real reason. The generic message is wrong in the case that matters most: a
-        // target whose indices were zeroed because the dose grid cannot resolve it does HAVE
-        // indices, and "needs one target with indices" sends the reader looking for a missing
-        // structure instead of a grid that is too coarse for the target.
+        // Name the real reason — see PlanQualityIndices::note for why the generic wording
+        // is wrong in the case that matters most.
         if (bodyProvenanceConflict)
             out.note = "unavailable: the structure set contains both an imported EXTERNAL and a "
                        "generated BODY, so the integral dose has no single provenance";

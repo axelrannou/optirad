@@ -61,16 +61,10 @@ DvhDeltaReport computeDvhDeltas(const DoseMatrix& reference,
                                 double prescribedDose = 60.0);
 
 /**
- * Dose-error sensitivity of a DVH endpoint (see the note below on what this is and is not).
- *
- * The metric family this replaces is "dose-difference-to-decision" (DDG), which converts a dose
- * error into a change in complication probability through a dose-response model and reports the
- * error large enough to flip a decision. That requires a dose-response function. OptiRad runs on
- * estimated, not commissioned beam data (`data/machines/machine_photons_TrueBeamSTx_6FFF.json`
- * says so in its own description field), and no commissioned response model ships with this
- * repository, so a DDG number produced here could not be presented as a clinical probability
- * without inventing one. What is implemented instead is the honest weaker form: the dose offset
- * that moves a chosen endpoint by a stated amount, with the response model supplied by the caller.
+ * Dose-error sensitivity of a DVH endpoint: the dose offset that moves a chosen endpoint by
+ * a stated amount, with the response model supplied by the caller. OptiRad ships no
+ * commissioned response model, so this is deliberately NOT a dose-difference-to-decision
+ * quantity — see docs/dose.md, "DoseDecisionMetrics".
  *
  * A dose-response function maps dose to the probability of the complication, e.g.
  *   TCP(d) = exp(-N * exp(-gamma * d))            (Poisson, with N clonogens and gamma sensitivity)
@@ -131,12 +125,8 @@ struct DecisionMetricReport {
  * The offset is applied to the whole dose grid, which is what a systematic calibration or
  * heterogeneity error looks like to a DVH; it is not a substitute for a spatially resolved error.
  *
- * Cost: every distinct offset needs one offset grid plus one `PlanAnalysis::computeStats` pass.
- * Evaluations are memoised by offset, so a single pass serves every structure and every requested
- * endpoint rather than one per pair: the worst case is ~34 passes total (the bisection depth plus
- * the two direction probes), not 34 x structures x endpoints. On a 500^3 clinical cube one offset
- * grid is ~1 GB, so the memoisation is what keeps this usable; if you still need less, request
- * fewer endpoints.
+ * Cost: one offset grid plus one `PlanAnalysis::computeStats` pass per distinct offset;
+ * evaluations are memoised by offset. See docs/dose.md, "DoseDecisionMetrics".
  */
 DecisionMetricReport computeDoseErrorSensitivity(const DoseMatrix& reference,
                                                  const PatientData& patient,

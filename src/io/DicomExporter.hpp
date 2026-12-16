@@ -34,25 +34,11 @@ public:
     /// Export a VMAT (dynamic arc) plan as a DICOM RT Plan file.
     ///
     /// Two control point layouts, selected by DicomContext::vmatCentreAngleLayout:
-    ///   - pair-boundary (default): each slice boundary appears as a pair of
-    ///     control points at the same gantry angle and cumulative weight,
-    ///     carrying the apertures of the slices before and after it. The MLC
-    ///     moves between slices at zero dose, so every slice is delivered with
-    ///     exactly the aperture the dose was computed with, and
-    ///     ImportedPlanConverter::toArcSequence reconstructs the sequence
-    ///     within DICOM DS field rounding. This is the proven-round-trip layout.
-    ///   - centre-angle (Eclipse-style, N + 2 CPs): one CP per slice at its
-    ///     centre angle with the cumulative weight, plus CPs at the arc ends.
-    ///     Re-import is lossless under the Voronoi/boundary-interval sampler in
-    ///     ImportedPlanConverter; export logs a warning.
-    /// Conventions (see docs/io.md — do not drift them):
-    ///   - FinalCumulativeMetersetWeight = 1.0; control point CumulativeMetersetWeight
-    ///     is the normalized cumulative weight in [0,1] (first CP 0, last CP 1).
-    ///   - Fraction group BeamMeterset is machine MU per fraction: arc MU (weight
-    ///     units) x Plan::machineMuPerWeight().
-    ///   - MLCX LeafJawPositions are [bankA..., bankB...] in mm at isocenter,
-    ///     matching the LeafPositionBoundaries ordering read by DicomImporter.
-    ///   - Multi-arc plans are multiple DYNAMIC beams in one fraction group.
+    /// pair-boundary (default, 2 x slices CPs, proven to round-trip through our importer)
+    /// or Eclipse-style centre-angle (N + 2 CPs, lossless only under the Voronoi sampler
+    /// in ImportedPlanConverter; export logs a warning).
+    /// Meterset, BeamMeterset, MLCX bank order and multi-arc encoding follow the conventions
+    /// in docs/io.md, "DicomExporter" — do not drift them.
     bool exportVmatPlan(const Plan& plan,
                         const ArcSequenceResult& sequence,
                         const DicomContext& context,

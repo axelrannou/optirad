@@ -139,12 +139,9 @@ public:
      * maximum is far below the prescription is therefore not the plan's whole-course dose at all -
      * it is a partial or boost-only grid.
      *
-     * This cannot be caught by the estimator's MAD/IQR fit-quality gate, and that is the point of
-     * checking it here: a partial grid can be internally *consistent* - a uniform scale over the
-     * region it covers - so its ratio distribution is tight, the fit comes back green, and the
-     * result is still the wrong reference entirely. The refusal is also the right verdict rather
-     * than a poorFit flag: the reference itself is untrustworthy, and no rescaling of the
-     * recomputation against a different dose makes physical sense.
+     * Deliberately a separate arm rather than a poorFit flag: a partial grid can be
+     * internally consistent, so its ratio distribution is tight and the fit comes back
+     * green while the reference is still the wrong one entirely.
      *
      * The check is one-sided (too LOW only): multi-course and boost plans legitimately carry an
      * RTDOSE maximum above the prescription. When the plan carries no prescription (ImportedPlan::

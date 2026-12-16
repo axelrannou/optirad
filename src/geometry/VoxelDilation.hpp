@@ -43,9 +43,9 @@ inline constexpr std::uint8_t kTaken     = 2u;
 /// Only the *frontier* is expanded each round: the whole target set on the first
 /// round, afterwards only the voxels claimed by the previous round. Since the
 /// per-round neighbourhood only ever shrinks, expanding the entire enlarged set
-/// (as earlier versions did) cannot yield a voxel the frontier-only version did
-/// not already yield, so the two are equivalent while the frontier version does
-/// O(newly added) work per round instead of O(total) work.
+/// cannot yield a voxel the frontier-only version did not already yield, so the
+/// two are equivalent while the frontier version does O(newly added) work per
+/// round instead of O(total) work.
 ///
 /// Membership is answered from a flat byte grid over the linear index space
 /// rather than a balanced tree, and the frontier scan is OpenMP-parallel. The
@@ -67,11 +67,7 @@ inline constexpr std::uint8_t kTaken     = 2u;
 ///     ny*nx*nz - 1;
 ///   - out-of-range entries of `allVoxelIndices` are inert, as they were before
 ///     (they could only ever be looked up, never emitted).
-/// This differs from the previous `std::set`-based version, which expanded
-/// out-of-range target indices too and so added their modulo-neighbours whenever
-/// those happened to lie in the patient surface. That behaviour was an artefact
-/// of unvalidated input rather than an intent, and it is not reproduced here;
-/// callers must not rely on out-of-range indices seeding anything.
+/// Callers must not rely on an out-of-range index seeding anything.
 ///
 /// @param targetVoxelIndices   0-based linear indices of target voxels
 /// @param allVoxelIndices      0-based linear indices of all structure voxels (patient surface)
@@ -131,8 +127,7 @@ inline std::vector<size_t> dilateVoxels(
 
     // ---- Seed the result with the target ------------------------------------
     // The target belongs to the result whether or not it lies inside the patient
-    // surface, exactly as in the previous set-based version. Duplicates are
-    // removed by the final sort/unique (the old code got that from std::set).
+    // surface. Duplicates are removed by the final sort/unique.
     //
     // enlargedList starts as the target as given, so out-of-range indices stay in
     // the result even though they are never expanded from (see the class doc).
@@ -272,10 +267,7 @@ inline std::vector<size_t> dilateVoxels(
         frontier.swap(nextFrontier);
     }
 
-    // No trailing "done" here: the caller closes the progress line with the
-    // resulting voxel count, exactly as it did for the previous version.
-
-    // Same contract as the previous std::set-based version: ascending, unique.
+    // Contract: ascending, unique.
     std::sort(enlargedList.begin(), enlargedList.end());
     enlargedList.erase(std::unique(enlargedList.begin(), enlargedList.end()), enlargedList.end());
     return enlargedList;

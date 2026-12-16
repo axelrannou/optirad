@@ -52,9 +52,8 @@ inline std::string sanitizeFilename(const std::string& name) {
 ///                        pairs with the Dx/Vx samples. Without it, PaddickCI and R50 cannot be
 ///                        reproduced from the volumes in this row whenever the grids differ.
 ///   Note               non-empty when PaddickCI/R50/GI/DSC could NOT be measured for this target,
-///                      and why. Without it a zeroed index family reads as "a plan with no
-///                      conformity" when the truth is "not measurable on this dose grid" — the
-///                      thin-target / unreachable-slice case. Empty for every measurable structure.
+///                      and why (see StructureDoseStats::indicesUnavailableReason). Empty for every
+///                      measurable structure.
 /// CI is the legacy coverage ratio (fraction of the target reaching the reference isodose),
 /// NOT Paddick's index — read PaddickCI for that.
 inline void writeDoseStatsCsvHeader(std::ofstream& f) {
@@ -118,12 +117,8 @@ inline void writePlanQualityCsvRow(std::ofstream& f, const std::string& doseName
         // includes PrescriptionIsAssumed — with no indices computed, no divisor was ever applied, so
         // claiming "assumed" or "stated" here would both be wrong and would break the width.
         for (int i = 0; i < 18; ++i) f << ',';
-        // The reason comes from computePlanQualityIndices, which names the specific cause. A
-        // hardcoded generic string here would re-introduce the defect the note exists to remove: a
-        // target whose indices were zeroed because the dose grid cannot resolve it DOES have
-        // indices, and "needs one target with indices" sends the reader hunting for a missing
-        // structure instead of a grid too coarse for the target. The generic wording is only a
-        // last resort for a note that was never set.
+        // The reason comes from computePlanQualityIndices, which names the specific cause;
+        // the generic wording is only a last resort for a note that was never set.
         f << ',' << csvQuote(q.note.empty()
               ? std::string("unavailable: ") + PlanQualityIndices::kGenericUnavailableNote
               : q.note) << '\n';

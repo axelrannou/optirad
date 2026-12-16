@@ -42,15 +42,9 @@ public:
 
 private:
     /**
-     * Create a binary body mask for a single axial slice.
-     * Thresholds at huThreshold, then flood-fills exterior from borders
-     * to produce a solid body envelope (internal cavities filled).
-     *
-     * @param ctData       Raw CT data pointer
-     * @param nRows, nCols Slice dimensions (dims[0], dims[1])
-     * @param sliceIdx     Slice index (k)
-     * @param huThreshold  HU threshold
-     * @return 2D binary mask (nRows * nCols), indexed as [col * nRows + row], true = body
+     * Thresholds at huThreshold, then flood-fills exterior from the borders to produce a
+     * solid body envelope.
+     * @return mask indexed as [col * nRows + row] — Volume::at's order, not DICOM's.
      */
     static std::vector<bool> createSliceMask(const int16_t* ctData,
                                               size_t nRows, size_t nCols,
@@ -58,23 +52,14 @@ private:
                                               int16_t huThreshold);
 
     /**
-     * Flood-fill exterior air from slice borders.
-     * Marks all non-body pixels reachable from borders as exterior.
-     * Remaining non-body pixels are internal cavities → filled.
-     *
-     * @param mask       In/out binary mask (modified in place)
-     * @param nRows, nCols Slice dimensions
+     * Marks non-body pixels reachable from the borders as exterior; the remaining non-body
+     * pixels are internal cavities and become BODY. In place.
      */
     static void floodFillExterior(std::vector<bool>& mask, size_t nRows, size_t nCols);
 
     /**
-     * Keep only the largest 4-connected component in the binary mask.
-     * Performs connected-component labeling via BFS, then zeroes out
-     * all components except the largest one (the patient body).
-     * This removes couch, table, and small disconnected artifacts.
-     *
-     * @param mask       In/out binary mask (modified in place)
-     * @param nRows, nCols Slice dimensions
+     * Keeps only the largest 4-connected component (BFS labelling), removing couch, table
+     * and small artifacts. In place.
      */
     static void keepLargestComponent(std::vector<bool>& mask, size_t nRows, size_t nCols);
 
