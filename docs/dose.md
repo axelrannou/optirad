@@ -882,18 +882,29 @@ differs. Two of the columns in the table follow from that algebra alone:
 with `ctest -R SlabPhantomBenchmark -V` — `SlabBenchmark`'s `printComparison` prints, per case, the
 fit window, the WEL shift, the best rigid shift, the fit residual, `max |ratio−1|` and the
 scatter-free deviation, followed by a per-depth table. The **gap** column below is not printed: it is
-the WEL shift minus the best rigid shift, derived here from the two printed columns.
+the WEL shift minus the best rigid shift, derived here from the two printed columns. The gap and the
+*residual after shift* are properties of that **fit**, not of the engine — read them as such.
 
-| case | WEL shift | fitted rigid shift | **gap** | residual after shift | max \|slab/water − 1\| | scatter-free (tripwire) |
-|------|-----------|--------------------|---------|----------------------|------------------------|-------------------------|
+| case | WEL shift | fitted rigid shift | **gap** *(fit artifact)* | residual after shift | max \|slab/water − 1\| | scatter-free (tripwire) |
+|------|-----------|--------------------|--------------------------|----------------------|------------------------|-------------------------|
 | water–lung–water | −35 mm | −23.2 mm | **11.8 mm** | 0.33 % | 6.7 % *(analytic)* | ≤ 7.2e-7 *(identity)* |
 | water–bone–water | +20 mm | +13.45 mm | **6.6 mm** | 0.15 % | 3.9 % *(analytic)* | ≤ 4.0e-7 *(identity)* |
 
-The finding that is *not* analytic, and is the headline of this harness, is the **gap** column. The
-model attenuates along water-equivalent depth but diverges along geometric depth, and the two
-scalings disagree: after the best rigid shift the lung curve still does not sit where its own WEL
-scaling puts it, and the residual is only 0.33 %, so the discrepancy is a genuine internal
-inconsistency of the model rather than noise. That gap is engine-dependent and non-analytic.
+The **gap** column is not a finding, and it is not evidence that the model's WEL handling and its
+inverse-square handling disagree. `compareSlabAgainstWater` aligns the normalised slab curve to
+`waterN(d + shift)` using a **shift** only, while the two curves differ by a slowly-varying
+**multiplicative** factor: the engine's `(SAD/geoDist)²` is carried on geometric depth in the slab
+curve and on `d + shift` in the reference. A shift cannot absorb a multiplicative mismatch, so the fit
+settles at a compromise position and leaves a residual behind. The 0.33 % and 0.15 % residuals are
+what survives that compromise — they do not separate a genuine internal inconsistency from noise, and
+the 11.8 mm / 6.6 mm gaps are the coordinates of that compromise, not measured physics errors. The
+canonical statement of this, including the scatter-free refit that removes the gaps, is requirement 3
+of *Requirements carried into the collapsed-cone work (R5)* below; it is not restated here.
+
+What the harness establishes is mostly negative, and that is its purpose: a laterally uniform slab
+cannot say anything about interface physics — every deviation it produces is either analytic
+(`max |slab/water − 1|`) or an identity (`scatter-free`). Its value is the tripwires listed at the end
+of this section, which fire when an engine *acquires* interface or lateral physics.
 
 Separately, versus homogeneous water at the *same geometric depth*, distal dose at 200 mm
 (normalised at 30 mm) is water 0.395, lung 0.450 (+14 %), bone 0.366 (−7 %) — the correct physical

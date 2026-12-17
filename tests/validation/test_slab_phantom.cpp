@@ -51,11 +51,14 @@ namespace {
 //     of interface physics. It is retained as a TRIPWIRE (a collapsed-cone engine would break it,
 //     and precision or interpolation changes can only shrink it), not as evidence.
 //
-// THE ACTUAL FINDING is the gap between the fitted rigid shift and the WEL shift: -23.2 mm against
-// -35 mm for lung, +13.45 mm against +20 mm for bone, with fit residuals of 0.33 % and 0.15 %. That
-// gap is non-analytic and genuinely engine-dependent: it says the model's WEL handling and its
-// inverse-square handling are mutually INCONSISTENT — the depth scaling it applies to attenuation
-// does not agree with the depth scaling it applies to divergence. Promote that number, not the 1e-7.
+// The gap between the fitted rigid shift and the WEL shift (-23.2 mm against -35 mm for lung,
+// +13.45 mm against +20 mm for bone, residuals 0.33 % and 0.15 %) is NOT a finding, and do not
+// promote it. It is a property of the fit, not of the model: compareSlabAgainstWater aligns the two
+// curves with a SHIFT only, while they differ by a slowly-varying MULTIPLICATIVE factor - the
+// engine's (SAD/geoDist)^2 is carried on geometric depth in the slab curve and on d + shift in the
+// reference waterN. A shift cannot absorb a multiplicative mismatch, so the fit lands at a
+// compromise and leaves a residual; the gap is where that compromise sits. Canonical statement:
+// docs/dose.md, "Requirements carried into the collapsed-cone work (R5)", requirement 3.
 //
 // The laterally inhomogeneous case is ALSO an identity, and an earlier revision of this header called
 // it a measurement. With a lung column occupying only part of the beam, dose(v) = SUM_b K(v,b)*d_v
