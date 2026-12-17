@@ -98,8 +98,9 @@ std::unique_ptr<PatientData> DicomImporter::importImages(
         Logger::info("CT volume loaded: " + std::to_string(ctVolume->size()) + " voxels");
         patientData->setCTVolume(std::move(ctVolume));
         
-        // Convert to electron density
-        if (status) status("Converting CT to electron density");
+        // Convert to electron density. The status line is the one place this caveat reaches the
+        // user: the density it produces is shown downstream as if it were a patient property.
+        if (status) status("Converting CT to electron density (generic, uncalibrated)");
         patientData->convertHUtoED();
         Logger::info("Converted HU to electron density");
     }

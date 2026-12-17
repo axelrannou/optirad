@@ -764,11 +764,15 @@ struct SlabPhantomConfig { double resolutionMm = 2.5, fieldSizeMm = 100.0, bixel
     std::string machineName = "Generic"; std::vector<SlabLayer> layers; };  // empty = homogeneous
 class SlabPhantom {
     static constexpr int kHuWater = 0, kHuLung = -700, kHuBone = 1000;  // HU->RED knots
-    static double redOfKnot(int hu);
+    static double redOfHu(int hu);            // pass-through to PatientData::relativeElectronDensity
     static SlabPhantomResult compute(const SlabPhantomConfig& = {});
     // Vertical-line WEL at lateral position xMm; does NOT model diverging-ray path length.
+    // Integrates the VOXEL-QUANTISED layer thickness; resolutionMm <= 0 selects nominal thicknesses.
     static double waterEquivalentDepth(const std::vector<SlabLayer>&, double depthMm,
-                                       double xMm = 0.0);
+                                       double xMm = 0.0, double resolutionMm = 2.5);
+    // Thickness layer `index` actually occupies after the voxel grid quantises it.
+    static double quantisedLayerThickness(const std::vector<SlabLayer>&, size_t index,
+                                          double resolutionMm = 2.5);
 };
 SlabComparison compareSlabAgainstWater(const SlabPhantomResult& slab, const SlabPhantomResult& water,
         double normalizeDepthMm = 30.0, double sampleStepMm = 1.0,
@@ -782,9 +786,58 @@ distal window and reports `bestShiftMm` against `expectedWelShiftMm`; the shift-
 derived from the geometry (`|expectedWelShiftMm| + 20 mm`), not hard-coded, so a thicker slab cannot
 silently clamp it.
 
-Densities are Hounsfield values fed through `PatientData::convertHUtoED()`, so the REDs are the
-codebase's own mapping knots (water 1.000, lung 0.300, bone 1.400) rather than invented numbers.
-`SlabPhantomTest.DensityKnotsMatchTheEngineHlut` pins the duplicated knots against the real HLUT.
+`waterEquivalentDepth` integrates the thickness the engine actually sees, not the nominal layer
+thickness. The CT fill assigns each voxel the material of the layer containing its depth **start**, so
+a layer whose boundaries leave the voxel grid is quantised to it; predicting with nominal thicknesses
+describes a phantom the engine never built and makes the 1e-4 scatter-free tripwire fire as a false
+positive. The two agree exactly when every quotient `boundary / resolutionMm` is exact in double
+arithmetic — a condition on the **binary representability of `resolutionMm`**, not on whether the
+boundaries are multiples of it. A dyadic resolution (2.5, the shipped value) makes every grid multiple
+exact; a non-representable one such as 0.7 does not, and there the harness can differ from the fill by
+one voxel per boundary. `SlabPhantomConfig::resolutionMm` is public, so this is reachable by
+configuration. The exact condition is stated once at `snapUp` in `SlabPhantom.cpp`; the measured bound
+is `SlabPhantomTest.NonRepresentableResolutionDivergesByOneVoxelPerBoundary`. Bit equality on the shipped
+grid is why `SlabPhantomTest.GridAlignedStacksAreUnaffectedByQuantisation` demands it. The
+quantised path is pinned by
+`SlabPhantomTest.NonAlignedLayerIsQuantisedToTheVoxelGrid` and, end to end, by
+`SlabBenchmark.NonAlignedSlabStaysWithinTheScatterFreeGate`: on a 51.25 mm lung slab at 75 mm the
+scatter-free deviation is 3.43e-3 with nominal WEL (34× over the gate) and 2.06e-5 with the quantised
+one. Regenerate with `ctest -R SlabPhantomBenchmark -V`, which prints both.
+
+`SlabLayer::hu` is any int16 value, not only a knot: the density comes from
+`PatientData::relativeElectronDensity`, the same curve the engine applies to the CT, so a layer can
+be specified the way real CT reports it (status of that curve: `docs/core.md`, *HU → Electron Density
+Conversion*). `SlabPhantomTest.DensityKnotsMatchTheEngineHlut`
+pins the knots as literal numbers and `SlabPhantomTest.HarnessDensityMatchesASecondImplementation`
+compares the harness query against a second implementation of the same five knots — a drift guard on
+the knots, not evidence that the curve is right, since both carry the same five knots.
+
+**Where the anatomy HU come from.** `SlabBenchmark.AnatomySlab*` uses HU −812, 243 and 909 — lung,
+rib and dense-bone values — because they are what CT reports, not knots of the curve. None of the
+three is a knot, and none is a *measurement of a specific structure* used as a phantom input; each is
+a value that occurs in the cohort under `data/dicom/`. The figures below were measured against that
+cohort read-only (76 patients, 76 RTSTRUCT files, 213 distinct ROI names; ROI statistics are
+voxel-centre polygon interiors). They are **attributed — not reproducible by a single in-repo
+command**: `data/dicom/` is gitignored and no HU-statistics script ships with it, so the scope of each
+number has to be stated rather than regenerated.
+
+- **−812** is the measured median of a lung ROI: it is exactly the `Poumon_D` median of `patient22` and
+  the `Poumon_G` median of `patient36`. Across the 44 patients carrying those ROIs, lung-ROI medians
+  span −955…−646. Whole-CT HU-band medians are lower and narrower: the −950…−500 band gives −919…−796 over
+  all 76 patients (−906…−892 for the four `4D_LUNG` patients alone), and −900…−500 gives −863…−771
+  (−863…−828 for `4D_LUNG`). So −812 is a real lung-ROI median, not a band median.
+- **243** is inside the rib ROI range: `Cotes_D`/`Cotes_G` medians are 109…291 over the four patients
+  that carry them. Whole-CT bone-band medians over HU 100…1500 span 188…819 across all 76 (194…252 for
+  `4D_LUNG`), with band p10 of 108…151 (113…117 for `4D_LUNG`). 243 is therefore representative of
+  cancellous/rib bone in this cohort, not of a single delineated structure.
+- **909** is *not* the mandible median. The cohort does carry a `Mandibule` ROI, in `JOHN_DOE`, and its
+  measured median is 994 HU (p10 122, p90 1659 over 22,951 voxels); clipping the ROI to the diagnostic
+  HU range −1024…3071 moves it to 990, so read it as ≈990 HU. 909 lies inside that ROI's interdecile
+  range and inside the HU 100…1500 band, so it is a plausible dense-bone value — but it is not that
+  ROI's median and must not be quoted as one.
+
+None of this says the densities those HU produce are correct; what the curve is and what it is not:
+`docs/core.md`, *HU → Electron Density Conversion*.
 
 #### Slab heterogeneity characterisation
 
@@ -921,6 +974,36 @@ The tests in `tests/validation/test_slab_phantom.cpp` split three ways:
 expected to break.** That is their purpose: they are the tripwires for "this engine now has interface
 and lateral physics". Re-baseline them only with real reference data and physics sign-off — do not
 widen them to make a build pass.
+
+#### Requirements carried into the collapsed-cone work (R5)
+
+Three things established while pinning this harness that R5's specification must not lose. They are
+recorded here rather than in code comments because they constrain a future design, not this one.
+
+1. **The density curve defines the patient surface, so it is not a free input.**
+   `SSDCalculator::computeSSD` takes the first voxel with `density > densityThreshold`, threshold 0.05.
+   Under the current HU→RED curve that is the first voxel with **HU ≥ −950** (RED 0.05083); HU −951
+   gives 0.04984 and is still air. Pin the boundary that way — one HU *above* the crossing value, not
+   "HU ≈ −951". Changing the low-HU end of the curve moves that boundary **discontinuously**, which
+   changes the mean per-ray SSD and moves the kernel entry `PencilBeamEngine` selects by nearest SSD.
+   The `Generic` machine carries **501 kernel entries at SSD 500…1000 in 1 mm steps**
+   (`data/machines/machine_photons_Generic.json`), so at 1 mm granularity a sub-millimetre surface
+   shift changes the selected entry routinely — that is the *expected* behaviour, not a rare hazard.
+   R5's tests must therefore **pin the selected kernel index**, not infer it from geometry.
+2. **Radiological depth and local density scaling must be separate named quantities.** R5 will scale
+   kernel width and scatter strength by density as well as attenuating along WEL. If both consume one
+   shared "density" input, a perturbation cannot be applied to one and not the other, and no test can
+   attribute a deviation to either. Name them distinctly in the interface.
+3. **R5's acceptance criteria must not be built on the 11.8 mm / 6.6 mm gap above.** That gap is an
+   artifact of the comparison statistic, not a measured physics error: refitting the same curves after
+   dividing the inverse-square factor out of *both* of them puts the fitted shift on the WEL shift to
+   within the resolution of the fit — gap 0.00 mm for lung and 0.00 mm for bone, where the rigid-shift
+   scan steps by 0.05 mm (`kShiftStepMm` in `compareSlabAgainstWater`), so "0.00" means *within one
+   0.05 mm step*, not exact. *Attributed, not reproducible by a single in-repo command*:
+   `printComparison` prints `expectedWelShiftMm` and `bestShiftMm` for lung and bone, so the gap of the
+   *un*fitted comparison is available (the table above derives it from those two columns), but the
+   scatter-free refit variant is printed nowhere. A regeneration command for these two numbers is
+   needed before they can be quoted as reproducible.
 
 ### Regression anchors and how a dose sum is quoted
 

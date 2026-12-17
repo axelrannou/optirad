@@ -13,32 +13,67 @@
 
 namespace optirad {
 
+double SlabPhantom::redOfHu(int hu) {
+    // Must stay a pass-through to the engine's curve. A duplicated knot table here would let the
+    // harness predict from the same numbers it is checked against, so a uniformly wrong curve would
+    // still produce a passing harness.
+    return PatientData::relativeElectronDensity(hu);
+}
+
 namespace {
 
-/// Knots of `PatientData::convertHUtoED()`, duplicated here so the harness can report the RED a
-/// configured HU actually produces. `test_slab_phantom` asserts these agree with the engine's own
-/// conversion, so the two cannot drift apart silently.
-constexpr int kKnotHu[5] = {-1000, -700, 0, 100, 1000};
-constexpr double kKnotEd[5] = {0.001, 0.300, 1.000, 1.100, 1.400};
+/// Snap a depth [mm] below the surface up to the voxel grid. This is the fill's own rule: a voxel
+/// belongs to the layer whose half-open depth range contains the voxel's START, so a boundary a few
+/// ULPs above a grid multiple still admits the voxel that starts on it. Any tolerance here would
+/// snap that boundary DOWN to the multiple and predict a phantom the fill does not build.
+///
+/// CANONICAL statement of the grid invariant; elsewhere by cross-reference only. `ceil(b / res)`
+/// selects the same voxel the fill selects exactly when the QUOTIENT `b / res` is exact in double
+/// arithmetic - which is NOT the same condition as "b is a multiple of res". The dividing line is the
+/// binary representability of `res`, not the magnitude or alignment of b: when `res` is a finite
+/// binary fraction the quotient of a grid multiple is exact and the two agree at every boundary;
+/// otherwise the quotient can land a ULP off an integer and this snaps one voxel away from the fill.
+/// `kSlabDefaultResolutionMm` is such a fraction and is the only resolution this codebase uses, but
+/// `SlabPhantomConfig::resolutionMm` is public, so the divergent regime is reachable by
+/// configuration. Worked examples are pinned by
+/// `SlabPhantomTest.NonRepresentableResolutionDivergesByOneVoxelPerBoundary`; docs/dose.md, "WaterPhantom
+/// and SlabPhantom", states the consequence for the expected WEL.
+inline double snapUp(double depthMm, double res) { return std::ceil(depthMm / res) * res; }
 
 } // namespace
 
-double SlabPhantom::redOfKnot(int hu) {
-    for (int k = 0; k < 5; ++k)
-        if (kKnotHu[k] == hu) return kKnotEd[k];
-    throw std::runtime_error("SlabPhantom::redOfKnot: " + std::to_string(hu) +
-                             " is not a knot of the HU->RED map; use kHuWater/kHuLung/kHuBone");
+double SlabPhantom::quantisedLayerThickness(const std::vector<SlabLayer>& layers, size_t index,
+                                            double resolutionMm) {
+    const double nominal = layers[index].thicknessMm;
+    if (!(resolutionMm > 0.0)) return nominal;
+
+    // Boundaries of the layer as the CT fill sees them: the voxel grid, snapped outward, because a
+    // voxel takes the material of the layer containing its depth START (see SlabPhantom::compute).
+    double lo = 0.0;
+    for (size_t l = 0; l < index; ++l) lo += layers[l].thicknessMm;
+    const double hi = lo + nominal;
+    const double qLo = snapUp(lo, resolutionMm);
+    const double qHi = snapUp(hi, resolutionMm);
+    // No "already on the grid" shortcut: deciding alignment with a tolerance misfires on a boundary
+    // a few ULPs above a multiple (see the invariant at snapUp). Snapping both boundaries up
+    // independently does NOT merely widen a layer - a layer can widen, shrink, or vanish; what is
+    // conserved is the total path length across the stack, because every boundary snaps to the same
+    // grid line. A zero thickness is not only a sub-voxel layer ending on a grid line: it also covers
+    // any layer whose two boundaries land on the same one, and the CT fill agrees - it gives that
+    // layer's material to no voxel at all.
+    return std::max(0.0, qHi - qLo);
 }
 
 double SlabPhantom::waterEquivalentDepth(const std::vector<SlabLayer>& layers, double depthMm,
-                                        double xMm) {
+                                         double xMm, double resolutionMm) {
     double wel = 0.0;
     double remaining = depthMm;
-    for (const auto& layer : layers) {
+    for (size_t l = 0; l < layers.size(); ++l) {
         if (remaining <= 0.0) break;
-        const double t = std::min(layer.thicknessMm, remaining);
+        const SlabLayer& layer = layers[l];
+        const double t = std::min(quantisedLayerThickness(layers, l, resolutionMm), remaining);
         // A layer that does not cover this lateral line is water along it.
-        const double red = (xMm >= layer.xMinMm && xMm < layer.xMaxMm) ? redOfKnot(layer.hu) : 1.0;
+        const double red = (xMm >= layer.xMinMm && xMm < layer.xMaxMm) ? redOfHu(layer.hu) : 1.0;
         wel += t * red;
         remaining -= t;
     }
@@ -162,6 +197,7 @@ SlabPhantomResult SlabPhantom::compute(const SlabPhantomConfig& cfg) {
 
     SlabPhantomResult out;
     out.layers = cfg.layers;
+    out.resolutionMm = res;
     out.surfaceY = origin[1];
     out.dose = std::make_shared<DoseMatrix>();
     *out.dose = [&] {
@@ -182,7 +218,7 @@ SlabPhantomResult SlabPhantom::compute(const SlabPhantomConfig& cfg) {
                                       out.surfaceY + cfg.depthMm, 1.0);
     out.welDepthMm.reserve(out.centralAxis.position.size());
     for (double y : out.centralAxis.position)
-        out.welDepthMm.push_back(waterEquivalentDepth(cfg.layers, y - out.surfaceY));
+        out.welDepthMm.push_back(waterEquivalentDepth(cfg.layers, y - out.surfaceY, 0.0, res));
 
     return out;
 }
@@ -256,7 +292,7 @@ SlabComparison compareSlabAgainstWater(const SlabPhantomResult& slab,
     const double d0 = slab.centralAxis.position.front() - slab.surfaceY;
     const double d1 = slab.centralAxis.position.back() - slab.surfaceY;
     for (double d = d0; d <= d1 + 1e-9; d += sampleStepMm) {
-        const double wel = SlabPhantom::waterEquivalentDepth(slab.layers, d);
+        const double wel = SlabPhantom::waterEquivalentDepth(slab.layers, d, 0.0, slab.resolutionMm);
         SlabComparison::Point p;
         p.depthMm = d;
         p.welMm = wel;
@@ -285,7 +321,8 @@ SlabComparison compareSlabAgainstWater(const SlabPhantomResult& slab,
     out.fitDepthMinMm = post.front()->depthMm;
     out.fitDepthMaxMm = post.back()->depthMm;
 
-    out.expectedWelShiftMm = SlabPhantom::waterEquivalentDepth(slab.layers, d1) - d1;
+    out.expectedWelShiftMm =
+        SlabPhantom::waterEquivalentDepth(slab.layers, d1, 0.0, slab.resolutionMm) - d1;
 
     // Fixed-order scan for the rigid shift minimising the SSE. Sequential by construction, so the
     // result is bit-reproducible; no OpenMP reduction is involved.

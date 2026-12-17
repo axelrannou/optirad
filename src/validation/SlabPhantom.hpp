@@ -9,8 +9,17 @@
 
 namespace optirad {
 
+/// Voxel size the slab harness uses unless configured otherwise. Shared by `SlabPhantomConfig` and
+/// the water-equivalent-depth maths, which must quantise to the same grid the CT is built on.
+inline constexpr double kSlabDefaultResolutionMm = 2.5;
+
 /**
  * One slab of the phantom: a depth range, a density, and an optional lateral extent.
+ *
+ * `hu` is any int16 Hounsfield value, not only a knot of the HU->RED map: the density comes from
+ * `PatientData::relativeElectronDensity`, so a layer can be specified the way real CT reports it
+ * (a lung median near HU -812, a rib at HU 243 - the values the anatomy cases in
+ * `test_slab_phantom.cpp` use).
  *
  * `xMinMm`/`xMaxMm` are patient x in mm (the beam axis is at x = 0). Left at their defaults the
  * layer spans the whole field, which is the classic laterally uniform slab. Restricting them makes
@@ -23,13 +32,13 @@ namespace optirad {
  */
 struct SlabLayer {
     double thicknessMm = 0.0;
-    int hu = 0;   ///< Hounsfield units of the layer (see SlabPhantom::kHuWater/kHuLung/kHuBone)
+    int hu = 0;   ///< Hounsfield units of the layer (any int16 value; see SlabPhantom::redOfHu)
     double xMinMm = -std::numeric_limits<double>::infinity();  ///< lateral start [mm, patient x]
     double xMaxMm = std::numeric_limits<double>::infinity();   ///< lateral end [mm, patient x]
 };
 
 struct SlabPhantomConfig {
-    double resolutionMm      = 2.5;
+    double resolutionMm      = kSlabDefaultResolutionMm;
     double fieldSizeMm       = 100.0;
     double bixelWidthMm      = 5.0;
     double isocenterDepthMm  = 100.0;   // SSD = SAD - isocenterDepthMm
@@ -46,6 +55,9 @@ struct SlabPhantomResult {
     std::shared_ptr<DoseMatrix> dose;
     double surfaceY = 0.0;              // y of the phantom surface [mm]
     std::vector<SlabLayer> layers;      // as configured
+    /// Voxel size the CT (and therefore the material boundaries) was built on [mm]. Carried in the
+    /// result so `waterEquivalentDepth` can be replayed on a curve without re-deriving it.
+    double resolutionMm = kSlabDefaultResolutionMm;
 
     /// Central-axis depth-dose sampled at (x, z) = (0, 0) from the surface to `depthMm`.
     DoseCurve centralAxis;
@@ -64,21 +76,21 @@ struct SlabPhantomResult {
  * homogeneous water phantom exactly (same CT, same grid, same structures), which is what makes
  * the homogeneous-reduction check in the test suite a real gate.
  *
- * Densities are Hounsfield units converted by `PatientData::convertHUtoED()`, so the REDs
- * here are the codebase's own mapping knots, not invented values — see kHuWater/kHuLung/
- * kHuBone and docs/core.md, "HU → Electron Density Conversion".
+ * Densities are Hounsfield units converted by `PatientData::relativeElectronDensity`, the same
+ * curve the engine applies to the CT, so any HU the phantom carries is expressed the way real
+ * anatomy is. Status of that curve: docs/core.md, "HU -> Electron Density Conversion".
+ * kHuWater/kHuLung/kHuBone are its knots, provided because they are exact.
  */
 class SlabPhantom {
 public:
-    /// Hounsfield knots of the codebase HU->RED map (`PatientData::convertHUtoED`).
+    /// Hounsfield knots of the codebase HU->RED map (`PatientData::relativeElectronDensity`).
     static constexpr int kHuWater = 0;      // RED 1.000
     static constexpr int kHuLung  = -700;   // RED 0.300
     static constexpr int kHuBone  = 1000;   // RED 1.400
 
-    /// Relative electron density of a configured HU under the codebase HU->RED map.
-    /// Kept in sync with the knots in `PatientData::convertHUtoED()`; only the knot values
-    /// (which is all this harness uses) are exact - intermediate HUs are not interpolated here.
-    static double redOfKnot(int hu);
+    /// Relative electron density of a configured HU under the codebase HU->RED map. A pass-through
+    /// to the engine's own curve, so it accepts any HU and cannot disagree with the dose calculation.
+    static double redOfHu(int hu);
 
     /// Throws on failure.
     static SlabPhantomResult compute(const SlabPhantomConfig& config = {});
@@ -86,8 +98,23 @@ public:
     /// Water-equivalent depth [mm] at geometric depth `depthMm` below the surface, on the lateral
     /// line `xMm` (default: the central axis). Layers whose [xMinMm, xMaxMm) range excludes `xMm`
     /// do not contribute, so a restricted layer reads as water along an unaffected line.
+    ///
+    /// `resolutionMm` is the voxel size the phantom is built on. The engine assigns each voxel the
+    /// material of the layer containing its depth START, so a layer whose boundaries leave that grid
+    /// is quantised to it; the expected WEL must integrate the quantised thickness or it predicts a
+    /// phantom the engine never built. Pass <= 0 to get the nominal (unquantised) thicknesses.
     static double waterEquivalentDepth(const std::vector<SlabLayer>& layers, double depthMm,
-                                       double xMm = 0.0);
+                                       double xMm = 0.0,
+                                       double resolutionMm = kSlabDefaultResolutionMm);
+
+    /// Thickness [mm] layer `index` actually occupies after the voxel grid quantises it, i.e. the
+    /// path length the engine sees on a line covered by that layer. Equal to the nominal thickness
+    /// whenever the fill's voxel assignment and `ceil(boundary / resolutionMm)` agree - the exact
+    /// condition is stated at `snapUp` in SlabPhantom.cpp. Public because a WEL deviation is only
+    /// attributable to a boundary if the per-layer thickness can be stated on its own;
+    /// `waterEquivalentDepth` is its only production caller.
+    static double quantisedLayerThickness(const std::vector<SlabLayer>& layers, size_t index,
+                                          double resolutionMm = kSlabDefaultResolutionMm);
 };
 
 /**

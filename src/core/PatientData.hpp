@@ -66,11 +66,19 @@ public:
     bool isValid() const { return hasValidCT(); }
     
     // HU to relative-electron-density conversion via a piecewise-linear HLUT. The lung/fat/soft-
-    // tissue segments keep the physical 1 + HU/1000 density ramp (validated against vendor
-    // doses); only the air floor (0.001 instead of 0) and the bone segment are corrected, with
-    // HU 1000 -> 1.400 per Schneider et al. (Phys. Med. Biol. 41:111, 1996) and a clamp above.
-    // Water (HU 0) is pinned to exactly 1.000. Monotone, continuous, branchless per-voxel lookup.
+    // tissue segments keep the physical 1 + HU/1000 density ramp; only the air floor (0.001 instead
+    // of 0) and the bone segment are corrected, with HU 1000 -> 1.400 per Schneider et al.
+    // (Phys. Med. Biol. 41:111, 1996) and a clamp above. Water (HU 0) is pinned to exactly 1.000.
+    // Monotone, continuous, branchless per-voxel lookup. The curve itself is
+    // relativeElectronDensity(); this is the evaluation machinery.
     void convertHUtoED();
+
+    /// Relative electron density of a single CT Hounsfield value: the ONE implementation of the
+    /// codebase's HU->RED curve. convertHUtoED() evaluates it once per int16_t value into its
+    /// lookup table, and anything outside the engine that must predict what density an HU produces
+    /// (the slab harness, tests) calls this rather than carrying its own copy of the knots.
+    /// Status of the curve: docs/core.md ("HU -> Electron Density Conversion").
+    static double relativeElectronDensity(int hu);
     
 private:
     std::unique_ptr<Patient> m_patient;

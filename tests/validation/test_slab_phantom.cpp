@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -101,15 +103,110 @@ constexpr double kNormalizeDepthMm = 30.0;   // upstream of the 75 mm interface
 constexpr double kSlabTopMm = 75.0;
 constexpr double kSlabBottomMm = 125.0;
 
+// HU -> RED implemented independently of the source from the five knots in docs/core.md, "HU ->
+// Electron Density Conversion". Deliberately the knot-interpolation form, NOT the per-segment closed
+// forms printed in that table: the doc's algebra is equivalent but rounds differently and disagrees
+// with the shipped curve at 621 of the 65,536 int16 values (docs/core.md says so). Written in a
+// different shape from the implementation (explicit segment search, no shared code) so a mistake in
+// one does not reproduce in the other. Same five knots as the engine, so this is a drift guard on the
+// knots, not an independent check that the curve is right;
+// `DensityKnotsMatchTheEngineHlut` pins the same knots as literal numbers.
+double refRed(int hu) {
+    constexpr int kHu[5] = {-1000, -700, 0, 100, 1000};
+    constexpr double kRed[5] = {0.001, 0.300, 1.000, 1.100, 1.400};
+    if (hu <= kHu[0]) return kRed[0];
+    if (hu >= kHu[4]) return kRed[4];
+    int k = 0;
+    while (k + 1 < 5 && hu > kHu[k + 1]) ++k;
+    return kRed[k] + (kRed[k + 1] - kRed[k]) * (hu - kHu[k]) / double(kHu[k + 1] - kHu[k]);
+}
+
+/// Layer-HU-vs-expected-WEL assertion mode: the radiological path length to a grid-aligned depth,
+/// built voxel by voxel from the layer HU list - each voxel takes the material of the layer
+/// containing its depth START (the rule the CT fill applies) and its density from `refRed`. It calls
+/// neither `SlabPhantom::waterEquivalentDepth` nor the engine's curve, so it can be used to check
+/// the harness's own arithmetic at HU that are not knots of the curve.
+///
+/// Only valid where `depthMm` is a multiple of `res`: that is the only place the harness's linear
+/// interpolation inside a layer and this voxel sum agree exactly.
+double welFromLayerHu(const std::vector<SlabLayer>& layers, double depthMm, double res,
+                      double xMm = 0.0) {
+    const long n = std::lround(depthMm / res);
+    double wel = 0.0;
+    for (long i = 0; i < n; ++i) {
+        const double start = i * res;
+        int hu = 0;                       // past the configured stack: water
+        bool covered = true;
+        double acc = 0.0;
+        for (const auto& layer : layers) {
+            const double prev = acc;
+            acc += layer.thicknessMm;
+            if (start >= prev - 1e-9 && start < acc - 1e-9) {
+                hu = layer.hu;
+                covered = xMm >= layer.xMinMm && xMm < layer.xMaxMm;
+                break;
+            }
+        }
+        wel += res * (covered ? refRed(hu) : 1.0);
+    }
+    return wel;
+}
+
+/// Voxels the CT fill assigns to layer `index`: voxel i covers depth i*res and takes the layer whose
+/// half-open [bounds[l], bounds[l+1]) contains it (SlabPhantom::compute). A direct transcription of
+/// the fill's own test, so it is the truth the harness's snapping is measured against.
+double fillThickness(const std::vector<SlabLayer>& stack, size_t index, double res) {
+    std::vector<double> bounds(stack.size() + 1, 0.0);
+    for (size_t l = 0; l < stack.size(); ++l) bounds[l + 1] = bounds[l] + stack[l].thicknessMm;
+    const long n = static_cast<long>(std::ceil(bounds.back() / res)) + 4;
+    long hits = 0;
+    for (long i = 0; i < n; ++i) {
+        const double depth = static_cast<double>(i) * res;
+        for (size_t l = 0; l < stack.size(); ++l)
+            if (depth >= bounds[l] && depth < bounds[l + 1]) {
+                if (l == index) ++hits;
+                break;
+            }
+    }
+    return static_cast<double>(hits) * res;
+}
+
+/// Index of the first voxel the fill places at or above depth `b`: the fill's own boundary rule,
+/// derived without `ceil(b / res)`.
+long fillBoundaryIndex(double b, double res) {
+    long i = static_cast<long>(std::floor(b / res));
+    if (i < 0) i = 0;
+    while (static_cast<double>(i) * res < b) ++i;
+    return i;
+}
+
+/// Checks the harness's own WEL curve against `welFromLayerHu` at every grid-aligned sample depth.
+void expectWelCurveMatchesLayerHu(const SlabPhantomResult& r, double stepMm = 2.5) {
+    ASSERT_FALSE(r.welDepthMm.empty());
+    ASSERT_NEAR(r.resolutionMm, stepMm, 1e-12) << "the reference sums whole voxels";
+    int checked = 0;
+    for (size_t i = 0; i < r.centralAxis.position.size(); ++i) {
+        const double d = r.centralAxis.position[i] - r.surfaceY;
+        if (std::abs(d / stepMm - std::nearbyint(d / stepMm)) > 1e-9) continue;
+        EXPECT_NEAR(r.welDepthMm[i], welFromLayerHu(r.layers, d, stepMm), 1e-9)
+            << "at depth " << d << " mm";
+        ++checked;
+    }
+    EXPECT_GT(checked, 50) << "the curve is sampled at depths that are not on the voxel grid";
+}
+
 struct SlabRuns {
     SlabPhantomResult water;
     SlabPhantomResult lung;
     SlabPhantomResult bone;
     SlabPhantomResult lungColumn;
+    SlabPhantomResult anatomy;
+    SlabPhantomResult anatomyCoarse;
     SlabPhantomResult welNeutral;
     SlabPhantomResult welNeutralReversed;
     SlabComparison lungVsWater;
     SlabComparison boneVsWater;
+    SlabComparison anatomyVsWater;
 };
 
 // Lateral extent of the off-axis lung column used by the lateral-inhomogeneity case. The boundary
@@ -117,6 +214,17 @@ struct SlabRuns {
 // column edge and the field edge cannot be confused.
 constexpr double kColumnXMinMm = 0.0;
 constexpr double kColumnXMaxMm = 30.0;
+
+// Anatomy-like HU: what CT reports, not knots of the HU->RED curve. `SlabLayer::hu` accepts any
+// int16 value because the density comes from `PatientData::relativeElectronDensity`, and these
+// three exercise that. They are ATTRIBUTED values, not commissioning data (status of the curve:
+// docs/core.md, "HU -> Electron Density Conversion"). Where they came from, and how they sit
+// against the ROI and HU-band statistics of the cohort under data/dicom, is recorded in docs/dose.md
+// ("WaterPhantom and SlabPhantom", *Where the anatomy HU come from*); a measurement does not belong
+// in a test file.
+constexpr int kAnatomyLungHu = -812;
+constexpr int kAnatomyRibHu = 243;
+constexpr int kAnatomyDenseBoneHu = 909;
 // WEL-neutral column: 20 mm lung + 35 mm bone = 55 mm of path, spanning the same 75-130 mm depth
 // band as the other slabs. Both interfaces land on the 2.5 mm dose grid.
 constexpr double kWelNeutralStackMm = 55.0;
@@ -146,6 +254,30 @@ protected:
                                                         {kSlabBottomMm - kSlabTopMm, SlabPhantom::kHuLung,
                                                          kColumnXMinMm, kColumnXMaxMm},
                                                         {300.0 - kSlabBottomMm, SlabPhantom::kHuWater}}));
+        // Real-anatomy HU, not knots: a lung band at HU -812, a rib band at HU 243 and a dense-bone
+        // band at HU 909, all of which the harness could not express at all when densities were
+        // restricted to the five knots. Boundaries stay on the 2.5 mm grid so this case isolates the
+        // HU expressiveness from the quantisation issue.
+        r.anatomy = SlabPhantom::compute(slabConfig({
+            {kSlabTopMm, SlabPhantom::kHuWater},
+            {50.0, kAnatomyLungHu},
+            {25.0, kAnatomyRibHu},
+            {10.0, kAnatomyDenseBoneHu},
+            {300.0 - kSlabTopMm - 85.0, SlabPhantom::kHuWater}}));
+        // The same stack on a 5 mm grid. Every boundary is still a multiple of the resolution, and 5
+        // is exactly representable, so quantisation stays a no-op - but the RESULT now carries a
+        // resolution other than the default, which is what makes the `r.resolutionMm` guard in
+        // `expectWelCurveMatchesLayerHu` able to fail.
+        {
+            SlabPhantomConfig coarse = slabConfig({
+                {kSlabTopMm, SlabPhantom::kHuWater},
+                {50.0, kAnatomyLungHu},
+                {25.0, kAnatomyRibHu},
+                {10.0, kAnatomyDenseBoneHu},
+                {300.0 - kSlabTopMm - 85.0, SlabPhantom::kHuWater}});
+            coarse.resolutionMm = 5.0;
+            r.anatomyCoarse = SlabPhantom::compute(coarse);
+        }
         // WEL-NEUTRAL column: 20 mm lung (RED 0.300 -> 6.0 mm WEL) + 35 mm bone (RED 1.400 ->
         // 49.0 mm WEL) over a 55 mm path that water also counts as 55.0 mm. The column's
         // radiological depth is EXACTLY water's, with both boundaries on the 2.5 mm grid so
@@ -165,6 +297,7 @@ protected:
             {300.0 - kSlabTopMm - kWelNeutralStackMm, SlabPhantom::kHuWater}}));
         r.lungVsWater = compareSlabAgainstWater(r.lung, r.water, kNormalizeDepthMm);
         r.boneVsWater = compareSlabAgainstWater(r.bone, r.water, kNormalizeDepthMm);
+        r.anatomyVsWater = compareSlabAgainstWater(r.anatomy, r.water, kNormalizeDepthMm);
         g_runs = new SlabRuns(std::move(r));
 #endif
     }
@@ -218,9 +351,9 @@ TEST(SlabPhantomTest, WaterEquivalentDepthIsExact) {
     using S = SlabPhantom;
     const std::vector<SlabLayer> stack{{50.0, S::kHuLung}, {50.0, S::kHuBone}, {100.0, S::kHuWater}};
     // REDs are the codebase HU->RED knots: lung 0.300, bone 1.400.
-    EXPECT_DOUBLE_EQ(S::redOfKnot(S::kHuWater), 1.000);
-    EXPECT_DOUBLE_EQ(S::redOfKnot(S::kHuLung), 0.300);
-    EXPECT_DOUBLE_EQ(S::redOfKnot(S::kHuBone), 1.400);
+    EXPECT_DOUBLE_EQ(S::redOfHu(S::kHuWater), 1.000);
+    EXPECT_DOUBLE_EQ(S::redOfHu(S::kHuLung), 0.300);
+    EXPECT_DOUBLE_EQ(S::redOfHu(S::kHuBone), 1.400);
 
     EXPECT_DOUBLE_EQ(S::waterEquivalentDepth(stack, 0.0), 0.0);
     EXPECT_DOUBLE_EQ(S::waterEquivalentDepth(stack, 25.0), 7.5);            // 25 mm of lung
@@ -232,6 +365,243 @@ TEST(SlabPhantomTest, WaterEquivalentDepthIsExact) {
     EXPECT_DOUBLE_EQ(S::waterEquivalentDepth(stack, 250.0), 235.0);
 }
 
+// Every boundary above is a multiple of the 2.5 mm voxel grid, so quantisation must be a no-op
+// there - that is what keeps the engine anchors in this file meaningful. It must also be a no-op
+// bit-for-bit, not merely to tolerance: the quantised path is the one `compareSlabAgainstWater`
+// now uses, and if snapping perturbed an aligned stack then every deviation recorded in this file
+// would be a different measurement than the one it claims to be.
+TEST(SlabPhantomTest, GridAlignedStacksAreUnaffectedByQuantisation) {
+    using S = SlabPhantom;
+    const std::vector<std::vector<SlabLayer>> stacks = {
+        {{50.0, S::kHuLung}, {50.0, S::kHuBone}, {100.0, S::kHuWater}},
+        {{50.0, S::kHuLung, 10.0, 30.0}},
+        {{75.0, S::kHuWater}, {50.0, S::kHuLung}, {175.0, S::kHuWater}},
+        {{75.0, S::kHuWater}, {20.0, S::kHuLung, 0.0, 30.0},
+         {35.0, S::kHuBone, 0.0, 30.0}, {135.0, S::kHuWater}},
+    };
+    for (const auto& stack : stacks)
+        for (double d = 0.0; d <= 300.0 + 1e-9; d += 0.25)
+            for (const double x : {-40.0, 0.0, 10.0, 20.0, 29.999, 30.0}) {
+                const double nominal = S::waterEquivalentDepth(stack, d, x, 0.0);
+                const double quantised = S::waterEquivalentDepth(stack, d, x, 2.5);
+                ASSERT_EQ(std::memcmp(&nominal, &quantised, sizeof(double)), 0)
+                    << "depth " << d << " x " << x << ": " << nominal << " vs " << quantised;
+            }
+}
+
+// KNOWN LIMITATION, bounded. `SlabPhantomConfig::resolutionMm` is public, so a caller can pick a
+// resolution the harness was never run at. The snapping rule is exact when the QUOTIENT
+// `boundary / resolutionMm` is exact in double arithmetic, which is a property of the resolution's
+// binary representability and NOT of the boundary's depth or alignment: 10.5 is exactly 15 * 0.7, yet
+// 10.5 / 0.7 is 15.000000000000002, so ceil() returns 16 and the harness snaps one voxel further than
+// the fill. At the shipped 2.5 every quotient of a grid multiple is exact and the two agree
+// everywhere; at 0.7 they do not, and no tolerance fixes it - the boundary that misfires here is an
+// EXACT multiple, precisely the case `QuantisedThicknessMatchesTheVoxelFillAtUlpOffBoundaries`
+// forbids snapping down. So what is pinned is the BOUND, not agreement: one voxel per boundary, in
+// both directions.
+TEST(SlabPhantomTest, NonRepresentableResolutionDivergesByOneVoxelPerBoundary) {
+    using S = SlabPhantom;
+    const double bad = 0.7;    // not exactly representable
+    const double good = 2.5;   // dyadic: 5 * 2^-1
+
+    // The mechanism, stated as a fact rather than inferred from the sweep.
+    ASSERT_DOUBLE_EQ(15.0 * bad, 10.5) << "10.5 IS a multiple of 0.7 in real arithmetic";
+    ASSERT_GT(10.5 / bad, 15.0) << "and the quotient is still not exact in doubles";
+
+    // Per boundary, measured THROUGH the shipped function: on a two-layer stack whose first layer is
+    // `b` thick, `quantisedLayerThickness(..., 0, res)` is exactly the snapped position of `b`.
+    // Compared against the fill's own rule, at most one voxel apart - and misfiring in BOTH
+    // directions, so the bound is tight and not a systematic bias a one-sided correction could
+    // absorb. An epsilon inside the snap removes every overshoot: that is what makes this pin
+    // distinguish "the resolution is not representable" from "the snapping is too generous".
+    int above = 0, below = 0;
+    const auto snappedBoundary = [](double b, double res) {
+        const std::vector<SlabLayer> probe{{b, SlabPhantom::kHuWater}, {1e4, SlabPhantom::kHuWater}};
+        return SlabPhantom::quantisedLayerThickness(probe, 0, res);
+    };
+    for (const double res : {bad, good}) {
+        for (long k = 1; k <= 20000; ++k) {
+            const double b = static_cast<double>(k) * res;
+            const double snapped = snappedBoundary(b, res);
+            const double filled = static_cast<double>(fillBoundaryIndex(b, res)) * res;
+            ASSERT_LE(std::abs(snapped - filled), res + 1e-9) << "res " << res << " multiple " << k;
+            if (res == bad) { if (snapped > filled + 1e-9) ++above;
+                              if (snapped < filled - 1e-9) ++below; }
+            if (res == good) ASSERT_LE(std::abs(snapped - filled), 1e-9)
+                                  << "res " << res << " multiple " << k;
+        }
+        // Non-multiples too: the bound must not depend on the boundary being near a grid line.
+        for (long m = 1; m <= 20000; ++m) {
+            const double b = static_cast<double>(m) * 0.31;   // unrelated to either grid
+            const double snapped = snappedBoundary(b, res);
+            const double filled = static_cast<double>(fillBoundaryIndex(b, res)) * res;
+            ASSERT_LE(std::abs(snapped - filled), res + 1e-9) << "res " << res << " probe " << m;
+            if (res == bad) { if (snapped > filled + 1e-9) ++above;
+                              if (snapped < filled - 1e-9) ++below; }
+            if (res == good) ASSERT_LE(std::abs(snapped - filled), 1e-9)
+                                  << "res " << res << " probe " << m;
+        }
+    }
+    EXPECT_GT(above, 0) << "the bound is vacuous if the harness never overshoots at res 0.7";
+    EXPECT_GT(below, 0) << "the bound is vacuous if the harness never undershoots at res 0.7";
+
+    // Per layer: the thickness is the difference of TWO independently snapped boundaries, so the
+    // per-boundary bound composes to two voxels there - and at 2.5 the two agree exactly.
+    const std::vector<std::vector<SlabLayer>> stacks = {
+        {{10.5, S::kHuLung}, {20.0, S::kHuWater}},
+        {{42.0, S::kHuWater}, {77.0, S::kHuLung}, {79.42, S::kHuBone}, {77.78, S::kHuWater}},
+        {{75.0, S::kHuWater}, {51.25, S::kHuLung}, {173.75, S::kHuWater}},
+    };
+    for (const auto& stack : stacks) {
+        for (size_t l = 0; l < stack.size(); ++l) {
+            EXPECT_LE(std::abs(S::quantisedLayerThickness(stack, l, bad) -
+                               fillThickness(stack, l, bad)), 2.0 * bad + 1e-9)
+                << "layer " << l << " at res " << bad;
+            EXPECT_DOUBLE_EQ(S::quantisedLayerThickness(stack, l, good),
+                             fillThickness(stack, l, good))
+                << "layer " << l << " at the shipped resolution";
+        }
+        // What IS conserved at any resolution: snapping is monotone, so the per-layer thicknesses
+        // telescope and the stack still spans exactly the snapped path length. Individual layers may
+        // widen, shrink or vanish; the total does not.
+        double total = 0.0;
+        double nominal = 0.0;
+        for (const auto& layer : stack) nominal += layer.thicknessMm;
+        for (size_t l = 0; l < stack.size(); ++l) total += S::quantisedLayerThickness(stack, l, bad);
+        EXPECT_NEAR(total, std::ceil(nominal / bad) * bad, 1e-9) << "stack of " << stack.size();
+    }
+}
+
+// The engine assigns each voxel the material of the layer containing its depth START, so a layer
+// whose boundaries leave the voxel grid is quantised to it. The expected WEL must integrate the
+// thickness the engine actually built, or the harness predicts a phantom that does not exist and
+// the scatter-free gate in this file fires as a FALSE POSITIVE on perfectly good geometry.
+//
+// 51.25 mm of lung starting at 75 mm: the far boundary is half a voxel short of 126.25, so the
+// layer really occupies 52.5 mm. The nominal maths under-counts the lung by 1.25 mm, which at
+// RED 0.300 is 0.875 mm of WEL - and the engine's dose is a steep function of WEL there.
+TEST(SlabPhantomTest, NonAlignedLayerIsQuantisedToTheVoxelGrid) {
+    using S = SlabPhantom;
+    const std::vector<SlabLayer> stack{{75.0, S::kHuWater}, {51.25, S::kHuLung}, {173.75, S::kHuWater}};
+
+    EXPECT_DOUBLE_EQ(S::quantisedLayerThickness(stack, 0, 2.5), 75.0);   // aligned: untouched
+    EXPECT_DOUBLE_EQ(S::quantisedLayerThickness(stack, 1, 2.5), 52.5);   // snapped outward
+    EXPECT_DOUBLE_EQ(S::quantisedLayerThickness(stack, 2, 2.5), 172.5);
+    // A non-positive resolution is the explicit opt-out and returns the nominal value.
+    EXPECT_DOUBLE_EQ(S::quantisedLayerThickness(stack, 1, 0.0), 51.25);
+
+    // The DEFAULTED resolution argument must be the grid the CT is built on, not an opt-out. This
+    // stack is the shortest way to say so: on a grid-aligned stack both paths agree bit-for-bit, so
+    // every other default-argument call in this file would still pass if the default became 0.0.
+    EXPECT_DOUBLE_EQ(S::quantisedLayerThickness(stack, 1), 52.5);
+    EXPECT_DOUBLE_EQ(S::waterEquivalentDepth(stack, 200.0),
+                     S::waterEquivalentDepth(stack, 200.0, 0.0, 2.5));
+    EXPECT_NE(S::waterEquivalentDepth(stack, 200.0),
+              S::waterEquivalentDepth(stack, 200.0, 0.0, 0.0));
+
+    // Proximal to the interface nothing changes. Distal to it the quantised WEL is LOWER, because
+    // the extra half-voxel of lung displaces an equal thickness of water: the sign follows the
+    // density contrast, not the thickness change.
+    EXPECT_DOUBLE_EQ(S::waterEquivalentDepth(stack, 75.0, 0.0, 2.5),
+                     S::waterEquivalentDepth(stack, 75.0, 0.0, 0.0));
+    EXPECT_DOUBLE_EQ(S::waterEquivalentDepth(stack, 100.0, 0.0, 2.5),
+                     S::waterEquivalentDepth(stack, 100.0, 0.0, 0.0));
+    EXPECT_LT(S::waterEquivalentDepth(stack, 200.0, 0.0, 2.5),
+              S::waterEquivalentDepth(stack, 200.0, 0.0, 0.0));
+    // The difference is exactly the extra quantised thickness times the density contrast, and it is
+    // constant past the slab.
+    const double extra = S::quantisedLayerThickness(stack, 1, 2.5) - 51.25;   // 1.25 mm
+    EXPECT_NEAR(S::waterEquivalentDepth(stack, 200.0, 0.0, 2.5) -
+                S::waterEquivalentDepth(stack, 200.0, 0.0, 0.0),
+                extra * (S::redOfHu(S::kHuLung) - 1.0), 1e-12);
+    EXPECT_NEAR(S::waterEquivalentDepth(stack, 300.0, 0.0, 2.5) -
+                S::waterEquivalentDepth(stack, 300.0, 0.0, 0.0),
+                extra * (S::redOfHu(S::kHuLung) - 1.0), 1e-12);
+}
+
+// The outward snap must be the fill's own rule with NO tolerance on either side of it. A boundary a
+// few ULPs above a grid multiple admits the voxel that starts on that multiple, because the fill's
+// test is `depth >= bound`; a tolerance (or an epsilon inside the snap) pushes the boundary back DOWN
+// onto the multiple and hands that voxel to the layer below - the harness then predicts a phantom the
+// fill did not build, and the error is a whole voxel of the wrong material. `quantisedLayerThickness`
+// is therefore checked against a direct transcription of the fill's voxel test, which pins the
+// behaviour in both directions rather than favouring one convention.
+TEST(SlabPhantomTest, QuantisedThicknessMatchesTheVoxelFillAtUlpOffBoundaries) {
+    using S = SlabPhantom;
+
+    // 1.25 mm of lung starting at 76.25 mm, so its far boundary is 77.5 mm plus a few ULPs. The fill
+    // gives that layer the voxel starting at 77.5; a snapped-with-tolerance boundary gives it none.
+    const std::vector<SlabLayer> ulp{{76.25, S::kHuWater}, {1.25 + 1e-13, S::kHuLung},
+                                     {222.5, S::kHuWater}};
+    ASSERT_GT(76.25 + 1.25 + 1e-13, 77.5) << "the boundary must sit ABOVE the grid multiple";
+    ASSERT_DOUBLE_EQ(fillThickness(ulp, 1, 2.5), 2.5) << "the fill no longer gives this layer a voxel";
+    for (size_t l = 0; l < ulp.size(); ++l)
+        EXPECT_DOUBLE_EQ(S::quantisedLayerThickness(ulp, l, 2.5), fillThickness(ulp, l, 2.5))
+            << "layer " << l;
+
+    // The mirror case: the NEAR boundary exactly on a grid multiple, the far one a few ULPs above the
+    // next. A "both boundaries are on the grid, within tolerance" shortcut returns the nominal 2.5 mm
+    // here, while the fill hands this layer the voxel starting at 77.5 as well - 5 mm.
+    const std::vector<SlabLayer> ulp2{{75.0, S::kHuWater}, {2.5 + 1e-13, S::kHuLung},
+                                      {222.5, S::kHuWater}};
+    ASSERT_DOUBLE_EQ(75.0 / 2.5, 30.0) << "the near boundary must be exactly on the grid";
+    ASSERT_GT((75.0 + 2.5 + 1e-13) / 2.5, 31.0) << "the far boundary must sit ABOVE a grid multiple";
+    ASSERT_DOUBLE_EQ(fillThickness(ulp2, 1, 2.5), 5.0) << "the fill changed its voxel assignment";
+    for (size_t l = 0; l < ulp2.size(); ++l)
+        EXPECT_DOUBLE_EQ(S::quantisedLayerThickness(ulp2, l, 2.5), fillThickness(ulp2, l, 2.5))
+            << "layer " << l;
+
+    // The same identity on aligned, off-grid and ULP-off boundaries, so the rule cannot be "fixed"
+    // by a tolerance that only flatters one class of boundary.
+    const std::vector<std::vector<SlabLayer>> stacks = {
+        {{50.0, S::kHuLung}, {50.0, S::kHuBone}, {100.0, S::kHuWater}},
+        {{75.0, S::kHuWater}, {51.25, S::kHuLung}, {173.75, S::kHuWater}},
+        {{76.25, S::kHuWater}, {51.25 + 1e-13, S::kHuLung}, {172.5, S::kHuWater}},
+        {{97.29, S::kHuWater}, {89.62, S::kHuLung}, {35.59, S::kHuBone}, {46.64, S::kHuWater}},
+        {{109.84, S::kHuWater}, {86.39, S::kHuLung}, {51.27, S::kHuBone}},
+    };
+    for (const auto& stack : stacks)
+        for (size_t l = 0; l < stack.size(); ++l)
+            EXPECT_DOUBLE_EQ(S::quantisedLayerThickness(stack, l, 2.5), fillThickness(stack, l, 2.5))
+                << "layer " << l << " of a " << stack.size() << "-layer stack";
+}
+
+// The consequence that matters: on non-aligned geometry the engine's dose curve sits at the
+// QUANTISED WEL, so the scatter-free deviation the 1e-4 gate measures is orders of magnitude
+// smaller once the expected WEL matches the phantom the engine built. `compareSlabAgainstWater`
+// takes the resolution from the result, so replaying the SAME dose curves with `resolutionMm = 0`
+// re-runs the nominal-thickness arithmetic on identical dose.
+TEST_F(SlabBenchmark, NonAlignedSlabStaysWithinTheScatterFreeGate) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled";
+#endif
+    auto slab = SlabPhantom::compute(slabConfig({
+        {kSlabTopMm, SlabPhantom::kHuWater},
+        {51.25, SlabPhantom::kHuLung},
+        {300.0 - kSlabTopMm - 51.25, SlabPhantom::kHuWater}}));
+    // Assert the geometry the case depends on directly, so a change of alignment reports itself as
+    // that rather than as a deviation number someone will be tempted to widen.
+    ASSERT_NE(SlabPhantom::quantisedLayerThickness(slab.layers, 1, 2.5), 51.25)
+        << "the 51.25 mm layer is now grid-aligned, so this case no longer has a boundary to test";
+    ASSERT_DOUBLE_EQ(SlabPhantom::quantisedLayerThickness(slab.layers, 1, 2.5), 52.5);
+
+    const auto quantised = compareSlabAgainstWater(slab, g_runs->water, kNormalizeDepthMm);
+
+    slab.resolutionMm = 0.0;   // nominal-thickness arithmetic, on identical dose curves
+    const auto nominal = compareSlabAgainstWater(slab, g_runs->water, kNormalizeDepthMm);
+
+    std::cout << "non-aligned slab (51.25 mm lung at 75 mm): scatter-free deviation nominal WEL "
+              << nominal.maxScatterFreeDeviation << ", quantised WEL "
+              << quantised.maxScatterFreeDeviation << "\n";
+
+    EXPECT_LE(quantised.maxScatterFreeDeviation, 1e-4)
+        << "quantised expected WEL must track the phantom the engine builds";
+    EXPECT_GT(nominal.maxScatterFreeDeviation, 1e-4)
+        << "nominal thicknesses no longer mispredict the phantom the engine builds, so the "
+           "quantised path is doing nothing here";
+    EXPECT_GT(nominal.maxScatterFreeDeviation, 10.0 * quantised.maxScatterFreeDeviation);
+}
+
 // The knots duplicated in SlabPhantom.cpp must be the knots PatientData actually applies.
 // The lateral extent of a layer is half-open [xMinMm, xMaxMm), matching the CT fill in
 // SlabPhantom.cpp. The convention is only observable AT the boundaries, so pin them explicitly:
@@ -241,7 +611,7 @@ TEST(SlabPhantomTest, LateralExtentIsHalfOpen) {
     using S = SlabPhantom;
     // 50 mm of lung (RED 0.300) over x in [10, 30), water elsewhere.
     const std::vector<SlabLayer> stack{{50.0, S::kHuLung, 10.0, 30.0}};
-    const double lungW = 50.0 * S::redOfKnot(S::kHuLung);   // 15.0
+    const double lungW = 50.0 * S::redOfHu(S::kHuLung);   // 15.0
 
     EXPECT_DOUBLE_EQ(S::waterEquivalentDepth(stack, 50.0, 9.999), 50.0);   // below xMin: water
     EXPECT_DOUBLE_EQ(S::waterEquivalentDepth(stack, 50.0, 10.0), lungW);   // xMin is INCLUDED
@@ -257,6 +627,46 @@ TEST(SlabPhantomTest, LateralExtentIsHalfOpen) {
     EXPECT_DOUBLE_EQ(S::waterEquivalentDepth(stack, 20.0, 40.0), 20.0);
 }
 
+// The harness must predict density with the curve the ENGINE applies, not with a copy of it: a
+// duplicated knot table would let it predict from the numbers it is checked against. `redOfHu` is a
+// pass-through to `PatientData::relativeElectronDensity`, so what is pinned here is that
+// pass-through against `refRed` - a second implementation of the same five knots, written in a
+// different shape (explicit segment search, no shared code) so a mistake in one does not reproduce
+// in the other.
+//
+// That is a DRIFT guard, not a correctness guard: both transcriptions carry the same five knots, so
+// a uniformly wrong curve passes this and passes `DensityKnotsMatchTheEngineHlut` too. Only
+// `welFromLayerHu` rebuilds WEL by a different rule. What this test does close is the gap between
+// knots - the harness query is now compared to the engine's table at HU that are not knots.
+TEST(SlabPhantomTest, HarnessDensityMatchesASecondImplementation) {
+    // Knots, the values either side of every knot, and the arbitrary-HU anatomy cases below.
+    const int probes[] = {-32768, -1001, -1000, -999, -951, -950, -812, -701, -700, -699,
+                          -1, 0, 1, 99, 100, 101, 108, 243, 550, 909, 999, 1000, 1001, 32767};
+    for (const int hu : probes) {
+        EXPECT_DOUBLE_EQ(SlabPhantom::redOfHu(hu), refRed(hu)) << "HU " << hu;
+    }
+
+    // And the engine's own conversion must agree with the harness query, voxel by voxel.
+    Grid g;
+    g.setDimensions(static_cast<size_t>(std::size(probes)), 1, 1);
+    g.setSpacing(2.0, 2.0, 2.0);
+    g.setOrigin(Vec3{0, 0, 0});
+    auto ct = std::make_unique<Volume<int16_t>>();
+    ct->setGrid(g);
+    ct->allocate();
+    for (size_t i = 0; i < std::size(probes); ++i)
+        ct->data()[i] = static_cast<int16_t>(probes[i]);
+    PatientData patient;
+    patient.setCTVolume(std::move(ct));
+    patient.convertHUtoED();
+    const auto* ed = patient.getEDVolume();
+    ASSERT_NE(ed, nullptr);
+    for (size_t i = 0; i < std::size(probes); ++i)
+        EXPECT_DOUBLE_EQ(ed->data()[i], SlabPhantom::redOfHu(probes[i])) << "HU " << probes[i];
+}
+
+// The five knots, asserted as literal numbers. The test above compares against a reference derived
+// from the same constants it lists, so without this a knot could drift in BOTH and still pass.
 TEST(SlabPhantomTest, DensityKnotsMatchTheEngineHlut) {
     Grid g;
     g.setDimensions(5, 1, 1);
@@ -377,6 +787,84 @@ TEST_F(SlabBenchmark, BoneSlabDeviationFromWelFixedPoint) {
     // Same structural gate as the lung case: zero interface response once inverse square is removed.
     EXPECT_LE(c.maxScatterFreeDeviation, 1e-4)
         << "the model is now expected to have some interface response; re-baseline with MC data";
+}
+
+// --- real-anatomy HU: the harness can express what CT actually reports -------------------------
+
+// The density a layer carries comes from the engine's curve, so an arbitrary HU must produce exactly
+// what that curve says - interpolated, not snapped to a knot. HU 300, 99, 101 and -699 are not knots
+// and must not be rounded to one.
+TEST(SlabPhantomTest, ArbitraryLayerHuGetsTheEngineCurveValue) {
+    struct { int hu; double red; } cases[] = {
+        {kAnatomyLungHu, 0.18837333333333331},
+        {108,            1.1026666666666667},
+        {kAnatomyRibHu,  1.1476666666666668},
+        {kAnatomyDenseBoneHu, 1.3696666666666666},
+        {-699,           0.30099999999999999},
+        {99,             1.0990000000000002},
+        {101,            1.1003333333333334},
+    };
+    for (const auto& c : cases) {
+        EXPECT_DOUBLE_EQ(SlabPhantom::redOfHu(c.hu), c.red) << "HU " << c.hu;
+        EXPECT_DOUBLE_EQ(SlabPhantom::redOfHu(c.hu), refRed(c.hu)) << "HU " << c.hu;
+    }
+    // And a stack of them integrates to the WEL the reference predicts for it.
+    const std::vector<SlabLayer> stack{{50.0, kAnatomyLungHu}, {25.0, kAnatomyRibHu},
+                                       {10.0, kAnatomyDenseBoneHu}};
+    EXPECT_NEAR(SlabPhantom::waterEquivalentDepth(stack, 85.0),
+                50.0 * refRed(kAnatomyLungHu) + 25.0 * refRed(kAnatomyRibHu) +
+                    10.0 * refRed(kAnatomyDenseBoneHu), 1e-12);
+}
+
+// Layer-HU-vs-expected-WEL: the WEL curve the harness reports for an anatomy-HU phantom must equal
+// a voxel-by-voxel sum of the layer HU densities computed independently of both the harness maths and
+// the engine's curve. This checks the harness's OWN arithmetic at HU it previously could not build;
+// it says nothing about whether those densities are right.
+TEST_F(SlabBenchmark, AnatomySlabWelMatchesLayerHuSum) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled";
+#endif
+    expectWelCurveMatchesLayerHu(g_runs->anatomy);
+    // The knot-based cases must satisfy the same identity, or the reference is doing nothing.
+    expectWelCurveMatchesLayerHu(g_runs->lung);
+    expectWelCurveMatchesLayerHu(g_runs->bone);
+    // And on a grid the result had to CARRY rather than default to: `expectWelCurveMatchesLayerHu`
+    // asserts the resolution it sums voxels at is the one the phantom was built on, so a result
+    // whose `resolutionMm` was never set must fail there instead of silently checking 2.5.
+    ASSERT_NE(g_runs->anatomyCoarse.resolutionMm, kSlabDefaultResolutionMm)
+        << "compute() no longer reports the resolution it built the CT on";
+    expectWelCurveMatchesLayerHu(g_runs->anatomyCoarse, 5.0);
+}
+
+// The anatomy phantom must reach the engine (a silently-uniform CT would make the test above
+// vacuous), must behave in the physically correct direction distal to it, and must stay inside the
+// same scatter-free tripwire the knot cases use. The last of these is a consistency check on the
+// harness at these HU - NOT a claim that HU -812 -> RED 0.1884 is a correct density (status of the
+// curve: docs/core.md, "HU -> Electron Density Conversion").
+TEST_F(SlabBenchmark, AnatomySlabIsExpressibleAndSelfConsistent) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled";
+#endif
+    printComparison("anatomy", g_runs->anatomyVsWater);
+    const auto& c = g_runs->anatomyVsWater;
+    const auto& r = g_runs->anatomy;
+
+    // The three anatomy layers really are in the CT the engine consumed: the central axis dose
+    // distal to the stack differs from water, and is untouched upstream of the first interface.
+    EXPECT_NE(pddAt(r, 250.0), pddAt(g_runs->water, 250.0));
+    EXPECT_DOUBLE_EQ(pddAt(r, 50.0), pddAt(g_runs->water, 50.0));
+
+    // WEL bookkeeping the harness can be held to exactly: 50 mm at HU -812, 25 mm at HU 243 and
+    // 10 mm at HU 909 replace 85 mm of water.
+    const double expectWel = 50.0 * refRed(kAnatomyLungHu) + 25.0 * refRed(kAnatomyRibHu) +
+                             10.0 * refRed(kAnatomyDenseBoneHu);
+    EXPECT_NEAR(c.expectedWelShiftMm, expectWel - 85.0, 1e-9);
+    EXPECT_LT(c.expectedWelShiftMm, 0.0) << "the stack is net less dense than water";
+
+    // Same structural tripwire as the knot slabs: with the correct inverse-square factor divided
+    // out, a depth-only model must sit on the water curve at the same WEL.
+    EXPECT_LE(c.maxScatterFreeDeviation, 1e-4)
+        << "harness/WEL inconsistency at anatomy HU, or the model gained interface response";
 }
 
 // Physical direction of the effect, which a tolerance on the numbers above would not catch if the

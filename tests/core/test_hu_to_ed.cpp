@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -40,11 +41,16 @@ std::vector<double> convert(const std::vector<int16_t>& hu) {
 double edFor(int16_t hu) { return convert({hu})[0]; }
 
 // HLUT knots implemented in convertHUtoED(). The lung/fat/soft-tissue segments keep the old
-// physical 1 + HU/1000 ramp (validated against vendor doses); only the air floor (0.001
-// instead of 0) and the bone segment (HU 100 -> 1.100 up to HU 1000 -> 1.400, clamped above;
-// Schneider et al., Phys. Med. Biol. 41:111, 1996) differ from the previous mapping. Kept
-// here independently of the source so a change to the table must be a deliberate edit in two
-// places.
+// physical 1 + HU/1000 ramp; only the air floor (0.001 instead of 0) and the bone segment
+// (HU 100 -> 1.100 up to HU 1000 -> 1.400, clamped above; Schneider et al., Phys. Med. Biol.
+// 41:111, 1996) differ from the previous mapping. Kept here independently of the source so a
+// change to the table must be a deliberate edit in two places.
+//
+// WHAT NO TEST HERE CAN PROVE: that the curve is right. The dose-vs-vendor comparisons this
+// repository has - `EffectiveOutputCalibration`'s MAD against an imported RTDOSE, and
+// `GammaAnalysis` against a vendor RTDOSE - cannot validate a density curve: a missing interface
+// response and a wrong density both move those same numbers, so agreement identifies neither. Status
+// of the curve itself: docs/core.md, "HU -> Electron Density Conversion".
 constexpr int kKnotHu[] = {-1000, -700, 0, 100, 1000};
 constexpr double kKnotEd[] = {0.001, 0.300, 1.000, 1.100, 1.400};
 constexpr int kNumKnots = 5;
@@ -87,9 +93,10 @@ TEST(HuToEdTest, AirFloorIsStrictlyPositive) {
     EXPECT_DOUBLE_EQ(edFor(-2000), air);
 }
 
-// The near-air / lung band must keep the physical 1 + HU/1000 density ramp. A regression
-// here (e.g. a lung-valued knot near HU -1000) over-attenuates near-air voxels by up to 10x
-// and is what broke the JOHN_DOE vendor agreement in the first revision of this HLUT.
+// The near-air / lung band must keep the physical 1 + HU/1000 density ramp. A regression here
+// (e.g. a lung-valued knot near HU -1000) over-attenuates near-air voxels by up to 10x, and did
+// break JOHN_DOE's agreement with its vendor RTDOSE in the first revision of this HLUT. That
+// episode is not evidence the curve is correct - see the note at the top of this file.
 TEST(HuToEdTest, LungBandKeepsPhysicalDensityRamp) {
     EXPECT_NEAR(edFor(-975), refEd(-975), 1e-12);  // ~0.026, NOT ~0.25
     EXPECT_LT(edFor(-975), 0.05);                   // near-air stays near-air
@@ -111,8 +118,9 @@ TEST(HuToEdTest, BoneAtThousandIsPhysical) {
     EXPECT_DOUBLE_EQ(bone, 1.400);
 }
 
-// The soft-tissue segment 0..100 must be unchanged from the old map (1 + 0.001*HU): the
-// vendor-agreement validation was done with these values.
+// The soft-tissue segment 0..100 must be unchanged from the old map (1 + 0.001*HU). The
+// vendor-RTDOSE comparisons that historically used these values cannot validate them - see the
+// note at the top of this file.
 TEST(HuToEdTest, SoftTissueSegmentUnchanged) {
     EXPECT_DOUBLE_EQ(edFor(50), 1.050);
     EXPECT_DOUBLE_EQ(edFor(100), 1.100);
@@ -205,8 +213,11 @@ TEST(HuToEdTest, BoundedAndPositive) {
 }
 
 // The fix is narrow by design: outside the air floor and the bone band (> HU 100), the new
-// mapping must match the old one within 1e-12, because the lung/fat/soft-tissue bands were
-// already validated against vendor doses. This is the regression guard for the whole edit.
+// mapping must match the old one within 1e-12, so those bands stay exactly as they were when the
+// JOHN_DOE vendor-RTDOSE comparison was made. That comparison could not validate the curve - a
+// missing interface response and a wrong density move the same number (see the note at the top of
+// this file) - so it is a history anchor, not a correctness claim. This is the regression guard for
+// the whole edit.
 TEST(HuToEdTest, UnchangedOutsideAirFloorAndBoneBands) {
     std::vector<int16_t> hus;
     for (int hu = -700; hu <= 100; ++hu) hus.push_back(static_cast<int16_t>(hu));
@@ -222,6 +233,77 @@ TEST(HuToEdTest, UnchangedOutsideAirFloorAndBoneBands) {
     for (int hu = -1000; hu <= -700; ++hu) {
         EXPECT_NEAR(edFor(static_cast<int16_t>(hu)), oldEd(hu), 1.1e-3) << "HU " << hu;
     }
+}
+
+// The whole table, pinned bit for bit. Every other test here samples the curve; this one walks all
+// 65,536 int16 values and requires the shipped lookup to equal an independent branch implementation
+// EXACTLY - no tolerance, since both are pure double arithmetic over the same five knots and any
+// difference at all means one of them stopped being the other. Its job is to make sure only the
+// TABLE can ever drift, never the implementation: a reworked LUT fill, a changed evaluation order or
+// a helper that quietly re-rounds must fail here rather than move a dose number.
+TEST(HuToEdTest, FullTableMatchesIndependentBranchImplementationBitExactly) {
+    const size_t n = 65536;
+    std::vector<int16_t> hu(n);
+    for (size_t i = 0; i < n; ++i) hu[i] = static_cast<int16_t>(static_cast<int>(i) - 32768);
+
+    const auto ed = convert(hu);
+    ASSERT_EQ(ed.size(), n);
+
+    int differ = 0;
+    int firstDiff = -1;
+    for (size_t i = 0; i < n; ++i) {
+        const double want = refEd(hu[i]);
+        if (std::memcmp(&ed[i], &want, sizeof(double)) != 0) {
+            if (firstDiff < 0) firstDiff = static_cast<int>(hu[i]);
+            ++differ;
+        }
+    }
+    EXPECT_EQ(differ, 0) << "first mismatch at HU " << firstDiff;
+
+    // The single-HU query every caller outside the engine must go through is the same function the
+    // table was built from, so it too is pinned bit-exactly.
+    int queryDiff = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double q = PatientData::relativeElectronDensity(hu[i]);
+        if (std::memcmp(&q, &ed[i], sizeof(double)) != 0) ++queryDiff;
+    }
+    EXPECT_EQ(queryDiff, 0) << "relativeElectronDensity() disagrees with convertHUtoED()'s table";
+}
+
+// The clamps, monotonicity and positivity, over every int16 value rather than a sample. The lower
+// clamp is a whole band (-32768..-1000 all sit on the air floor) and the upper one is a band too
+// (1000..32767 on the bone cap); both must be exact, not merely bounded.
+TEST(HuToEdTest, FullTableClampsMonotoneAndStrictlyPositive) {
+    const size_t n = 65536;
+    std::vector<int16_t> hu(n);
+    for (size_t i = 0; i < n; ++i) hu[i] = static_cast<int16_t>(static_cast<int>(i) - 32768);
+    const auto ed = convert(hu);
+    ASSERT_EQ(ed.size(), n);
+
+    // Counted, not one EXPECT per HU: a broken clamp would otherwise emit ~200k failure records.
+    int badClamp = 0, nonPositive = 0, decrease = 0;
+    int firstBadClamp = -1, firstNonPositive = -1, firstDecrease = -1;
+    for (size_t i = 0; i < n; ++i) {
+        const int h = hu[i];
+        if ((h <= -1000 && ed[i] != 0.001) || (h >= 1000 && ed[i] != 1.400)) {
+            if (!badClamp) firstBadClamp = h;
+            ++badClamp;
+        }
+        if (!(ed[i] > 0.0)) {
+            if (!nonPositive) firstNonPositive = h;
+            ++nonPositive;
+        }
+        if (i > 0 && !(ed[i] >= ed[i - 1])) {
+            if (!decrease) firstDecrease = hu[i - 1];
+            ++decrease;
+        }
+    }
+    EXPECT_EQ(badClamp, 0) << "first wrong clamp at HU " << firstBadClamp;
+    EXPECT_EQ(nonPositive, 0) << "first non-positive value at HU " << firstNonPositive;
+    EXPECT_EQ(decrease, 0) << "first decrease above HU " << firstDecrease;
+    // Endpoints, stated explicitly so a broken clamp cannot hide behind the loop bounds.
+    EXPECT_DOUBLE_EQ(ed.front(), 0.001);
+    EXPECT_DOUBLE_EQ(ed.back(), 1.400);
 }
 
 // The ED volume carries the CT grid and one value per voxel.

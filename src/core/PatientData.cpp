@@ -56,6 +56,34 @@ std::optional<std::array<double, 3>> PatientData::getIsocenter() const {
     return m_isocenterCache;
 }
 
+// The codebase's HU->RED curve, in one place. Piecewise linear through five knots, clamped at both
+// ends, monotone non-decreasing, continuous and strictly positive.
+//
+// The two interior knots are not free parameters: HU is defined from the linear attenuation
+// relative to water, so mass density - and hence RED - is linear in HU for low-Z tissue, and both
+// -700 -> 0.300 and 100 -> 1.100 sit on that physical ramp. They are knots, not evaluations of
+// 1 + HU/1000; the arithmetic difference matters and is stated in docs/core.md. Only the ends depart
+// from the ramp, each for a stated reason: the air floor must be strictly positive, and the bone
+// segment must terminate rather than extrapolate. Knot-by-knot rationale and the table are in
+// docs/core.md ("HU -> Electron Density Conversion"); guarded by tests/core/test_hu_to_ed.cpp.
+double PatientData::relativeElectronDensity(int hu) {
+    static constexpr int kNumKnots = 5;
+    static constexpr std::array<int, kNumKnots> kKnotHu = {
+        -1000, -700, 0, 100, 1000};
+    static constexpr std::array<double, kNumKnots> kKnotEd = {
+        0.001, 0.300, 1.000, 1.100, 1.400};
+
+    int seg = 0;   // segment [kKnotHu[seg], kKnotHu[seg+1]] containing (or bounding) hu
+    while (seg + 2 < kNumKnots && hu >= kKnotHu[seg + 1]) ++seg;
+    const int h0 = kKnotHu[seg];
+    const int h1 = kKnotHu[seg + 1];
+    const double e0 = kKnotEd[seg];
+    const double e1 = kKnotEd[seg + 1];
+    if (hu <= h0) return e0;   // air floor below the first knot
+    if (hu >= h1) return e1;   // bone cap above the last knot (seg is the final segment here)
+    return e0 + (e1 - e0) * (static_cast<double>(hu) - h0) / (h1 - h0);
+}
+
 void PatientData::convertHUtoED() {
     if (!m_ctVolume) return;
     
@@ -70,37 +98,14 @@ void PatientData::convertHUtoED() {
         return;
     }
     
-    // Piecewise-linear CT-HU -> relative electron density (RED) HLUT. The knots below are the
-    // constraints, and each is load-bearing:
-    //
-    //   -1000 -> 0.001   air floor. It must be strictly positive, not 0: an ED of exactly 0 makes
-    //                     air invisible to ray tracing. Physical RED of air is ~0.0012.
-    //    -700 -> 0.300   lung (ICRU-46 lung RED ~0.295).
-    //       0 -> 1.000   water, pinned EXACTLY - the golden water-phantom PDD anchors depend on it.
-    //     100 -> 1.100   soft tissue.
-    //    1000 -> 1.400   cortical bone, and CLAMPED above HU 1000. An open-ended slope here
-    //                     extrapolates to RED far above any physical tissue at the int16 maximum.
-    //
-    // The low-Z segments follow the physical density scaling: HU is defined from the linear
-    // attenuation relative to water, so mass density - and hence RED - is linear in HU for low-Z
-    // tissue. The mapping is monotone non-decreasing, continuous, strictly positive, and clamped at
-    // both ends. The table and its rationale are documented in docs/core.md ("HU -> Electron Density
-    // Conversion"); guarded by tests/core/test_hu_to_ed.cpp.
+    // Piecewise-linear CT-HU -> relative electron density (RED) HLUT. The curve and the reason each
+    // knot sits where it does live in PatientData::relativeElectronDensity(); this is the evaluation
+    // machinery only.
     //
     // It is evaluated through a per-HU lookup table (one entry per int16_t value, 512 KiB) so the
     // per-voxel loop is a single load with no branches, allocations or function calls - this runs
-    // over CTs of up to ~35M voxels.
-    static constexpr int kNumKnots = 5;
-    static constexpr std::array<int, kNumKnots> kKnotHu = {
-        -1000, -700, 0, 100, 1000};
-    static constexpr std::array<double, kNumKnots> kKnotEd = {
-        0.001, 0.300, 1.000, 1.100, 1.400};
-
-    // LUT indexed by HU + 32768 over the full int16_t domain, so the per-voxel index needs no
-    // clamping branch. Below the first knot the air floor applies, above the last knot the bone
-    // cap; between knots, linear interpolation. Walking the knots with a sliding window keeps
-    // the fill O(65536 + knots). The table is filled in place (no 512 KiB stack temporary or
-    // return-by-value copy).
+    // over CTs of up to ~35M voxels. The table is filled from relativeElectronDensity(), so the
+    // engine and every caller of that query cannot drift apart.
     //
     // WARNING: lutReady's initializer is what FILLS lut. Never read lut before lutReady is
     // initialized, and do not reorder these two declarations or move lut reads into a helper
@@ -111,22 +116,8 @@ void PatientData::convertHUtoED() {
     // sequenced after both declarations.
     static std::array<double, 65536> lut{};
     static const bool lutReady = [] {
-        size_t seg = 0;   // current segment [kKnotHu[seg], kKnotHu[seg+1]]
-        for (size_t idx = 0; idx < lut.size(); ++idx) {
-            const int hu = static_cast<int>(idx) - 32768;
-            while (seg + 2 < kNumKnots && hu >= kKnotHu[seg + 1]) ++seg;
-            const int h0 = kKnotHu[seg];
-            const int h1 = kKnotHu[seg + 1];
-            const double e0 = kKnotEd[seg];
-            const double e1 = kKnotEd[seg + 1];
-            if (hu <= h0) {
-                lut[idx] = e0;   // floor below the first knot
-            } else if (hu >= h1) {
-                lut[idx] = e1;   // cap above the last knot (seg is the final segment here)
-            } else {
-                lut[idx] = e0 + (e1 - e0) * (static_cast<double>(hu) - h0) / (h1 - h0);
-            }
-        }
+        for (size_t idx = 0; idx < lut.size(); ++idx)
+            lut[idx] = relativeElectronDensity(static_cast<int>(idx) - 32768);
         return true;
     }();
     static_cast<void>(lutReady);

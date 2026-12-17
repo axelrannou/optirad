@@ -68,6 +68,10 @@ class PatientData {
 
     // HU → electron density conversion (piecewise linear HLUT)
     void convertHUtoED();
+
+    // The curve itself, as a single-HU query: the one implementation of HU → RED.
+    // convertHUtoED()'s lookup table is built from it, and so is the slab harness.
+    static double relativeElectronDensity(int hu);
 };
 ```
 
@@ -76,7 +80,20 @@ class PatientData {
 #### HU → Electron Density Conversion
 
 The `convertHUtoED()` method applies a piecewise linear HLUT (Hounsfield Lookup Table),
-evaluated through a precomputed per-HU lookup (branchless, OpenMP-parallel above 100k voxels):
+evaluated through a precomputed per-HU lookup (branchless, OpenMP-parallel above 100k voxels).
+The curve itself is `PatientData::relativeElectronDensity(int hu)` — the single implementation,
+which the lookup table is filled from. Callers must go through it rather than carry their own
+copy of the knots: a harness that duplicates the table predicts from the same numbers the engine
+used, so a uniformly wrong curve would still pass every check against it.
+
+**The curve is generic and uncalibrated.** It is a fixed, tissue-independent table shipped with
+the code. There is no calibration mechanism, no phantom or commissioning data in this repository,
+and no commissioned response model here; the curve has **not been validated against any
+independent density truth** (no measurement, no vendor HLUT, no CT-calibration phantom). Densities
+derived from it are the codebase's current opinion of HU → RED, not a commissioned mapping, and
+must not be presented as one. Changing the low-HU end additionally moves the geometric patient
+surface discontinuously — see *Requirements carried into the collapsed-cone work* in
+`docs/dose.md`.
 
 | HU Range | Electron Density | Tissue |
 |----------|-----------------|--------|
@@ -87,17 +104,64 @@ evaluated through a precomputed per-HU lookup (branchless, OpenMP-parallel above
 | 100 < HU ≤ 1000 | ED = 1.1 + (HU − 100) × 0.300/900 | Bone |
 | HU > 1000 | ED = 1.400 (clamped) | Bone |
 
+**The right-hand column is an algebraic description of the segments, not the arithmetic the code
+performs.** `PatientData::relativeElectronDensity` is the normative source, and it evaluates every
+segment in one shared form, `e0 + (e1 − e0) × (HU − h0) / (h1 − h0)`, over the knot pairs
+(−1000, 0.001), (−700, 0.300), (0, 1.000), (100, 1.100), (1000, 1.400). The table's per-segment
+simplifications (0.299/300, 1.1 + …) are algebraically equivalent but round differently: transcribing
+them literally disagrees with the shipped curve at 621 of the 65,536 int16 HU values, at most 2 ULP
+away (19 of them at 2 ULP, first disagreement at HU −699; HU 1000 is in the set — the table's form
+gives `1.4000000000000001` where the curve returns `1.4`). Anything that must agree **bit-for-bit** —
+a reference implementation in a test — must use the knot-interpolation form, not the column above.
+`refRed` in `tests/validation/test_slab_phantom.cpp` is that form and is bit-identical across all
+65,536 values. Regenerate the four counts with:
+
+```python
+import struct
+K = ((-1000, .001), (-700, .300), (0, 1.), (100, 1.100), (1000, 1.400))
+def engine(h):                                    # knot-interpolation form, as the code ships it
+    for (h0, e0), (h1, e1) in zip(K, K[1:]):
+        if h <= h1:
+            return e0 if h <= h0 else (e1 if h >= h1 else e0 + (e1 - e0) * (h - h0) / (h1 - h0))
+    return K[-1][1]
+def doc(h):                                       # the closed forms printed in the table above
+    return (.001 if h <= -1000 else .001 + (h + 1000) * .299 / 300 if h <= -700
+            else 1 + h / 1e3 if h <= 0 else 1 + .001 * h if h <= 100
+            else 1.1 + (h - 100) * .3 / 900 if h <= 1000 else 1.4)
+def ulp(a, b):                                    # ULP distance, same sign assumed
+    ia, ib = (struct.unpack('<q', struct.pack('<d', x))[0] for x in (a, b))
+    return abs(ia - ib) if (a < 0) == (b < 0) else 10**9
+d = [(h, ulp(engine(h), doc(h))) for h in range(-32768, 32768) if engine(h) != doc(h)]
+print(len(d), max(u for _, u in d), sum(1 for _, u in d if u == 2), d[0][0])
+print(engine(1000), repr(doc(1000)))          # the HU 1000 case
+```
+
 Notes:
 - The floor at HU ≤ −1000 is 0.001 (physical RED of air ≈ 0.0012), never 0, so rays retain a
   finite — if negligible — attenuation. The −1000…−700 segment follows the physical density
   ramp (≈ 1 + HU/1000), so near-air voxels keep near-air density.
+- The two interior knots are not free parameters. HU is defined from the linear attenuation
+  relative to water, so mass density — and hence RED — is linear in HU for low-Z tissue, and
+  −700 → 0.300 and 100 → 1.100 both sit on that ramp — as **knots**, not as evaluations of the
+  formula: `1 + (-700)/1000` lands one ULP above the literal 0.300, while `1 + 100/1000` reproduces
+  1.100 bit for bit. That one-ULP gap is why the curve walks its five knots rather than evaluating
+  the ramp. The lung knot is
+  independently corroborated by ICRU-46 lung RED ≈ 0.295 (*unverified here — not checked against a
+  local copy of the report*). Only the two ends depart from the ramp: the air floor must be strictly
+  positive, and the bone segment must terminate rather than extrapolate.
 - The bone segment is capped at RED 1.400 at HU 1000 and clamped above it (cortical bone is
   RED ≈ 1.25–1.40 per Schneider, Pedroni & Lomax, *Phys. Med. Biol.* 41(1):111–124, 1996,
   ICRU-46 compositions). The previous open-ended 0.0005/HU slope reached 1.55 at HU 1000 and
   ≈ 17.4 at the int16 maximum — both unphysical.
 - Water (HU 0) maps to exactly 1.000; the golden water-phantom PDD anchors depend on it.
 - The mapping is monotone non-decreasing, continuous, strictly positive and clamped at both
-  ends. Unit tests: `tests/core/test_hu_to_ed.cpp`.
+  ends. Unit tests: `tests/core/test_hu_to_ed.cpp`, which pins all 65,536 int16 entries
+  bit-exactly against an independent branch implementation — so only the five knot values can
+  drift, never the arithmetic that evaluates them.
+- The 1.400 cap is the nearest double to 1.4 (bits `3ff6666666666666`), so a comparison against the
+  literal `1.400` is bit-exact and `EXPECT_DOUBLE_EQ` against it is safe. Printing that same double
+  with `%.17g` shows `1.3999999999999999`, which is a rendering of it, not a different value — do not
+  "correct" a comparison on the strength of that output.
 
 ### Plan
 
