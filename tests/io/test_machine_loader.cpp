@@ -516,6 +516,239 @@ TEST_F(MachineLoaderTest, OutputCalibrationIsInheritedFromParentMachine) {
 }
 
 // ============================================================================
+// HU -> relative electron density curve (data.hu_to_red / machine.hu_to_red)
+// ============================================================================
+
+namespace {
+
+// Writes a minimal generic-schema machine carrying `curveJson` verbatim as data.hu_to_red (or the
+// key omitted when null), loads it, and returns either the curve or the loader's message. Keeping
+// the JSON fragment as text means each case states the exact spelling being rejected.
+struct CurveLoadResult {
+    bool threw = false;
+    std::string message;
+    Machine machine;
+};
+
+CurveLoadResult loadGenericWithCurve(const std::string& dirName, const char* curveJson) {
+    const auto dir = std::filesystem::temp_directory_path() / dirName;
+    std::filesystem::create_directories(dir);
+    const auto path = dir / "machine_photons_CurveHost.json";
+    {
+        std::ofstream os(path);
+        os << R"JSON({"meta":{"name":"CurveHost","radiationMode":"photons","SAD":1000.0,"SCD":500.0,)JSON"
+              R"JSON("machineType":"Generic"},"data":{"energy":6.0)JSON";
+        if (curveJson) os << ",\"hu_to_red\":" << curveJson;
+        os << "}}";
+    }
+    CurveLoadResult r;
+    try {
+        r.machine = MachineLoader::loadFromFile(path.string());
+    } catch (const std::exception& e) {
+        r.threw = true;
+        r.message = e.what();
+    }
+    std::filesystem::remove(path);
+    std::filesystem::remove(dir);
+    return r;
+}
+
+// Asserts the file is refused and that the message says which key was at fault, which is what makes
+// a rejection actionable in a log rather than a mystery.
+void expectRejected(const CurveLoadResult& r, const std::string& what) {
+    ASSERT_TRUE(r.threw) << what << " must be refused";
+    EXPECT_NE(r.message.find("hu_to_red"), std::string::npos) << what << ": " << r.message;
+}
+
+} // namespace
+
+// The absent-key case is the one that protects every shipped machine file: no key, shipped curve.
+TEST_F(MachineLoaderTest, AbsentHuToRedKeyGivesTheShippedCurve) {
+    const CurveLoadResult r = loadGenericWithCurve("optirad_curve_absent", nullptr);
+    ASSERT_FALSE(r.threw) << r.message;
+    EXPECT_TRUE(r.machine.getData().huToRed == HuToRedCurve::defaultCurve());
+    EXPECT_EQ(r.machine.getData().huToRed.knots().size(), 5u);
+}
+
+TEST_F(MachineLoaderTest, CustomHuToRedCurveLoadsFromGenericSchema) {
+    const CurveLoadResult r = loadGenericWithCurve("optirad_curve_ok",
+        R"([{"hu":-1000,"red":0.001},{"hu":0,"red":1.0},{"hu":1000,"red":1.5}])");
+    ASSERT_FALSE(r.threw) << r.message;
+    const auto& knots = r.machine.getData().huToRed.knots();
+    ASSERT_EQ(knots.size(), 3u);
+    EXPECT_EQ(knots[1].hu, 0);
+    EXPECT_DOUBLE_EQ(knots[2].red, 1.5);
+    EXPECT_FALSE(r.machine.getData().huToRed == HuToRedCurve::defaultCurve());
+}
+
+// The phase-space schema carries the key beside the other beam properties, under "machine".
+TEST_F(MachineLoaderTest, CustomHuToRedCurveLoadsFromPhaseSpaceSchema) {
+    const auto dir = std::filesystem::temp_directory_path() / "optirad_curve_phsp";
+    std::filesystem::create_directories(dir);
+    const auto path = dir / "ps_curve.json";
+    {
+        std::ofstream os(path);
+        os << R"({"machine":{"name":"PSCurve","type":"photon",)"
+              R"("source_to_isocenter_distance_cm":100.0,)"
+              R"("hu_to_red":[{"hu":-1000,"red":0.05},{"hu":0,"red":1.0}]}})";
+    }
+    const Machine machine = MachineLoader::loadFromFile(path.string());
+    const auto& knots = machine.getData().huToRed.knots();
+    ASSERT_EQ(knots.size(), 2u);
+    EXPECT_DOUBLE_EQ(knots[0].red, 0.05);
+    std::filesystem::remove(path);
+    std::filesystem::remove(dir);
+}
+
+// A child that omits the key must keep the parent's curve: dropping it would silently dose the
+// derived beam on a different density model than its parent.
+TEST_F(MachineLoaderTest, HuToRedCurveIsInheritedFromParentMachine) {
+    const auto dir = std::filesystem::temp_directory_path() / "optirad_curve_inherit";
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream parent(dir / "machine_photons_CurveParent.json");
+        parent << R"({"meta":{"name":"CurveParent","radiationMode":"photons","SAD":1000.0,"SCD":500.0,)"
+                  R"("machineType":"Generic"},"data":{"energy":6.0,)"
+                  R"("hu_to_red":[{"hu":-1000,"red":0.001},{"hu":0,"red":1.0},{"hu":1000,"red":1.5}]}})";
+    }
+    {
+        std::ofstream child(dir / "machine_photons_CurveChild.json");
+        child << R"({"meta":{"name":"CurveChild","radiationMode":"photons","SAD":1000.0,"SCD":500.0,)"
+                  R"("machineType":"Generic"},"inherits":"CurveParent","data":{"energy":10.0}})";
+    }
+    const Machine parent = MachineLoader::loadFromFile((dir / "machine_photons_CurveParent.json").string());
+    const Machine child = MachineLoader::loadFromFile((dir / "machine_photons_CurveChild.json").string());
+    EXPECT_TRUE(child.getData().huToRed == parent.getData().huToRed);
+    EXPECT_DOUBLE_EQ(child.getData().energy, 10.0) << "sanity: the child's own keys still apply";
+    std::filesystem::remove(dir / "machine_photons_CurveParent.json");
+    std::filesystem::remove(dir / "machine_photons_CurveChild.json");
+    std::filesystem::remove(dir);
+}
+
+// One case per rejection in the gate. Each is a distinct way a hand-written curve goes wrong, and a
+// gate that lost any single check would let one of them through to the dose engine.
+TEST_F(MachineLoaderTest, HuToRedRejectsTooFewKnots) {
+    expectRejected(loadGenericWithCurve("optirad_curve_1knot",
+        R"([{"hu":0,"red":1.0}])"), "a single knot");
+}
+
+TEST_F(MachineLoaderTest, HuToRedRejectsDuplicateHu) {
+    expectRejected(loadGenericWithCurve("optirad_curve_dup",
+        R"([{"hu":0,"red":1.0},{"hu":0,"red":1.1}])"), "two knots at the same HU");
+}
+
+TEST_F(MachineLoaderTest, HuToRedRejectsDescendingHu) {
+    expectRejected(loadGenericWithCurve("optirad_curve_desc",
+        R"([{"hu":1000,"red":1.4},{"hu":-1000,"red":0.001}])"), "knots not ascending in HU");
+}
+
+TEST_F(MachineLoaderTest, HuToRedRejectsZeroDensity) {
+    // A density of exactly 0 is invisible to ray tracing, so rays would carry no attenuation through
+    // air. docs/core.md states why the shipped floor is 0.001 rather than 0.
+    expectRejected(loadGenericWithCurve("optirad_curve_zero",
+        R"([{"hu":-1000,"red":0.0},{"hu":0,"red":1.0}])"), "a zero density");
+}
+
+TEST_F(MachineLoaderTest, HuToRedRejectsDescendingDensity) {
+    // Ascending HU with descending density: inside (0, 2.0] at every knot, so only the monotonicity
+    // gate refuses it. A plateau is legal; a fall is not.
+    expectRejected(loadGenericWithCurve("optirad_curve_red_desc",
+        R"([{"hu":-1000,"red":1.9},{"hu":0,"red":1.0},{"hu":1000,"red":0.1}])"),
+        "a density that falls as HU rises");
+    expectRejected(loadGenericWithCurve("optirad_curve_red_bone_drop",
+        R"([{"hu":0,"red":1.5},{"hu":1000,"red":0.2}])"), "bone less dense than soft tissue");
+    // Descending and still reaching water: the only shape the reach-water gate cannot also refuse,
+    // so it is the case that proves the two gates are separate checks.
+    expectRejected(loadGenericWithCurve("optirad_curve_red_dip",
+        R"([{"hu":-1000,"red":1.5},{"hu":0,"red":1.2},{"hu":1000,"red":1.4}])"),
+        "a curve that dips and recovers above water");
+    const CurveLoadResult plateau = loadGenericWithCurve("optirad_curve_red_flat",
+        R"([{"hu":-1000,"red":0.001},{"hu":0,"red":2.0},{"hu":1000,"red":2.0}])");
+    ASSERT_FALSE(plateau.threw) << plateau.message;
+}
+
+TEST_F(MachineLoaderTest, HuToRedRejectsACurveThatNeverReachesWater) {
+    // The decimal-place slip in the downward direction (1.4 written 0.14) and a monotone curve whose
+    // densest knot is still below water. Both are inside every bound the ceiling and floor enforce;
+    // both map water below water, which contradicts the definition of HU.
+    expectRejected(loadGenericWithCurve("optirad_curve_below_water",
+        R"([{"hu":-1000,"red":0.001},{"hu":0,"red":0.1},{"hu":1000,"red":0.14}])"),
+        "a curve that peaks below RED 1.0");
+    expectRejected(loadGenericWithCurve("optirad_curve_no_surface",
+        R"([{"hu":-1000,"red":0.001},{"hu":1000,"red":0.02}])"),
+        "a monotone curve with no voxel above the surface threshold");
+}
+
+TEST_F(MachineLoaderTest, HuToRedRejectsNegativeDensity) {
+    expectRejected(loadGenericWithCurve("optirad_curve_neg",
+        R"([{"hu":-1000,"red":-0.3},{"hu":0,"red":1.0}])"), "a negative density");
+}
+
+TEST_F(MachineLoaderTest, HuToRedRejectsDensityAboveTheCeiling) {
+    // The decimal-place case: 1.4 written 14.0 still looks like a curve and would move every
+    // radiological depth by an order of magnitude.
+    expectRejected(loadGenericWithCurve("optirad_curve_high",
+        R"([{"hu":-1000,"red":0.001},{"hu":0,"red":1.0},{"hu":1000,"red":14.0}])"),
+        "a density above the ceiling");
+}
+
+TEST_F(MachineLoaderTest, HuToRedRejectsNonIntegerHu) {
+    // get<int> would truncate 0.5 to 0 silently; the knot must be refused, not rounded.
+    expectRejected(loadGenericWithCurve("optirad_curve_frac",
+        R"([{"hu":0.5,"red":1.0},{"hu":1000,"red":1.4}])"), "a fractional HU");
+}
+
+TEST_F(MachineLoaderTest, HuToRedRejectsHuOutsideTheInt16Range) {
+    // get<int> would wrap 40000 silently into some in-range HU and dose on a knot nobody wrote.
+    expectRejected(loadGenericWithCurve("optirad_curve_wide",
+        R"([{"hu":-40000,"red":0.001},{"hu":0,"red":1.0}])"), "an HU outside the CT's own value range");
+    expectRejected(loadGenericWithCurve("optirad_curve_wide_hi",
+        R"([{"hu":0,"red":1.0},{"hu":40000,"red":1.4}])"), "an HU above the CT's own value range");
+    // A value that wraps into the band is the dangerous case: 2^32 - 4000 becomes -4000 under a
+    // 32-bit wrap, and -4000 is inside the int16 band the gate admits.
+    expectRejected(loadGenericWithCurve("optirad_curve_wrap",
+        R"([{"hu":4294963296,"red":0.001},{"hu":0,"red":1.0}])"), "an HU that wraps into the int16 band");
+    // And the unsigned case: 2^64 - 1 read through a signed 64-bit integer is -1, which is in range.
+    expectRejected(loadGenericWithCurve("optirad_curve_wrap64",
+        R"([{"hu":18446744073709551615,"red":0.001},{"hu":0,"red":1.0}])"),
+        "an unsigned HU that becomes -1 when read as signed");
+}
+
+TEST_F(MachineLoaderTest, HuToRedRejectsNonNumericRed) {
+    expectRejected(loadGenericWithCurve("optirad_curve_str",
+        R"([{"hu":-1000,"red":"0.001"},{"hu":0,"red":1.0}])"), "a density written as a string");
+}
+
+TEST_F(MachineLoaderTest, HuToRedRejectsMalformedEntry) {
+    expectRejected(loadGenericWithCurve("optirad_curve_entry",
+        R"([{"hu":-1000},{"hu":0,"red":1.0}])"), "an entry with no red");
+    expectRejected(loadGenericWithCurve("optirad_curve_pair",
+        R"([[-1000,0.001],[0,1.0]])"), "knots written as pairs");
+}
+
+// A numeric literal too large for a double (1e400) fails inside nlohmann's parser as
+// out_of_range.406, before any key is read, so the raw exception names neither the key nor the
+// file. The loader's parse catch puts the file back in the message; the key cannot be attributed
+// from a parse-time failure and is not claimed.
+TEST_F(MachineLoaderTest, HuToRedRejectsOverflowingNumericLiteralWithTheFileName) {
+    const CurveLoadResult r = loadGenericWithCurve("optirad_curve_overflow",
+        R"([{"hu":-1000,"red":1e400},{"hu":0,"red":1.0}])");
+    ASSERT_TRUE(r.threw) << "a literal that overflows the double range must refuse the load";
+    EXPECT_NE(r.message.find("1e400"), std::string::npos) << r.message;
+    EXPECT_NE(r.message.find("machine_photons_CurveHost.json"), std::string::npos)
+        << "the message must name the file: " << r.message;
+}
+
+TEST_F(MachineLoaderTest, HuToRedRejectsValueThatIsNotAnArray) {
+    // The shape-specific wording is what makes this actionable: a curve written as an object is the
+    // single most likely authoring mistake, and "an entry is not an object" would send the reader to
+    // the wrong line.
+    const CurveLoadResult r = loadGenericWithCurve("optirad_curve_scalar", R"({"hu":0,"red":1.0})");
+    expectRejected(r, "a curve that is not an array");
+    EXPECT_NE(r.message.find("must be an array"), std::string::npos) << r.message;
+}
+
+// ============================================================================
 // Convenience overload (uses compiled-in data dir)
 // ============================================================================
 

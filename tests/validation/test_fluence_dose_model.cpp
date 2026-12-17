@@ -73,8 +73,9 @@ struct ModelFixture {
 
 // Air-shell phantom: a 40 mm half-size water cube inside a 80 mm half-size air grid, so rays
 // traverse ~40 mm of air before the surface and the SSD calculator returns a real (small) SSD
-// instead of the all-invalid fallback of 1000 mm.
-inline std::shared_ptr<PatientData> buildAirGapPatient() {
+// instead of the all-invalid fallback of 1000 mm. With withED false the CT is left unconverted,
+// which is the state a patient arrives in when the HU->RED conversion never produced a volume.
+inline std::shared_ptr<PatientData> buildAirGapPatient(bool withED = true) {
     const double res = 5.0, half = 80.0, waterHalf = 40.0, targetHalf = 20.0;
     const size_t n = size_t(std::round(2.0 * half / res));
     Grid grid;
@@ -116,7 +117,7 @@ inline std::shared_ptr<PatientData> buildAirGapPatient() {
     auto patient = std::make_shared<PatientData>();
     patient->setCTVolume(std::move(ct));
     patient->setStructureSet(std::move(structures));
-    patient->convertHUtoED();
+    if (withED) patient->convertHUtoED();
     return patient;
 }
 
@@ -285,6 +286,126 @@ TEST(MachineOutputCalibration, BixelGradientScalesByTheFactor) {
     for (size_t b = 0; b < base.size(); ++b) {
         ASSERT_GT(base[b], 0.0) << "bixel " << b;
         EXPECT_NEAR(scaled[b], k * k * base[b], 1e-5 * k * k * base[b]) << "bixel " << b;
+    }
+}
+
+// The machine's HU->RED curve reaches the dose through the patient's electron-density volume, which
+// the engine aligns before any ray tracing. Two things must both hold and neither implies the other:
+// a machine carrying the shipped curve must not touch a volume that already carries it, and a machine
+// carrying a different one must replace it.
+//
+// Observed by planting a density the gate cannot produce (its ceiling is 2.0) and asking whether it
+// survives. That reads the branch itself instead of recomputing what the curve would have written, so
+// the test fails if the equality check is dropped (the sentinel gets overwritten) and fails if the
+// comparison is inverted (the sentinel survives when it should not).
+TEST(MachineDensityCurve, EngineAlignsTheVolumeOnlyWhenTheCurveDiffers) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (the matrix-free model requires CUDA)";
+#endif
+    const double kImpossible = 7.0;
+    ModelFixture f;
+
+    auto plantAndRun = [&](const HuToRedCurve& curve) {
+        Machine machine = f.built.plan->getMachine();
+        MachineData data = machine.getData();
+        data.huToRed = curve;
+        machine.setData(data);
+        f.built.plan->setMachine(machine);
+
+        double* ed = f.patient->getEDVolume()->data();
+        const size_t n = f.patient->getEDVolume()->size();
+        std::fill_n(ed, n, kImpossible);
+        f.engine.buildFluenceModel(*f.built.plan, *f.built.stf, *f.patient, *f.grid);
+        return std::all_of(ed, ed + n, [&](double v) { return v == kImpossible; });
+    };
+
+    // Shipped curve: the volume already carries it, so the engine must leave it alone.
+    EXPECT_TRUE(plantAndRun(HuToRedCurve::defaultCurve()))
+        << "the engine re-converted a patient whose volume already matched the machine";
+    EXPECT_TRUE(f.patient->electronDensityCurve() == HuToRedCurve::defaultCurve());
+
+    // A different curve: the volume must be replaced, and the patient must record what it now holds.
+    const HuToRedCurve stiff = HuToRedCurve::fromKnots({{-1000, 0.001}, {0, 2.0}, {1000, 2.0}});
+    EXPECT_FALSE(plantAndRun(stiff)) << "the machine's curve never reached the electron density";
+    EXPECT_TRUE(f.patient->electronDensityCurve() == stiff);
+    // HU 0 is a knot of the test curve, so the value is read off the knot, not interpolated.
+    EXPECT_DOUBLE_EQ(f.patient->getEDVolume()->data()[0], 2.0);
+}
+
+// The curve must change the dose, not merely the bookkeeping. This phantom is water at HU 0
+// everywhere, and HU 0 is a knot of both curves used here, so every voxel's density is known
+// exactly: 1.000 on the shipped curve, 2.000 on the stiff one. Doubling every density doubles every
+// radiological depth, which the beam model reads as roughly twice as much water to traverse.
+TEST(MachineDensityCurve, DoseChangesWithTheCurveOnEveryPath) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (both dose paths require CUDA)";
+#endif
+    ModelFixture f;
+    const HuToRedCurve stiff = HuToRedCurve::fromKnots({{-1000, 0.001}, {0, 2.0}, {1000, 2.0}});
+
+    auto setCurve = [&](const HuToRedCurve& curve) {
+        Machine machine = f.built.plan->getMachine();
+        MachineData data = machine.getData();
+        data.huToRed = curve;
+        machine.setData(data);
+        f.built.plan->setMachine(machine);
+    };
+
+    for (const bool direct : {false, true}) {
+        SCOPED_TRACE(direct ? "direct deposition" : "matrix-free gather");
+        setCurve(HuToRedCurve::defaultCurve());
+        const auto base = direct
+            ? [&] {
+                const auto d = f.engine.calculateDoseDirect(*f.built.plan, *f.built.stf, *f.patient,
+                                                            *f.grid, f.weights);
+                return std::vector<double>(d.data(), d.data() + d.size());
+            }()
+            : [&] {
+                const auto m = f.engine.buildFluenceModel(*f.built.plan, *f.built.stf, *f.patient,
+                                                          *f.grid);
+                return m.computeDose(f.images(m));
+            }();
+
+        setCurve(stiff);
+        const auto doubled = direct
+            ? [&] {
+                const auto d = f.engine.calculateDoseDirect(*f.built.plan, *f.built.stf, *f.patient,
+                                                            *f.grid, f.weights);
+                return std::vector<double>(d.data(), d.data() + d.size());
+            }()
+            : [&] {
+                const auto m = f.engine.buildFluenceModel(*f.built.plan, *f.built.stf, *f.patient,
+                                                          *f.grid);
+                return m.computeDose(f.images(m));
+            }();
+
+        ASSERT_EQ(doubled.size(), base.size());
+        const double maxBase = *std::max_element(base.begin(), base.end());
+        const double maxDoubled = *std::max_element(doubled.begin(), doubled.end());
+        ASSERT_GT(maxBase, 0.0);
+        std::cout << "  peak dose " << maxBase << " on the shipped curve, " << maxDoubled
+                  << " with every density doubled\n";
+        EXPECT_LT(maxDoubled, 0.9 * maxBase)
+            << "doubling every density must attenuate the beam measurably more";
+
+        // And switching back must restore the original numbers exactly: the volume is refilled from
+        // the CT, never accumulated into, so a machine cannot leave residue on the patient.
+        setCurve(HuToRedCurve::defaultCurve());
+        const auto back = direct
+            ? [&] {
+                const auto d = f.engine.calculateDoseDirect(*f.built.plan, *f.built.stf, *f.patient,
+                                                            *f.grid, f.weights);
+                return std::vector<double>(d.data(), d.data() + d.size());
+            }()
+            : [&] {
+                const auto m = f.engine.buildFluenceModel(*f.built.plan, *f.built.stf, *f.patient,
+                                                          *f.grid);
+                return m.computeDose(f.images(m));
+            }();
+        size_t differing = 0;
+        for (size_t v = 0; v < base.size(); ++v)
+            if (std::memcmp(&base[v], &back[v], sizeof(double)) != 0) ++differing;
+        EXPECT_EQ(differing, 0u) << "a machine curve left residue after being switched off";
     }
 }
 
@@ -511,6 +632,75 @@ TEST(RecordBuildCancellation, PreSetCancelFlagYieldsEmptyModel) {
     EXPECT_EQ(model.recordHash(), empty.recordHash());
 
     fixture.engine.setCancelFlag(nullptr);
+}
+
+// A patient with a CT and no electron-density volume is dosed as water (geometric radiological
+// depths, SSD = SAD), and the engine must say so exactly once per calculation. The once-per-
+// calculation part is the substance: the per-beam setup runs inside an OpenMP region, so a warning
+// placed there would print once per beam and be muted as noise.
+TEST(MissingElectronDensity, WarnsOncePerCalculationNotOncePerBeam) {
+#ifndef OPTIRAD_HAS_CUDA
+    GTEST_SKIP() << "CUDA backend not compiled (the matrix-free model requires CUDA)";
+#else
+    auto countWarnings = [](const std::string& log) {
+        const std::string marker = "no electron-density volume";
+        size_t count = 0;
+        for (size_t pos = log.find(marker); pos != std::string::npos;
+             pos = log.find(marker, pos + marker.size()))
+            ++count;
+        return count;
+    };
+
+    auto patient = buildAirGapPatient(/*withED*/ false);
+    ASSERT_NE(patient->getCTVolume(), nullptr);
+    ASSERT_EQ(patient->getEDVolume(), nullptr);
+
+    PlanConfig pc;
+    pc.machineName = "Generic";
+    pc.deliveryMode = DeliveryMode::SMLC;
+    pc.bixelWidth = 5.0;
+    pc.gantryStart = 0.0;
+    pc.gantryStep = 30.0;
+    pc.gantryStop = 360.0;
+    const auto built = PlanBuilder::build(pc, patient);
+    ASSERT_GE(built.stf->getCount(), 8u);
+    const Grid grid = Grid::createDoseGrid(patient->getGrid(), {5.0, 5.0, 5.0});
+
+    PencilBeamEngine engine;
+    DoseCalcOptions o;
+    o.excludeExternal = false;
+    o.divergentBixels = true;
+    engine.setOptions(o);
+    FluenceModelOptions fo;
+    fo.pixelMm = 3.0;
+
+    testing::internal::CaptureStdout();
+    engine.buildFluenceModel(*built.plan, *built.stf, *patient, grid, fo);
+    const auto first = testing::internal::GetCapturedStdout();
+    EXPECT_EQ(countWarnings(first), 1u)
+        << "the water warning must appear once for " << built.stf->getCount() << " beams";
+
+    // A second calculation on the same engine warns again: the seam is the calculation, not the
+    // engine instance, so a reused engine cannot swallow the warning for a later plan.
+    testing::internal::CaptureStdout();
+    engine.buildFluenceModel(*built.plan, *built.stf, *patient, grid, fo);
+    EXPECT_EQ(countWarnings(testing::internal::GetCapturedStdout()), 1u);
+
+    // Control: the same phantom with the HU->RED conversion run must stay silent.
+    auto converted = buildAirGapPatient(/*withED*/ true);
+    const auto builtC = PlanBuilder::build(pc, converted);
+    const Grid gridC = Grid::createDoseGrid(converted->getGrid(), {5.0, 5.0, 5.0});
+    testing::internal::CaptureStdout();
+    engine.buildFluenceModel(*builtC.plan, *builtC.stf, *converted, gridC, fo);
+    EXPECT_EQ(countWarnings(testing::internal::GetCapturedStdout()), 0u);
+
+    // Control: a patient with no CT at all must stay silent. The condition is a CT that was never
+    // converted, not a missing density volume - the CT-less fixtures that dose elsewhere in the
+    // suite have no volume to miss, and must not start warning about one.
+    testing::internal::CaptureStdout();
+    engine.buildFluenceModel(*builtC.plan, *builtC.stf, PatientData{}, gridC, fo);
+    EXPECT_EQ(countWarnings(testing::internal::GetCapturedStdout()), 0u);
+#endif
 }
 
 TEST(CudaFluenceTest, ForwardAndAdjointMatchCpuWithAsymmetricKernels) {

@@ -112,6 +112,11 @@ Where the three kernel components are:
 5. **Lateral convolution** — Convolve fluence with lateral spread kernels using `FFT2D`
 6. **Assembly** — Emit per-beam voxel records for the `FluenceDoseModel` (or deposit directly for `calculateDoseDirect()`)
 
+A patient with a CT but no electron-density volume is dosed as water: radiological depths are
+geometric and the SSD is SAD, so there is no attenuation contrast anywhere. `PencilBeamEngine`
+warns once per calculation from `initDoseCalc`, the single-threaded point every dose path passes
+through. It warns rather than refusing; every shipped import path converts before dosing.
+
 #### Machine Parameters Used
 
 | Parameter | Source | Description |

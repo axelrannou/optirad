@@ -1,5 +1,7 @@
 #pragma once
 
+#include "HuToRedCurve.hpp"
+
 #include <string>
 #include <vector>
 #include <array>
@@ -60,6 +62,12 @@ struct MachineData {
     /// optimization objectives and delivered dose alike — never the MU bookkeeping (weight conversion, DICOM
     /// MUs, delivery timing). Default 1.0 is exact and leaves all results bit-identical.
     double outputCGyPerMU = 1.0;
+
+    /// HU -> relative electron density mapping this machine doses on. A machine file that omits
+    /// `data.hu_to_red` keeps the shipped curve, so every shipped file doses on the densities it
+    /// produces today, bit for bit; a file that supplies the key replaces it and the dose engine
+    /// re-converts the patient's CT once for it (docs/io.md, "Density curve").
+    HuToRedCurve huToRed = HuToRedCurve::defaultCurve();
 
     /// Relative primary fluence of a bixel centred `radiusMm` from the beam axis in the isocenter plane.
     double relativeFluence(double radiusMm) const;

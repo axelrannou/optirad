@@ -18,6 +18,7 @@ The core module defines the central domain model for OptiRad: patient data, trea
 | `Aperture.hpp` | Step-and-shoot aperture and sequencing result types |
 | `FluenceMap.hpp` | 2D fluence map extracted from optimizer weights |
 | `Machine.hpp/cpp` | Linear accelerator parameters |
+| `HuToRedCurve.hpp/cpp` | CT-HU → relative-electron-density curve: the knots, their validation gate, and the shipped instance |
 | `Stf.hpp/cpp` | Steering file (beam collection) |
 | `workflow/*.hpp/cpp` | Shared orchestration pipelines (`optirad_workflow`) |
 
@@ -46,12 +47,11 @@ class PatientData {
     void setPatient(std::unique_ptr<Patient> patient);
     Patient* getPatient();
 
-    // CT volume (HU values, int16_t)
+    // CT volume (HU values, int16_t). Replacing it drops the derived ED volume.
     void setCTVolume(std::unique_ptr<Volume<int16_t>> ct);
     Volume<int16_t>* getCTVolume();
 
     // Electron density volume (for dose calculation)
-    void setEDVolume(std::unique_ptr<Volume<double>> ed);
     Volume<double>* getEDVolume();
 
     // Structures (ROIs)
@@ -66,11 +66,18 @@ class PatientData {
     bool hasStructures() const;
     bool isValid() const;
 
-    // HU → electron density conversion (piecewise linear HLUT)
-    void convertHUtoED();
+    // HU → electron density conversion (piecewise linear HLUT). Allocates a fresh ED volume on the
+    // CT grid and records the curve that produced it; the default argument is the shipped curve.
+    void convertHUtoED(const HuToRedCurve& curve = HuToRedCurve::defaultCurve());
 
-    // The curve itself, as a single-HU query: the one implementation of HU → RED.
-    // convertHUtoED()'s lookup table is built from it, and so is the slab harness.
+    // The curve behind getEDVolume(), and the dose-time hook: refills the volume in place when
+    // `curve` differs from it, and does nothing when the two agree.
+    const HuToRedCurve& electronDensityCurve() const;
+    void applyElectronDensityCurve(const HuToRedCurve& curve) const;
+
+    // The shipped curve, as a single-HU query. Delegates to HuToRedCurve::defaultCurve(), which
+    // holds the arithmetic; convertHUtoED()'s lookup table is built from that too, and so is the
+    // slab harness. There is one implementation of the knots.
     static double relativeElectronDensity(int hu);
 };
 ```
@@ -81,19 +88,30 @@ class PatientData {
 
 The `convertHUtoED()` method applies a piecewise linear HLUT (Hounsfield Lookup Table),
 evaluated through a precomputed per-HU lookup (branchless, OpenMP-parallel above 100k voxels).
-The curve itself is `PatientData::relativeElectronDensity(int hu)` — the single implementation,
-which the lookup table is filled from. Callers must go through it rather than carry their own
-copy of the knots: a harness that duplicates the table predicts from the same numbers the engine
-used, so a uniformly wrong curve would still pass every check against it.
+The curve itself is the type `HuToRedCurve` — the single implementation, from which the lookup
+table is filled; `PatientData::relativeElectronDensity(int hu)` is the shipped instance's single-HU
+query and delegates to `HuToRedCurve::defaultCurve().eval`. Callers must go through one of those
+rather than carry their own copy of the knots: a harness that duplicates the table predicts from the
+same numbers the engine used, so a uniformly wrong curve would still pass every check against it.
 
-**The curve is generic and uncalibrated.** It is a fixed, tissue-independent table shipped with
-the code. There is no calibration mechanism, no phantom or commissioning data in this repository,
-and no commissioned response model here; the curve has **not been validated against any
-independent density truth** (no measurement, no vendor HLUT, no CT-calibration phantom). Densities
-derived from it are the codebase's current opinion of HU → RED, not a commissioned mapping, and
-must not be presented as one. Changing the low-HU end additionally moves the geometric patient
-surface discontinuously — see *Requirements carried into the collapsed-cone work* in
-`docs/dose.md`.
+**The curve is generic and uncalibrated.** It is a tissue-independent table, and there is no
+calibration mechanism, no phantom or commissioning data in this repository, and no commissioned
+response model here; the curve has **not been validated against any independent density truth** (no
+measurement, no vendor HLUT, no CT-calibration phantom). Densities derived from it are the
+codebase's current opinion of HU → RED, not a commissioned mapping, and must not be presented as
+one. A machine file may replace it (`data.hu_to_red`, `docs/io.md`); a curve read from a file has
+exactly this status and no better one — it does not become commissioned by having been written
+down. Changing the low-HU end additionally moves the geometric patient surface discontinuously —
+see *Requirements carried into the collapsed-cone work* in `docs/dose.md`. That coupling is the
+reason a machine-supplied curve is not a cosmetic setting.
+
+The patient's ED volume carries the curve that produced it
+(`PatientData::electronDensityCurve()`). The dose engine aligns the volume with the machine's curve
+before tracing rays and leaves it alone when the two already agree, so switching machines does not
+silently dose on the previous machine's densities and does not re-convert when there is nothing to
+re-convert.
+
+The shipped curve, `HuToRedCurve::defaultCurve()`:
 
 | HU Range | Electron Density | Tissue |
 |----------|-----------------|--------|
@@ -105,7 +123,8 @@ surface discontinuously — see *Requirements carried into the collapsed-cone wo
 | HU > 1000 | ED = 1.400 (clamped) | Bone |
 
 **The right-hand column is an algebraic description of the segments, not the arithmetic the code
-performs.** `PatientData::relativeElectronDensity` is the normative source, and it evaluates every
+performs.** `HuToRedCurve::defaultCurve()` (reached as `PatientData::relativeElectronDensity`) is the
+normative source, and it evaluates every
 segment in one shared form, `e0 + (e1 − e0) × (HU − h0) / (h1 − h0)`, over the knot pairs
 (−1000, 0.001), (−700, 0.300), (0, 1.000), (100, 1.100), (1000, 1.400). The table's per-segment
 simplifications (0.299/300, 1.1 + …) are algebraically equivalent but round differently: transcribing
@@ -162,6 +181,26 @@ Notes:
   literal `1.400` is bit-exact and `EXPECT_DOUBLE_EQ` against it is safe. Printing that same double
   with `%.17g` shows `1.3999999999999999`, which is a rendering of it, not a different value — do not
   "correct" a comparison on the strength of that output.
+
+The same test file additionally pins the whole table as one FNV-1a hash over its little-endian
+doubles, `0x844c17b6f35ae0a4`. The bit-exactness test above compares against a reference held in the
+test itself, so it cannot catch a knot value changed in the code *and* in that reference at once, nor
+a change to the order the table is walked; a single constant can. Regenerate it with:
+
+```python
+import struct
+K = ((-1000, .001), (-700, .300), (0, 1.), (100, 1.100), (1000, 1.400))
+def engine(h):                                    # knot-interpolation form, as the code ships it
+    for (h0, e0), (h1, e1) in zip(K, K[1:]):
+        if h <= h1:
+            return e0 if h <= h0 else (e1 if h >= h1 else e0 + (e1 - e0) * (h - h0) / (h1 - h0))
+    return K[-1][1]
+h = 14695981039346656037                          # FNV-1a 64-bit offset basis
+for v in (engine(i - 32768) for i in range(65536)):
+    for b in struct.pack('<d', v):
+        h ^= b; h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+print(hex(h))
+```
 
 ### Plan
 

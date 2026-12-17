@@ -61,7 +61,10 @@ private:
                                           bool excludeExternal) const;
 
     // ── Initialization ──
-    void initDoseCalc(const Plan& plan, const Grid& doseGrid);
+    /// Caches the machine, and brings the patient's electron-density volume onto the machine's HU->RED
+    /// curve before anything reads it. Both dose entry points go through here, so the two cannot
+    /// disagree about which density a calculation ran on.
+    void initDoseCalc(const Plan& plan, const Grid& doseGrid, const PatientData& patientData);
 
     // ── Per-beam setup ──
     struct BeamData {

@@ -3,7 +3,9 @@
 
 #include <nlohmann/json.hpp>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <filesystem>
 #include <algorithm>
@@ -52,7 +54,9 @@ Machine MachineLoader::loadFromFile(const std::string& filePath) {
     json j;
     try {
         j = json::parse(file);
-    } catch (const json::parse_error& e) {
+    } catch (const json::exception& e) {
+        // json::exception, not just parse_error: a numeric literal that overflows the double range
+        // (1e400) fails in the lexer as out_of_range.406, and the raw message names no file.
         throw std::runtime_error("MachineLoader: JSON parse error in " + filePath + ": " + e.what());
     }
 
@@ -112,11 +116,76 @@ Machine MachineLoader::loadFromFile(const std::string& filePath) {
             " (must be finite and in [0.5, 2.0] cGy/MU; omit the key for a beam commissioned to 1 cGy/MU)");
     }
 
+    // Which curve this machine will dose on, stated at load. No range gate is needed here: a
+    // HuToRedCurve only exists if fromKnots accepted it, so an out-of-range curve cannot reach this
+    // line from a file or from code. Status of a file-supplied curve: docs/core.md.
+    const HuToRedCurve& huToRed = machine.getData().huToRed;
+    Logger::info(huToRed == HuToRedCurve::defaultCurve()
+        ? "MachineLoader: '" + machine.getName() + "' doses on the shipped HU->RED curve (generic, uncalibrated)"
+        : "MachineLoader: '" + machine.getName() + "' supplies hu_to_red with " +
+          std::to_string(huToRed.knots().size()) + " knots (generic, uncalibrated - see docs/core.md)");
+
     Logger::info("Machine '" + machine.getName() + "' loaded successfully (" +
                  machine.getRadiationMode() + ", SAD=" + std::to_string(machine.getSAD()) +
                  "mm, type=" + (machine.isPhaseSpace() ? "PhaseSpace" : "Generic") + ")");
     return machine;
 }
+
+// ---------------------------------------------------------------------------
+// HU -> relative electron density curve
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The one place the hu_to_red spelling is read, shared by both schemas. Knots are read as JSON
+// numbers rather than through get<int>; see the range check below for why.
+HuToRedCurve parseHuToRedCurve(const json& jknots, const std::string& key, const std::string& filePath) {
+    if (!jknots.is_array()) {
+        throw std::runtime_error("MachineLoader: '" + key + "' in " + filePath + " must be an array of "
+            "{\"hu\": -1000, \"red\": 0.001} knots ascending in hu, at least 2 of them");
+    }
+
+    std::vector<HuToRedCurve::Knot> knots;
+    knots.reserve(jknots.size());
+    for (const auto& entry : jknots) {
+        if (!entry.is_object() || !entry.contains("hu") || !entry.contains("red")) {
+            throw std::runtime_error("MachineLoader: '" + key + "' in " + filePath + " has an entry that is "
+                "not an {\"hu\": int, \"red\": double} object");
+        }
+        const json& jhu = entry["hu"];
+        if (!jhu.is_number_integer()) {
+            throw std::runtime_error("MachineLoader: '" + key + "' in " + filePath + " has a non-integer hu; "
+                "hu is a CT Hounsfield value and must be written as an integer, e.g. -700");
+        }
+        // Range-checked here rather than left to fromKnots, and read as a double rather than an
+        // integer: nlohmann's get<int> wraps silently, and a wrapped value can land back inside the
+        // accepted band - 2^32-4000 becomes -4000, and 2^64-1 read as int64 becomes -1. A knot that
+        // quietly became a different HU re-shapes the whole mapping instead of failing, and no later
+        // check can tell. This gate is also what makes the narrowing below defined.
+        const double huValue = jhu.get<double>();
+        if (huValue < std::numeric_limits<std::int16_t>::min() ||
+            huValue > std::numeric_limits<std::int16_t>::max()) {
+            throw std::runtime_error("MachineLoader: '" + key + "' in " + filePath + " has an hu of " +
+                jhu.dump() + ", outside the int16 range a CT stores HU in");
+        }
+        const json& jred = entry["red"];
+        if (!jred.is_number()) {
+            throw std::runtime_error("MachineLoader: '" + key + "' in " + filePath + " has a red that is not a "
+                "number; red is a relative electron density, e.g. 0.300");
+        }
+        knots.push_back({static_cast<int>(huValue), jred.get<double>()});
+    }
+
+    try {
+        return HuToRedCurve::fromKnots(std::move(knots));
+    } catch (const std::invalid_argument& e) {
+        throw std::runtime_error("MachineLoader: '" + key + "' in " + filePath + " is not a usable HU->RED "
+            "curve (" + e.what() + "). Example: [{\"hu\": -1000, \"red\": 0.001}, {\"hu\": 0, \"red\": 1.0}, "
+            "{\"hu\": 1000, \"red\": 1.4}]");
+    }
+}
+
+} // namespace
 
 // ---------------------------------------------------------------------------
 // Generic machine loader (traditional "meta"/"data"/"constraints" schema)
@@ -160,6 +229,11 @@ void MachineLoader::loadGenericMachine(const json& j, Machine& machine, const st
                 throw std::runtime_error("MachineLoader: 'data.output_cGy_per_MU' in " + filePath +
                     " must be a number (cGy per MU at reference, e.g. 0.876): " + e.what());
             }
+        }
+
+        // Absent key leaves the shipped curve in place, which is what every shipped machine file does.
+        if (jd.contains("hu_to_red")) {
+            data.huToRed = parseHuToRedCurve(jd["hu_to_red"], "data.hu_to_red", filePath);
         }
 
         if (jd.contains("betas") && jd["betas"].is_array()) {
@@ -382,6 +456,14 @@ void MachineLoader::loadPhaseSpaceMachine(const json& j,
             throw std::runtime_error("MachineLoader: 'machine.output_cGy_per_MU' in " + filePath +
                 " must be a number (cGy per MU at reference, e.g. 0.876): " + e.what());
         }
+        machine.setData(data);
+    }
+
+    // Same key, this schema's spelling, beside the other beam properties. Both spellings go through
+    // the same parseHuToRedCurve, so both are held to the same bounds.
+    if (jm.contains("hu_to_red")) {
+        MachineData data = machine.getData();
+        data.huToRed = parseHuToRedCurve(jm["hu_to_red"], "machine.hu_to_red", filePath);
         machine.setData(data);
     }
 

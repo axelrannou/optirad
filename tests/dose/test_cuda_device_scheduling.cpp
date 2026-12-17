@@ -313,8 +313,10 @@ TEST(CudaDeviceSchedulingWiring, DoseFunnelsConfigureBeforeDeviceWork) {
     struct Funnel { const char* signature; const char* deviceWork; };
     for (const Funnel& f : {Funnel{"FluenceDoseModel PencilBeamEngine::buildFluenceModel",
                                    "model.enableCuda("},
+                            // Marker stops at the argument list's opening: initDoseCalc's parameters
+                            // are the engine's own business, and the guard is about ordering.
                             Funnel{"DoseMatrix PencilBeamEngine::calculateDoseDirect",
-                                   "initDoseCalc(plan, doseGrid)"}}) {
+                                   "initDoseCalc(plan"}}) {
         const size_t fn = src.find(f.signature);
         ASSERT_NE(fn, std::string::npos) << "signature not found: " << f.signature;
         const size_t work = src.find(f.deviceWork, fn);

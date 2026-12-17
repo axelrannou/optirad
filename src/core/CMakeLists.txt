@@ -1,4 +1,5 @@
 add_library(optirad_core
+    HuToRedCurve.cpp
     Patient.cpp
     Plan.cpp
     Beam.cpp

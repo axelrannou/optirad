@@ -34,10 +34,31 @@ std::string PencilBeamEngine::getName() const {
 // ────────────────────────────────────────────────
 // initDoseCalc: cache machine data and set up parameters
 // ────────────────────────────────────────────────
-void PencilBeamEngine::initDoseCalc(const Plan& plan, const Grid& doseGrid) {
+void PencilBeamEngine::initDoseCalc(const Plan& plan, const Grid& doseGrid,
+                                    const PatientData& patientData) {
     const auto& machine = plan.getMachine();
     const auto& data = machine.getData();
     const auto& meta = machine.getMeta();
+
+    // The machine's HU->RED curve, not the code's, is what this calculation doses on. Applied here
+    // rather than at plan-build time because a plan can be re-pointed at another machine without the
+    // patient being re-imported, and this is the one point every dose path passes through. It is a
+    // no-op when the volume already carries the curve, which is the case for every machine file that
+    // omits the key - so the shipped behaviour, and its numbers, are untouched.
+    //
+    // Must stay ahead of initBeam, which is where the density is first read: the CUDA tracer is
+    // built there from getEDVolume()->data() and keeps its device copy for the whole calculation.
+    patientData.applyElectronDensityCurve(data.huToRed);
+
+    // A CT with no electron-density volume doses as water: initBeam falls back to geometric
+    // radiological depths and SSD = SAD. Warn here, not there - initBeam runs once per beam inside
+    // an OpenMP region, so the line would repeat per beam and a "already warned" flag set there
+    // would be a data race. This point is single-threaded and precedes every initBeam call:
+    // initBeam is private and both of its callers reach it only after here.
+    if (patientData.hasValidCT() && !patientData.getEDVolume())
+        Logger::warn("PencilBeamEngine: this patient has a CT but no electron-density volume, so the "
+            "dose is calculated as water - radiological depths are geometric and SSD = SAD, with no "
+            "attenuation contrast anywhere. Check that the CT loaded and that the HU->RED conversion ran.");
 
     m_betas = data.betas;
     m_mu = data.m;
@@ -472,7 +493,7 @@ DoseMatrix PencilBeamEngine::calculateDoseDirect(
         m_options.gpuRayTracing = savedGpuRayTracing;
         m_options.requireGpuRayTracing = savedRequireGpuRayTracing;
     });
-    initDoseCalc(plan, doseGrid);
+    initDoseCalc(plan, doseGrid, patientData);
 
 #ifdef _OPENMP
     if (m_options.numThreads > 0) omp_set_num_threads(m_options.numThreads);
@@ -659,7 +680,7 @@ FluenceDoseModel PencilBeamEngine::buildFluenceModel(
     m_options.gpuRayTracing = options.backend != DoseComputeBackend::CPU;
     m_options.requireGpuRayTracing = options.backend != DoseComputeBackend::CPU;
     m_bixelWidth = plan.getStfProperties().bixelWidth;
-    initDoseCalc(plan, doseGrid);
+    initDoseCalc(plan, doseGrid, patientData);
     m_options.divergentBixels = true;
 
     const double res = m_convResolution;

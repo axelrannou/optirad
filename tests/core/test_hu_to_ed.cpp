@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
 #include "core/PatientData.hpp"
+#include "core/HuToRedCurve.hpp"
+#include "core/Machine.hpp"
 #include "geometry/Grid.hpp"
 #include "geometry/Volume.hpp"
 
@@ -9,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 namespace optirad::tests {
@@ -345,6 +348,386 @@ TEST(HuToEdTest, ParallelPathMatchesReferenceAboveThreshold) {
     for (size_t i = 0; i < n; ++i) {
         ASSERT_DOUBLE_EQ(ed[i], refEd(hu[i])) << "voxel " << i << " at HU " << hu[i];
     }
+}
+
+// The whole shipped table as one number. FullTableMatchesIndependentBranchImplementationBitExactly
+// compares the table against a second implementation held in this file, which catches a change to
+// the arithmetic but not a change to the knots that is made in both places at once, nor a change to
+// the order the table is walked in. This hash is a single constant that any such change breaks, and
+// it is the number quoted in docs/core.md, so a doc edit and a code edit have to agree.
+TEST(HuToEdTest, FullTableHashesToThePinnedValue) {
+    const size_t n = 65536;
+    std::vector<int16_t> hu(n);
+    for (size_t i = 0; i < n; ++i) hu[i] = static_cast<int16_t>(static_cast<int>(i) - 32768);
+    const auto ed = convert(hu);
+    ASSERT_EQ(ed.size(), n);
+
+    // FNV-1a (64-bit) over the table's little-endian double bytes, in HU order.
+    uint64_t hash = 14695981039346656037ull;   // FNV offset basis
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char* bytes = reinterpret_cast<const unsigned char*>(&ed[i]);
+        for (size_t b = 0; b < sizeof(double); ++b) {
+            hash ^= bytes[b];
+            hash *= 1099511628211ull;         // FNV prime
+        }
+    }
+    EXPECT_EQ(hash, 0x844c17b6f35ae0a4ull);
+}
+
+// ============================================================================
+// Machine-overridable curve (HuToRedCurve)
+// ============================================================================
+
+namespace {
+
+// The knots of a curve a machine file might carry: a stiffer bone end and a higher air floor, both
+// inside the gate and both visibly different from the shipped mapping.
+HuToRedCurve testCurve() {
+    return HuToRedCurve::fromKnots({{-1000, 0.05}, {0, 1.0}, {1000, 1.6}});
+}
+
+} // namespace
+
+// The shipped curve is what the type says it is, checked at the type rather than through the
+// conversion path. If these five pairs move, the hash above moves too and the golden PDD anchors
+// move with them; this test is what names the culprit.
+TEST(HuToRedCurveTest, DefaultCurveCarriesTheShippedKnots) {
+    const auto& knots = HuToRedCurve::defaultCurve().knots();
+    ASSERT_EQ(knots.size(), 5u);
+    for (int k = 0; k < kNumKnots; ++k) {
+        EXPECT_EQ(knots[k].hu, kKnotHu[k]);
+        EXPECT_DOUBLE_EQ(knots[k].red, kKnotEd[k]);
+    }
+}
+
+// eval() must be the arithmetic the table was built with, not merely an algebraically equivalent
+// one: the closed forms recorded in docs/core.md agree with this curve at all but 621 of the 65,536
+// int16 values, so "same formula" is not a strong enough requirement to state.
+TEST(HuToRedCurveTest, DefaultEvalMatchesTheTableBitExactly) {
+    const size_t n = 65536;
+    std::vector<int16_t> hu(n);
+    for (size_t i = 0; i < n; ++i) hu[i] = static_cast<int16_t>(static_cast<int>(i) - 32768);
+    const auto ed = convert(hu);
+
+    int differ = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double e = HuToRedCurve::defaultCurve().eval(hu[i]);
+        if (std::memcmp(&e, &ed[i], sizeof(double)) != 0) ++differ;
+    }
+    EXPECT_EQ(differ, 0);
+}
+
+// A curve passed to convertHUtoED() must be the one the volume is filled from, and the knots that
+// differ from the shipped curve must be exactly the ones that differ. Compared against eval() of
+// the same object rather than against a hand-written formula, because what is being pinned here is
+// that the volume followed the curve, not what the curve's values are.
+TEST(HuToRedCurveTest, ConvertUsesTheCurveItIsGiven) {
+    const HuToRedCurve curve = testCurve();
+    const size_t n = 65536;
+    std::vector<int16_t> hu(n);
+    for (size_t i = 0; i < n; ++i) hu[i] = static_cast<int16_t>(static_cast<int>(i) - 32768);
+
+    Grid grid;
+    grid.setDimensions(n, 1, 1);
+    grid.setSpacing(1.0, 1.0, 1.0);
+    auto ct = std::make_unique<Volume<int16_t>>();
+    ct->setGrid(grid);
+    ct->allocate();
+    std::copy(hu.begin(), hu.end(), ct->data());
+
+    PatientData patient;
+    patient.setCTVolume(std::move(ct));
+    patient.convertHUtoED(curve);
+    ASSERT_TRUE(patient.getEDVolume() != nullptr);
+
+    int differ = 0, differsFromDefault = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double got = patient.getEDVolume()->data()[i];
+        const double want = curve.eval(hu[i]);
+        if (std::memcmp(&got, &want, sizeof(double)) != 0) ++differ;
+        if (got != refEd(hu[i])) ++differsFromDefault;
+    }
+    EXPECT_EQ(differ, 0) << "the volume did not follow the curve it was given";
+    EXPECT_GT(differsFromDefault, 0) << "the test curve must actually differ from the shipped one";
+    EXPECT_TRUE(patient.electronDensityCurve() == curve);
+}
+
+// The default lookup table is a function-static shared by every call. If a machine curve were
+// allowed to write into it, or to be served by it, the next patient converted with no argument
+// would silently dose on the previous machine's density model.
+TEST(HuToRedCurveTest, CustomCurveLeavesTheDefaultPathUntouched) {
+    const size_t n = 4096;
+    std::vector<int16_t> hu(n);
+    for (size_t i = 0; i < n; ++i) hu[i] = static_cast<int16_t>(static_cast<int>(i) - 32768);
+
+    Grid grid;
+    grid.setDimensions(n, 1, 1);
+    grid.setSpacing(1.0, 1.0, 1.0);
+    auto ct = std::make_unique<Volume<int16_t>>();
+    ct->setGrid(grid);
+    ct->allocate();
+    std::copy(hu.begin(), hu.end(), ct->data());
+
+    PatientData patient;
+    patient.setCTVolume(std::move(ct));
+    patient.convertHUtoED(testCurve());
+    patient.convertHUtoED();   // back to the shipped curve, as an import would do
+
+    int differ = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double got = patient.getEDVolume()->data()[i];
+        const double want = refEd(hu[i]);
+        if (std::memcmp(&got, &want, sizeof(double)) != 0) ++differ;
+    }
+    EXPECT_EQ(differ, 0) << "a machine curve leaked into the shipped table";
+    EXPECT_TRUE(patient.electronDensityCurve() == HuToRedCurve::defaultCurve());
+}
+
+// The branch the dose engine depends on: a curve that matches the volume's must leave the buffer
+// alone, and one that does not must refill it. Observed by planting a value neither curve could
+// have produced and checking whether it survives - so the test fails if the no-op stops being a
+// no-op, and fails if the refill stops happening, without recomputing either curve's values.
+TEST(HuToRedCurveTest, ApplyCurveRefillsOnlyWhenTheCurveDiffers) {
+    Grid grid;
+    grid.setDimensions(8, 1, 1);
+    grid.setSpacing(1.0, 1.0, 1.0);
+    auto ct = std::make_unique<Volume<int16_t>>();
+    ct->setGrid(grid);
+    ct->allocate();
+    std::fill(ct->data(), ct->data() + ct->size(), int16_t{0});
+
+    PatientData patient;
+    patient.setCTVolume(std::move(ct));
+    patient.convertHUtoED();
+
+    double* ed = patient.getEDVolume()->data();
+    const size_t n = patient.getEDVolume()->size();
+
+    std::fill(ed, ed + n, -123.456);
+    patient.applyElectronDensityCurve(HuToRedCurve::defaultCurve());
+    for (size_t i = 0; i < n; ++i)
+        EXPECT_DOUBLE_EQ(ed[i], -123.456) << "voxel " << i << ": a matching curve must not rewrite the volume";
+    EXPECT_TRUE(patient.electronDensityCurve() == HuToRedCurve::defaultCurve());
+
+    std::fill(ed, ed + n, -123.456);
+    patient.applyElectronDensityCurve(testCurve());
+    for (size_t i = 0; i < n; ++i)
+        EXPECT_NE(ed[i], -123.456) << "voxel " << i << ": a differing curve must rewrite the volume";
+    EXPECT_TRUE(patient.electronDensityCurve() == testCurve());
+    EXPECT_DOUBLE_EQ(ed[0], 1.0);   // HU 0 is water on both curves; the refill happened, correctly
+
+    // Going back must be a refill, not a no-op, and must not need convertHUtoED to be called again.
+    patient.applyElectronDensityCurve(HuToRedCurve::defaultCurve());
+    EXPECT_TRUE(patient.electronDensityCurve() == HuToRedCurve::defaultCurve());
+    EXPECT_DOUBLE_EQ(ed[0], 1.0);
+}
+
+// A patient that never converted has nothing to align, and must not gain a volume from the attempt.
+TEST(HuToRedCurveTest, ApplyCurveOnUnconvertedPatientIsInert) {
+    Grid grid;
+    grid.setDimensions(4, 1, 1);
+    grid.setSpacing(1.0, 1, 1);
+    auto ct = std::make_unique<Volume<int16_t>>();
+    ct->setGrid(grid);
+    ct->allocate();
+
+    PatientData patient;
+    patient.setCTVolume(std::move(ct));
+    patient.applyElectronDensityCurve(testCurve());
+    EXPECT_EQ(patient.getEDVolume(), nullptr);
+}
+
+// The electron-density volume is derived from the CT, so replacing the CT must drop it. If it
+// survives, the dose engine traces the NEW grid while reading densities laid out on the OLD one,
+// and - when the machine carries the shipped curve - applyElectronDensityCurve() no-ops and never
+// notices. Both cases are checked through the volume's own contents, not through a call count.
+TEST(HuToRedCurveTest, ReplacingTheCTDropsTheDerivedEDVolume) {
+    Grid grid;
+    grid.setDimensions(8, 1, 1);
+    grid.setSpacing(1.0, 1.0, 1.0);
+    auto ct = std::make_unique<Volume<int16_t>>();
+    ct->setGrid(grid);
+    ct->allocate();
+    std::fill(ct->data(), ct->data() + ct->size(), int16_t{0});
+
+    PatientData patient;
+    patient.setCTVolume(std::move(ct));
+    patient.convertHUtoED(testCurve());
+    ASSERT_TRUE(patient.getEDVolume() != nullptr);
+
+    Grid bigger;
+    bigger.setDimensions(16, 1, 1);
+    bigger.setSpacing(1.0, 1.0, 1.0);
+    auto ct2 = std::make_unique<Volume<int16_t>>();
+    ct2->setGrid(bigger);
+    ct2->allocate();
+    std::fill(ct2->data(), ct2->data() + ct2->size(), int16_t{0});
+    patient.setCTVolume(std::move(ct2));
+
+    EXPECT_EQ(patient.getEDVolume(), nullptr) << "an ED volume survived the CT it was derived from";
+    EXPECT_TRUE(patient.electronDensityCurve() == HuToRedCurve::defaultCurve())
+        << "the curve bookkeeping still claims a curve for a volume that is gone";
+
+    // And the patient must be convertible again from the new CT, ending on the curve it is given.
+    patient.convertHUtoED();
+    ASSERT_TRUE(patient.getEDVolume() != nullptr);
+    EXPECT_EQ(patient.getEDVolume()->size(), 16u);
+    EXPECT_DOUBLE_EQ(patient.getEDVolume()->data()[15], 1.0);
+}
+
+// The guard that decides whether a refill may write in place compares the GRIDS. Equal voxel counts
+// are not equal grids: 64x32x16 and 32x32x32 hold the same number of voxels, and a refill across
+// them would write CT voxel i into a buffer whose voxel i is somewhere else entirely.
+TEST(HuToRedCurveTest, ApplyCurveRefusesAGridThatIsNotTheCTs) {
+    auto makeCT = [](std::array<size_t, 3> dims, double spacing, int16_t hu) {
+        Grid g;
+        g.setDimensions(dims[0], dims[1], dims[2]);
+        g.setSpacing(spacing, spacing, spacing);
+        g.setOrigin(Vec3{-0.5 * dims[0] * spacing, -0.5 * dims[1] * spacing, -0.5 * dims[2] * spacing});
+        auto v = std::make_unique<Volume<int16_t>>();
+        v->setGrid(g);
+        v->allocate();
+        std::fill(v->data(), v->data() + v->size(), hu);
+        return v;
+    };
+
+    // Same voxel count, different dimensions.
+    PatientData a;
+    a.setCTVolume(makeCT({32, 32, 32}, 5.0, int16_t{0}));
+    a.convertHUtoED();
+    a.setCTVolume(makeCT({64, 32, 16}, 5.0, int16_t{0}));
+    a.convertHUtoED();
+    ASSERT_TRUE(a.getEDVolume() != nullptr);
+    EXPECT_EQ(a.getEDVolume()->size(), a.getCTVolume()->size()) << "the probe must be the count-equal case";
+    a.getEDVolume()->setGrid(makeCT({32, 32, 32}, 5.0, int16_t{0})->getGrid());   // stale layout
+    std::fill(a.getEDVolume()->data(), a.getEDVolume()->data() + a.getEDVolume()->size(), -123.456);
+    a.applyElectronDensityCurve(testCurve());
+    EXPECT_DOUBLE_EQ(a.getEDVolume()->data()[0], -123.456)
+        << "the refill wrote across grids that only share a voxel count";
+    EXPECT_FALSE(a.electronDensityCurve() == testCurve())
+        << "the bookkeeping claimed a refill that the grid guard refused";
+
+    // Same dimensions, different spacing.
+    PatientData b;
+    b.setCTVolume(makeCT({32, 32, 32}, 5.0, int16_t{0}));
+    b.convertHUtoED();
+    b.setCTVolume(makeCT({32, 32, 32}, 3.0, int16_t{0}));
+    b.convertHUtoED();
+    b.getEDVolume()->setGrid(makeCT({32, 32, 32}, 5.0, int16_t{0})->getGrid());
+    std::fill(b.getEDVolume()->data(), b.getEDVolume()->data() + b.getEDVolume()->size(), -123.456);
+    b.applyElectronDensityCurve(testCurve());
+    EXPECT_DOUBLE_EQ(b.getEDVolume()->data()[0], -123.456)
+        << "the refill wrote across grids that only share a dimension";
+
+    // The matching case must still refill, or the guard has become a refusal of everything.
+    PatientData c;
+    c.setCTVolume(makeCT({32, 32, 32}, 5.0, int16_t{0}));
+    c.convertHUtoED();
+    std::fill(c.getEDVolume()->data(), c.getEDVolume()->data() + c.getEDVolume()->size(), -123.456);
+    c.applyElectronDensityCurve(testCurve());
+    EXPECT_DOUBLE_EQ(c.getEDVolume()->data()[0], 1.0) << "a matching grid must still be refilled";
+    EXPECT_TRUE(c.electronDensityCurve() == testCurve());
+}
+
+// The gate's rejections, at the type the machine file feeds. tests/io/test_machine_loader.cpp holds
+// the file-level versions; these exist because the dose engine can be handed a programmatically
+// built curve that never went near a file, and the same rules have to stop it.
+TEST(HuToRedCurveTest, FromKnotsRejectsUnusableCurves) {
+    EXPECT_THROW(HuToRedCurve::fromKnots({{0, 1.0}}), std::invalid_argument);
+    EXPECT_THROW(HuToRedCurve::fromKnots({}), std::invalid_argument);
+    EXPECT_THROW(HuToRedCurve::fromKnots({{0, 1.0}, {0, 1.1}}), std::invalid_argument);
+    EXPECT_THROW(HuToRedCurve::fromKnots({{1000, 1.4}, {-1000, 0.001}}), std::invalid_argument);
+    EXPECT_THROW(HuToRedCurve::fromKnots({{-1000, 0.0}, {0, 1.0}}), std::invalid_argument);
+    EXPECT_THROW(HuToRedCurve::fromKnots({{-1000, -0.5}, {0, 1.0}}), std::invalid_argument);
+    EXPECT_THROW(HuToRedCurve::fromKnots({{0, 1.0}, {1000, 14.0}}), std::invalid_argument);
+    EXPECT_THROW(HuToRedCurve::fromKnots({{-40000, 0.001}, {0, 1.0}}), std::invalid_argument);
+    EXPECT_THROW(HuToRedCurve::fromKnots({{0, 1.0}, {40000, 1.4}}), std::invalid_argument);
+    EXPECT_THROW(HuToRedCurve::fromKnots({{-1000, 0.001}, {0, std::nan("")}}), std::invalid_argument);
+
+    // The bounds as stated: the ceiling is inclusive at 2.0, the floor is exclusive at 0.0, and the
+    // HU bounds are the int16 endpoints themselves.
+    EXPECT_NO_THROW(HuToRedCurve::fromKnots({{-1000, 0.001}, {0, 1.0}, {1000, 2.0}}));
+    EXPECT_THROW(HuToRedCurve::fromKnots({{-1000, 0.001}, {0, 1.0}, {1000, 2.0000001}}),
+                 std::invalid_argument);
+    EXPECT_NO_THROW(HuToRedCurve::fromKnots({{-32768, 0.001}, {32767, 1.4}}));
+}
+
+// A curve may hold flat but never fall, and it must reach water. These are the shapes the two gates
+// exist for; each was accepted before the gates existed, and each doses a patient whose densest
+// tissue is less dense than something nearer the surface.
+TEST(HuToRedCurveTest, FromKnotsRejectsNonMonotoneOrSubWaterCurves) {
+    // Bone less dense than the soft tissue below it.
+    EXPECT_THROW(HuToRedCurve::fromKnots({{0, 1.5}, {1000, 0.2}}), std::invalid_argument);
+    // A descending ramp: density falls as HU rises at every step.
+    EXPECT_THROW(HuToRedCurve::fromKnots({{-1000, 1.9}, {0, 1.0}, {1000, 0.1}}), std::invalid_argument);
+    // The decimal-place slip the ceiling is documented against, in the downward direction: 1.4
+    // written 0.14. Inside (0, 2.0] and ascending, so only the reach-water gate refuses it.
+    EXPECT_THROW(HuToRedCurve::fromKnots({{-1000, 0.001}, {0, 0.1}, {1000, 0.14}}),
+                 std::invalid_argument);
+    // Monotone, inside the bounds, and still no patient surface anywhere.
+    EXPECT_THROW(HuToRedCurve::fromKnots({{-1000, 0.001}, {1000, 0.02}}), std::invalid_argument);
+    // Descending, and still reaching water: the case only the monotonicity gate can refuse, since
+    // the reach-water gate is satisfied here. Without it the two gates would be interchangeable.
+    EXPECT_THROW(HuToRedCurve::fromKnots({{-1000, 1.5}, {0, 1.2}, {1000, 1.4}}),
+                 std::invalid_argument);
+
+    // Plateaus are legal: a stiff bone end and a flat air floor are both real models, and the
+    // existing test curves depend on them.
+    EXPECT_NO_THROW(HuToRedCurve::fromKnots({{-1000, 0.001}, {0, 2.0}, {1000, 2.0}}));
+    EXPECT_NO_THROW(HuToRedCurve::fromKnots({{-1000, 1.0}, {0, 1.0}, {1000, 1.0}}));
+    EXPECT_NO_THROW(HuToRedCurve::fromKnots({{-1000, 0.001}, {0, 1.0}, {1000, 2.0}}));
+}
+
+// The equality the dose path reuses a cached volume on must read the knot VALUES. Two curves with
+// the same knot count and one different value are the case a count-only comparison cannot separate,
+// and the one where a reused volume silently doses on the previous machine's bone density.
+TEST(HuToRedCurveTest, EqualityComparesKnotValuesNotKnotCounts) {
+    const HuToRedCurve shipped = HuToRedCurve::defaultCurve();
+    const HuToRedCurve boneDoubled = HuToRedCurve::fromKnots(
+        {{-1000, 0.001}, {-700, 0.300}, {0, 1.000}, {100, 1.100}, {1000, 2.000}});
+    ASSERT_EQ(boneDoubled.knots().size(), shipped.knots().size());
+    EXPECT_FALSE(boneDoubled == shipped);
+    EXPECT_FALSE(shipped == boneDoubled);
+
+    // And the same curve rebuilt from the same knots must still compare equal, or the dose path
+    // would re-convert on every machine that omits the key.
+    EXPECT_TRUE(HuToRedCurve::fromKnots({{-1000, 0.001}, {-700, 0.300}, {0, 1.000},
+                                        {100, 1.100}, {1000, 1.400}}) == shipped);
+
+    // The consequence that matters: a differing-value/same-count machine curve must refill, not be
+    // mistaken for the curve the volume already carries.
+    Grid grid;
+    grid.setDimensions(4, 1, 1);
+    grid.setSpacing(1.0, 1.0, 1.0);
+    auto ct = std::make_unique<Volume<int16_t>>();
+    ct->setGrid(grid);
+    ct->allocate();
+    std::fill(ct->data(), ct->data() + ct->size(), int16_t{1000});
+
+    PatientData patient;
+    patient.setCTVolume(std::move(ct));
+    patient.convertHUtoED();
+    patient.applyElectronDensityCurve(boneDoubled);
+    EXPECT_TRUE(patient.electronDensityCurve() == boneDoubled);
+    EXPECT_DOUBLE_EQ(patient.getEDVolume()->data()[0], 2.0)
+        << "a same-count curve with a different value was treated as the curve already in place";
+}
+
+// A default-constructed MachineData must carry the shipped curve, not an empty knot list: eval()
+// reads its segment table unguarded, and every machine file that omits hu_to_red lands here.
+TEST(HuToRedCurveTest, DefaultMachineDataCarriesTheShippedCurve) {
+    const MachineData data;
+    EXPECT_TRUE(data.huToRed == HuToRedCurve::defaultCurve());
+    EXPECT_DOUBLE_EQ(data.huToRed.eval(0), 1.000);
+    EXPECT_DOUBLE_EQ(data.huToRed.eval(-30000), 0.001);
+    EXPECT_DOUBLE_EQ(data.huToRed.eval(30000), 1.400);
+}
+
+// A patient's electron-density volume starts on the shipped curve, so a machine that omits the key
+// finds the volume it expects even if nothing ever converted it.
+TEST(HuToRedCurveTest, FreshPatientReportsTheShippedCurve) {
+    const PatientData patient;
+    EXPECT_TRUE(patient.electronDensityCurve() == HuToRedCurve::defaultCurve());
 }
 
 } // namespace optirad::tests

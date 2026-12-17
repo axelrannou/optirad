@@ -472,6 +472,64 @@ leaves", read the logged factor, take the median); the gamma figures additionall
 starting point for plans on that machine era; **per-plan Q2 estimation is still recommended** and the
 value has not been checked against an ionization-chamber commissioning measurement.
 
+#### Density curve (`hu_to_red`)
+
+A machine file may replace the code's HU → relative-electron-density mapping. The key is an optional
+`hu_to_red` array of `{"hu": <int>, "red": <double>}` knots, ascending in `hu`, at least two of them;
+it lives in `data` in the generic schema and in `machine` in the phase-space schema, exactly like
+`output_cGy_per_MU` above, and is a `MachineData` property (`MachineData::huToRed`).
+
+```json
+"data": {
+  "hu_to_red": [
+    {"hu": -1000, "red": 0.001},
+    {"hu":    0, "red": 1.000},
+    {"hu": 1000, "red": 1.400}
+  ]
+}
+```
+
+* **Key absent → the shipped curve.** Every shipped machine file omits it, so every existing patient
+  result, golden anchor and PDD is bit-identical. The curve type is `HuToRedCurve`
+  (`src/core/HuToRedCurve.hpp`); the shipped instance is `HuToRedCurve::defaultCurve()`.
+* **Validation**, by `HuToRedCurve::fromKnots`, with an error naming the file and the key: fewer than
+  two knots, `hu` not strictly ascending (duplicates included), `hu` outside the int16 range a CT
+  stores HU in, `red` non-finite, `red` outside **(0, 2.0]**, `red` decreasing from one knot to the
+  next (plateaus are legal), and a curve whose densest knot is below RED 1.0. The bounds are a
+  constraint on the input, not a measurement of which tissues exist: the densest material a
+  diagnostic CT resolves in a patient is cortical bone at RED ≈ 1.4, so the realistic failure being
+  refused is a decimal-place slip (1.4 written 14.0, or 1.4 written 0.14), which would move every
+  radiological depth by an order of magnitude while still looking like a curve. The last two checks
+  are what keep a patient surface reachable at all: HU is defined from attenuation relative to
+  water, so a curve that never reaches RED 1.0 maps water below water and contradicts the definition
+  of its own input. The lower bound is exclusive because a density of exactly 0 is invisible to ray
+  tracing; see [Core Module](core.md) for why the shipped floor is 0.001. A non-integer `hu` is
+  refused rather than truncated, and the int16 range is checked on the JSON integer before it is read
+  into an `int`, because a value that wraps *into* the accepted band would otherwise dose on a knot
+  nobody wrote.
+* **Semantics**: the curve replaces the density the patient's CT is mapped to, so it changes radiological
+  depth, attenuation, the geometric surface and every dose number. The engine aligns the patient's ED
+  volume with the machine's curve at dose time and skips the pass when the volume already carries it.
+  The re-conversion is one branchless pass over the CT: *attributed, not reproducible by an in-repo
+  command* — measured once on a 51.9 M-voxel head CT (Burdenko-001) with a scratch harness that imports
+  the CT and times `PatientData::applyElectronDensityCurve` directly and inside
+  `PencilBeamEngine::buildFluenceModel`: ~14 ms for a refill, ~0.3 µs for the no-op branch, and ~32 ms
+  added to a ~909 ms fluence-model build (the refill plus the CUDA ray-tracer's density re-upload).
+  The no-op is why every shipped machine pays nothing. See [Core Module](core.md) for the curve itself.
+* **This is not a commissioned mapping.** A curve carried by a machine file has the same generic,
+  uncalibrated status as the shipped one and does not acquire validity by having been written down;
+  the loader logs which of the two it is using, in those words. The canonical statement of the status
+  is [Core Module — HU → Electron Density Conversion](core.md).
+* **The curve defines the patient surface, and that coupling is load-bearing.** The density threshold
+  that sets the surface, the HU it crosses under the shipped curve and the kernel-SSD granularity that
+  makes the crossing audible in the dose are stated once in
+  [Dose Module — Requirements carried into the collapsed-cone work](dose.md). A machine-supplied curve
+  inherits that coupling exactly as it inherits the curve's status, which is why it is not a cosmetic
+  setting; anyone changing one should read that section first.
+
+No shipped machine file carries the key. To exercise it, copy a generic machine JSON and add the
+array; the loader's log line says which curve that machine will dose on.
+
 #### MLC section
 
 Both machine schemas carry an optional `"MLC"` object (`num_leaves`, `leaf_width_mm`,
