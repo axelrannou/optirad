@@ -168,7 +168,8 @@ class DoseEngineFactory {
 };
 ```
 
-Currently supports: `"PencilBeam"`.
+Currently supports: `"PencilBeam"`. Validation scorers are deliberately absent from it — see
+[PhaseSpaceReferenceEngine](#phasespacereferenceengine).
 
 ## Matrix-free fluence dose
 
@@ -659,11 +660,138 @@ class PlanAnalysis {
 
 ## Validation & Characterisation Harnesses
 
-Four harnesses live in `src/validation/` and are built into `optirad_validation`. They measure the
+The harnesses below live in `src/validation/` and are built into `optirad_validation`. They measure the
 dose model and the plans it produces; none of them changes either. Everything below runs on
 **estimated, not commissioned** beam data —
 `data/machines/machine_photons_TrueBeamSTx_6FFF.json` says so in its own `description` field
 — so no number produced here is a clinical probability or a validation of clinical accuracy.
+
+### PhaseSpaceReferenceEngine
+
+`PhaseSpaceReferenceEngine` (`src/validation/`, `getName() == "PhaseSpaceReference"`) scores an IAEA
+phase space straight into a `DoseMatrix`. It exists to put a Monte Carlo source term in the same
+place the pencil beam source term sits, so the two can be compared. It is a yardstick, not a
+treatment engine.
+
+```cpp
+PhaseSpaceReferenceEngine engine;
+engine.setBeamSources(PhaseSpaceBuilder::build(*plan, psfOpts));   // one source per beam
+engine.setReferenceOptions({.attenuationPerMm = -1.0, .conversionToMatrixUnits = 1.0});
+DoseMatrix scored = engine.calculateDoseDirect(*plan, Stf{}, *patientData, doseGrid, {});
+```
+
+What it does:
+
+* Scores the photon records only (the TrueBeam files also carry electrons and positrons, which it
+  cannot score; `phsp-info` reports the per-type counts). The jaw aperture filter has already been
+  applied by `PhaseSpaceBeamSource::build()` via `PhaseSpaceData::filterByJaws`.
+* Scores each photon along its own straight line from its recorded position, clipped to the dose
+  grid by `SiddonRayTracer::trace`, with a track-length estimator: a crossing of length `dl` through
+  a voxel of volume `V` contributes `w * E * exp(-mu * d_rad) * dl / V`.
+* Accumulates into per-block private dose buffers merged in fixed voxel order, so the result is
+  bit-identical across thread counts and between runs. A shared buffer with `omp atomic` would make
+  the addition order depend on scheduling; for a tool whose purpose is to anchor a regression,
+  reproducibility outranks the memory those buffers cost. `kMaxScoringBuffers` and
+  `kScoringBufferBudgetBytes` bound the *number* of buffers, not the memory: a grid whose single
+  buffer already exceeds the budget still gets one, so peak memory is `numBuffers` private buffers
+  plus the output matrix and the resampled density, and a very fine `--resolution` can exhaust RAM.
+  `phspDose` therefore refuses a grid above `kMaxBudgetedScoringVoxels` before allocating and
+  suggests a coarser resolution.
+* `d_rad` is the water-equivalent path length measured **from the particle's recorded position**,
+  evaluated at each segment midpoint, using the CT electron density resampled onto the dose grid
+  (1.0 = water when the patient has no ED volume).
+* Beam `i` is scored with `weights[i]`; an empty weight vector means unit weights. A negative or
+  non-finite weight throws, a zero-weight beam is logged and skipped, and a missing source object is
+  logged rather than dropped silently. The `Stf` is unused — a phase-space machine has no rays, the
+  beam geometry lives in the sources.
+* `buildFluenceModel()` is left at the base-class `throw`, and the engine is **not** registered in
+  `DoseEngineFactory`. It cannot serve an `IDoseOperator`, cannot reach an optimizer, sequencer or
+  DAO, and cannot be selected by an engine-name string.
+
+**What it does not model, and what its numbers therefore are.** Primary photons only. No particle
+transport, no secondary-particle production, no scatter of any kind, no MLC (the phase space is
+recorded *above* the movable upper jaws, so the jaws are the only collimation it can represent),
+and no attenuation build-up or penumbra beyond the single exponential. With the default
+`conversionToMatrixUnits = 1.0` the matrix holds the **track-length energy fluence in MeV/mm^2,
+which is not dose**. OptiRad ships no fluence-to-dose coefficient table and this engine does not
+invent one; `conversionToMatrixUnits` is not a calibration factor, there is no in-repo basis for
+choosing it.
+
+`attenuationPerMm` is the other honest knob. Negative (the default) uses
+`kGenericSixMvAttenuationPerMm`, a generic narrow-beam attenuation coefficient for a 6 MV spectrum
+in water. It is **not this machine's** attenuation and is not read from the machine file — a
+phase-space machine file carries no pencil-beam parameters at all. The engine logs the value it used
+and where it came from on every run.
+
+**Dose-grid requirement.** `SiddonRayTracer::trace` clips a ray with `dims[axis]`/`spacing[axis]`
+along LPS axis `axis`, while `Grid::patientToVoxel` advances index 0 along `colDir` and index 1
+along `rowDir` — with the default image orientation, index 0 runs along LPS y and index 1 along LPS
+x. Two things go wrong at once when the in-plane x and y are not interchangeable. The clip box is
+transposed against the bounds check it feeds, so a ray is cut short *inside* the volume. And the
+plane *enumeration* uses the transposed spacing, so slab widths are wrong even when the physical
+in-plane extents are equal: every other voxel along one axis is skipped. Measured against an
+independent ray-box clipper: a 6x5x5 grid of 10 mm voxels scores 50 mm of a true 60 mm chord; a
+5x5x5 grid with 10x5 mm in-plane spacing scores 25 mm of a true 50 mm chord; and a 5x10x5 grid at
+the same 10x5 mm spacing — equal 50x50 mm physical extents, so the clip box alone would not notice
+— still scores only 45 mm of a true 50 mm chord. All three figures are asserted in
+`RejectsNonSquareInPlaneExtent`, `RejectsAnisotropicInPlaneSpacing` and
+`SpacingClauseIsNotRedundantWithTheExtentClause`. `calculateDoseDirect` throws rather than return
+any of them. Index 2 advances along `sliceDir`, which is LPS z here, so the z extent and z spacing
+are unconstrained: a realistic dose grid whose z differs from the in-plane axes is accepted —
+`phspDose --resolution 5` on `data/dicom/patient1` produces 100x100x104, and the guard test pins a
+256x256x101 grid at 2x2x2.5 mm.
+
+Blast radius: the exposure is an *imported or externally generated CT* whose own grid has
+`Rows != Cols` or `PixelSpacing[0] != PixelSpacing[1]`. That grid *is* traced by production —
+`PencilBeamEngine::buildFluenceModel` hands `patientData.getGrid()` to `CudaRayTracer`,
+`SiddonRayTracer::traceRadDepth` and `SSDCalculator::computeBeamSSDs`; the dose grid reaches the
+tracers only through `voxelToPatient`, which builds target points and never clips. So an
+anisotropic *dose* resolution is not a route to the defect: it cannot reach the tracer at all, and
+the only place a `createDoseGrid` output is traced is this engine, whose `phspDose` front end takes
+a single isotropic `--resolution`. No shipped data triggers it either way: every CT series under
+`data/dicom/` is 512x512 with square pixels and the identity image orientation, so at an isotropic
+dose resolution `Grid::createDoseGrid` yields equal in-plane dimensions. Regenerate that count with:
+
+```sh
+python3 - <<'PY'
+import glob, collections
+from pydicom import dcmread
+series = collections.defaultdict(set)
+for f in glob.glob('data/dicom/**/*.dcm', recursive=True):
+    try: ds = dcmread(f, stop_before_pixels=True, force=True)
+    except Exception: continue
+    if ds.get('Modality') != 'CT' or 'Rows' not in ds: continue
+    series[f.rsplit('/', 1)[0]].add((int(ds.Rows), int(ds.Columns),
+        tuple(float(x) for x in ds.get('PixelSpacing', [0, 0])),
+        tuple(float(x) for x in ds.get('ImageOrientationPatient', [1,0,0,0,1,0]))))
+bad = [k for k, v in series.items()
+       if any(r != c or ps[0] != ps[1] or iop != (1,0,0,0,1,0) for r,c,ps,iop in v)]
+print('CT series:', len(series), '| triggering the guard:', len(bad))
+PY
+```
+
+The 6x5x5, 5x5x5 and 5x10x5 grids above are constructed, not patient data. The tracer itself is
+shared by `PencilBeamEngine` and every production pipeline and is left alone; moving its numbers
+needs the user's sign-off.
+
+Its one advantage over `PencilBeamEngine` is that the source term is Monte Carlo truth rather than
+a parametric fit. It is not "more accurate" — it models strictly less physics. The phase space it
+runs on is the public TrueBeam dataset described in [Phase-Space Module](phsp.md); the provenance
+recorded in the IAEA headers themselves is `$PUBLISHED_REFERENCE: Phys. Med. Biol. 55, N211-N220
+(2010)` (`data/machines/Varian_TrueBeam6MV/*.IAEAheader`). Nothing here has been commissioned
+against a measurement.
+
+CLI: `phspDose` (usage text in `optirad_cli help`). It is an interactive-mode command, not a
+`main()` branch: the whole sequence below runs inside `optirad_cli interactive`. It prints max and
+mean of the scored quantity and deliberately does not store the result in the `DoseStore`, because
+the store's fields are named `maxDoseGy` and its contents feed DVH, gamma and RTDOSE export.
+
+Tests: `tests/validation/test_phase_space_reference_engine.cpp` — analytic track-length checks
+against a synthetic phase space written to a temp directory, the dose-grid guard (both directions:
+it fires on a mismatch, and it does not fire on a realistic 256x256x101 grid), a density-path test
+that pins the resample's edge clamp, a bitwise-invariance-across-thread-counts test, and a guarded
+real-data conservation test (`sum fluence * V == sum w * E * chord`) that `GTEST_SKIP()`s when the
+gitignored dataset is absent.
 
 ### GammaAnalysis
 

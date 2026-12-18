@@ -239,8 +239,20 @@ auto histogram = source->computeEnergyHistogram(50);
 |---------|------------------|-------------|
 | Varian TrueBeam 6MV | 6 pairs (`.IAEAheader` + `.IAEAphsp`) | 6 MV photon beam, multiple field configurations |
 
+## Scoring the Phase Space into a Reference Grid
+
+`PhaseSpaceReferenceEngine` (`src/validation/`, `optirad_validation`) is the one thing in the repo
+that turns a `PhaseSpaceBeamSource` into a grid. It returns track-length **energy fluence** in
+MeV/mm^2, not dose, and it is not an optimizer backend. What it models, what it refuses, and the
+two conversion knobs it exposes are stated once in
+[Dose Module](dose.md#phasespacereferenceengine).
+
+From the CLI, inside `interactive`: `load <dicom>` then `plan --machine Varian_TrueBeam6MV`,
+`loadPhaseSpace`, `phspDose`.
+
 ## Related Documentation
 
 - [Core Module](core.md) — Machine structure with phase-space geometry fields
+- [Dose Module](dose.md#phasespacereferenceengine) — PhaseSpaceReferenceEngine, the reference scorer
 - [I/O Module](io.md) — MachineLoader auto-detects PhaseSpace machines
 - [GUI Module](gui.md) — PhaseSpacePanel and PhaseSpaceRenderer for visualization

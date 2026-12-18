@@ -438,6 +438,20 @@ if(OpenMP_CXX_FOUND)
 endif()
 add_test(NAME DoseDecisionMetricsTest COMMAND test_dose_decision_metrics)
 
+# Phase-space reference engine: synthetic IAEA pair written to a temp directory (so the scoring
+# maths is checked without the public dataset) plus one guarded real-data conservation test that
+# GTEST_SKIP()s when data/machines/Varian_TrueBeam6MV is absent.
+add_executable(test_phase_space_reference_engine
+    validation/test_phase_space_reference_engine.cpp
+)
+target_include_directories(test_phase_space_reference_engine PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_phase_space_reference_engine PRIVATE optirad_validation optirad_phsp optirad_dose optirad_geometry optirad_core GTest::gtest GTest::gtest_main)
+target_compile_definitions(test_phase_space_reference_engine PRIVATE OPTIRAD_DATA_DIR="${CMAKE_SOURCE_DIR}/data")
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(test_phase_space_reference_engine PRIVATE OpenMP::OpenMP_CXX)
+endif()
+add_test(NAME PhaseSpaceReferenceEngineTest COMMAND test_phase_space_reference_engine)
+
 add_executable(test_vmat
     validation/test_vmat.cpp
 )

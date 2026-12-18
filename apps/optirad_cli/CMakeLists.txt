@@ -9,6 +9,7 @@ target_link_libraries(optirad_cli PRIVATE
     optirad_dose
     optirad_optimization
     optirad_phsp
+    optirad_validation
     optirad_utils
 )
 

@@ -12,6 +12,7 @@
 #include "core/workflow/LeafSequencingPipeline.hpp"
 #include "core/workflow/ArcPipeline.hpp"
 #include "dose/CudaDeviceScheduling.hpp"
+#include "validation/PhaseSpaceReferenceEngine.hpp"
 #include "optimization/ObjectiveProtocol.hpp"
 #include "core/workflow/PlanAnalysis.hpp"
 #include "utils/Logger.hpp"
@@ -32,6 +33,7 @@ using namespace optirad;
 
 // Forward declarations
 int loadPhaseSpace(const std::vector<std::string>& args, WorkflowState& state);
+int phspDose(const std::vector<std::string>& args, WorkflowState& state);
 int doseCalc(const std::vector<std::string>& args, WorkflowState& state);
 int optimize(const std::vector<std::string>& args, WorkflowState& state);
 int leafSeq(const std::vector<std::string>& args, WorkflowState& state);
@@ -52,6 +54,7 @@ void printUsage(const char* progName) {
               << "  arcSeq [options]                 VMAT direct aperture optimization (DAO; needs only a plan)\n"
               << "  exportRTPlan [options]           Export RT Plan DICOM (requires leaf sequencing)\n"
               << "  loadPhaseSpace [options]          Load phase-space beam source (phase-space machines only)\n"
+              << "  phspDose [options]               Score the phase space with the reference engine (validation only)\n"
               << "  interactive                      Enter interactive mode\n"
               << "  help                             Show this help message\n\n"
               << "Plan options:\n"
@@ -117,7 +120,14 @@ void printUsage(const char* progName) {
               << "  --collimator <deg>               Collimator angle (default: 0)\n"
               << "  --max-particles <n>              Max particles per beam (default: 1000000)\n"
               << "  --viz-sample <n>                 Visualization sample per beam (default: 100000)\n"
-              << "  (Couch angles come from plan's --couch-start/step/stop or --couch-angles)\n";
+              << "  (Couch angles come from plan's --couch-start/step/stop or --couch-angles)\n\n"
+              << "phspDose options (reference scoring, validation only):\n"
+              << "  --resolution <mm>                Dose grid resolution (default: " << DoseCalcPipelineOptions{}.resolution[0] << ")\n"
+              << "  --attenuation <1/mm>             Water-equivalent attenuation along each track.\n"
+              << "                                   0 = no path factor; omit it to use the engine's\n"
+              << "                                   labelled generic 6 MV approximation (not this machine's)\n"
+              << "  --conversion <f>                 Multiplier applied to the scored MeV/mm^2 (default: 1.0 = energy fluence, not dose)\n"
+              << "  --threads <n>                    Scoring threads (default: all)\n";
 }
 
 int loadDicom(const std::string& path, WorkflowState& state) {
@@ -379,6 +389,7 @@ int runInteractive(WorkflowState& state) {
                       << "  arcSeq [options]              Arc sequencing + aperture optimization (VMAT, requires optimization)\n"
                       << "  exportRTPlan [options]        Export RT Plan DICOM (requires leaf sequencing)\n"
                       << "  loadPhaseSpace [options]       Load phase-space beam source (PSF machines only)\n"
+                      << "  phspDose [options]            Score the phase space with the reference engine (validation only)\n"
                       << "  phsp-info                     Show phase-space source metrics\n"
                       << "  info                          Show current state and available STF properties\n"
                       << "  quit                          Exit\n";
@@ -423,6 +434,9 @@ int runInteractive(WorkflowState& state) {
         } else if (cmd == "loadPhaseSpace") {
             std::vector<std::string> phspArgs(tokens.begin() + 1, tokens.end());
             loadPhaseSpace(phspArgs, state);
+        } else if (cmd == "phspDose") {
+            std::vector<std::string> pdArgs(tokens.begin() + 1, tokens.end());
+            phspDose(pdArgs, state);
         } else if (cmd == "doseCalc") {
             std::vector<std::string> dcArgs(tokens.begin() + 1, tokens.end());
             doseCalc(dcArgs, state);
@@ -573,6 +587,144 @@ int loadPhaseSpace(const std::vector<std::string>& args, WorkflowState& state) {
         return 1;
     }
 
+    return 0;
+}
+
+// ── phspDose command: score the phase space with the reference engine ──
+//
+// Reference/validation path only. It does NOT build a dose operator, does NOT feed the optimizer
+// and does NOT write into the plan's dose store: the quantity it produces is the track-length
+// energy-fluence integral in MeV/mm^2 unless the caller supplies a conversion factor. What it does
+// not model is stated once, in docs/dose.md; the engine logs a pointer to it on every run.
+int phspDose(const std::vector<std::string>& args, WorkflowState& state) {
+    if (!state.plan) {
+        std::cerr << "Error: No plan generated. Use 'plan --machine <phase-space machine>' first.\n";
+        return 1;
+    }
+    if (!state.plan->getMachine().isPhaseSpace()) {
+        std::cerr << "Error: Current machine is not a phase-space machine.\n";
+        std::cerr << "Use 'plan --machine Varian_TrueBeam6MV' to select a PSF machine.\n";
+        return 1;
+    }
+    if (!state.patientData) {
+        std::cerr << "Error: No patient data. Use 'load <dicom_dir>' first.\n";
+        return 1;
+    }
+    if (!state.phaseSpaceLoaded()) {
+        std::cerr << "Error: No phase-space sources built. Use 'loadPhaseSpace' first.\n";
+        return 1;
+    }
+
+    const DoseCalcPipelineOptions doseDefaults;
+    double resolution = doseDefaults.resolution[0];
+    // Unset means "let the engine use its labelled generic approximation", which it spells as a
+    // negative number; a supplied value must be positive (see the check below).
+    bool attenuationSupplied = false;
+    double attenuationPerMm = -1.0;
+    double conversion = 1.0;
+    int numThreads = 0;
+
+    try {
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (args[i] == "--resolution" && i + 1 < args.size()) {
+                resolution = std::stod(args[++i]);
+            } else if (args[i] == "--attenuation" && i + 1 < args.size()) {
+                attenuationPerMm = std::stod(args[++i]);
+                attenuationSupplied = true;
+            } else if (args[i] == "--conversion" && i + 1 < args.size()) {
+                conversion = std::stod(args[++i]);
+            } else if (args[i] == "--threads" && i + 1 < args.size()) {
+                numThreads = std::stoi(args[++i]);
+            } else {
+                std::cerr << "Error: Unknown option '" << args[i] << "'.\n";
+                return 1;
+            }
+        }
+    } catch (const std::exception&) {
+        std::cerr << "Error: Malformed phspDose option; expected a number after the flag.\n";
+        return 1;
+    }
+
+    if (!(resolution > 0.0) || !std::isfinite(resolution)) {
+        std::cerr << "Error: --resolution must be a positive number of mm\n";
+        return 1;
+    }
+    if (!std::isfinite(conversion) || !(conversion > 0.0)) {
+        std::cerr << "Error: --conversion must be a positive multiplier\n";
+        return 1;
+    }
+    // Zero is legitimate and is the mode a conservation check wants: no path factor at all.
+    // Negative is refused because the engine spells "unset" that way, so a negative here would
+    // silently re-enable the generic approximation (and would turn the path factor into
+    // exponential growth with depth).
+    if (attenuationSupplied && (!std::isfinite(attenuationPerMm) || attenuationPerMm < 0.0)) {
+        std::cerr << "Error: --attenuation must be a finite, non-negative coefficient in 1/mm"
+                  << " (0 = no path factor)\n";
+        return 1;
+    }
+
+    std::cout << "\n=== Phase-Space Reference Scoring ===\n";
+    std::cout << "Machine:      " << state.plan->getMachine().getName() << "\n";
+    std::cout << "Beams:        " << state.phaseSpaceSources.size() << "\n";
+    std::cout << "Resolution:   " << resolution << " mm\n";
+
+    PhaseSpaceReferenceOptions refOpts;
+    refOpts.attenuationPerMm = attenuationPerMm;
+    refOpts.conversionToMatrixUnits = conversion;
+
+    try {
+        PhaseSpaceReferenceEngine engine;
+        engine.setBeamSources(state.phaseSpaceSources);
+        engine.setReferenceOptions(refOpts);
+        DoseCalcOptions opts;
+        opts.numThreads = numThreads;
+        engine.setOptions(opts);
+
+        const Grid doseGrid = Grid::createDoseGrid(
+            state.patientData->getGrid(), {resolution, resolution, resolution});
+        const auto dims = doseGrid.getDimensions();
+        std::cout << "Dose grid:    " << dims[0] << "x" << dims[1] << "x" << dims[2] << "\n";
+
+        // Pre-flight before anything is allocated. The engine itself degrades gracefully past this
+        // point (one oversized private buffer instead of several), but a grid this size is a memory
+        // decision rather than a scoring one, and std::bad_alloc from deep inside the scorer names
+        // neither the resolution nor the fix.
+        const size_t numVoxels = doseGrid.getNumVoxels();
+        if (numVoxels > kMaxBudgetedScoringVoxels) {
+            const auto ctDims = state.patientData->getGrid().getDimensions();
+            const auto ctSpacing = state.patientData->getGrid().getSpacing();
+            const double extentMm = std::max({
+                static_cast<double>(ctDims[0] - 1) * ctSpacing[0],
+                static_cast<double>(ctDims[1] - 1) * ctSpacing[1],
+                static_cast<double>(ctDims[2] - 1) * ctSpacing[2]});
+            // Voxels per axis if the grid were cubic at the budget: the cube root of the cap.
+            const double perAxis = std::cbrt(static_cast<double>(kMaxBudgetedScoringVoxels));
+            const double minResolutionMm = extentMm / (perAxis - 1.0);
+            std::cerr << "Error: a " << resolution << " mm dose grid is " << numVoxels
+                      << " voxels, over the " << kMaxBudgetedScoringVoxels
+                      << " voxel scoring budget. Use --resolution " << minResolutionMm
+                      << " mm or coarser.\n";
+            return 1;
+        }
+
+        // Unit beam weights: this is a source-term yardstick, so no optimization result is applied.
+        const DoseMatrix scored = engine.calculateDoseDirect(
+            *state.plan, Stf{}, *state.patientData, doseGrid, {});
+
+        const char* units = conversion == 1.0 ? "MeV/mm^2 (energy fluence, NOT dose)"
+                                             : "matrix units (scored value x conversion factor)";
+        std::cout << "\nScored quantity: " << units << "\n";
+        std::cout << "  max  = " << scored.getMax() << "\n";
+        std::cout << "  mean = " << scored.getMean() << " over " << scored.size() << " voxels\n";
+
+        std::cout << "\nNOT a clinical dose. It is not stored and cannot be exported as an RTDOSE,\n"
+                  << "because its units are not Gy. What it does not model: docs/dose.md.\n";
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << "\n";
+        return 1;
+    }
+
+    std::cout << "=== Done ===\n";
     return 0;
 }
 

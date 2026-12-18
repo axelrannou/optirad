@@ -27,6 +27,10 @@ optirad_core            ← Patient, Plan, Beam, Machine, Stf, Aperture, Fluence
 
 optirad_workflow        ← Shared plan / dose / optimize / sequence pipelines
     ↑
+optirad_validation      ← Validation harnesses: gamma, decision metrics, water/slab phantoms,
+                          phase-space reference scorer (links optirad_phsp PUBLICLY: its public
+                          header names PhaseSpaceBeamSource)
+    ↑
 optirad_gui             ← GUI application
 ```
 
@@ -66,7 +70,7 @@ All major computation components are defined via abstract interfaces, enabling e
 
 | Interface | Purpose | Implementations |
 |-----------|---------|-----------------|
-| `IDoseEngine` | Dose calculation (direct dose + matrix-free model build) | `PencilBeamEngine` |
+| `IDoseEngine` | Dose calculation (direct dose + matrix-free model build) | `PencilBeamEngine`; plus `PhaseSpaceReferenceEngine` in `optirad_validation`, a scorer that is not an optimizer backend and is not in the factory |
 | `IDoseOperator` | Matrix-free weight→dose map used by optimizers/sequencers | `FluenceDoseOperator` |
 | `IOptimizer` | Fluence optimization | `LBFGSOptimizer` |
 | `IDataImporter` | Data import | `DicomImporter` |
