@@ -67,6 +67,8 @@ template<class Value> struct PinnedBuffer {
 struct TraceGrid {
     int dimensions[3];
     double spacing[3], origin[3], inverse[9];
+    // docs/dose.md, "Index axes and dose grids": the columns of the grid's direction matrix.
+    double indexAxis[3][3];
 };
 
 struct Point { double coordinate[3]; };
@@ -92,26 +94,30 @@ __global__ void traceDepths(TraceGrid grid, Point source, const Point* targets, 
     if (distance < 1e-10) return;
     double alphaMin = 0.0, alphaMax = 1.0;
     int currentPlane[3] = {0, 0, 0}, lastPlane[3] = {-1, -1, -1}, increment[3] = {1, 1, 1};
-    bool hasPlanes = false;
     for (int axis = 0; axis < 3; ++axis) {
-        const double delta = direction[axis];
+        const double* unit = grid.indexAxis[axis];
+        const double delta = direction[0] * unit[0] + direction[1] * unit[1] + direction[2] * unit[2];
         if (fabs(delta) < 1e-12) continue;
-        const double first = (grid.origin[axis] - grid.spacing[axis] * 0.5 - source.coordinate[axis]) / delta;
-        const double last = (grid.origin[axis] + (grid.dimensions[axis] - 0.5) * grid.spacing[axis] - source.coordinate[axis]) / delta;
+        const double orig = grid.origin[0] * unit[0] + grid.origin[1] * unit[1] +
+                            grid.origin[2] * unit[2];
+        const double start = source.coordinate[0] * unit[0] + source.coordinate[1] * unit[1] +
+                             source.coordinate[2] * unit[2];
+        const double first = (orig - grid.spacing[axis] * 0.5 - start) / delta;
+        const double last = (orig + (grid.dimensions[axis] - 0.5) * grid.spacing[axis] - start) / delta;
         alphaMin = fmax(alphaMin, fmin(first, last));
         alphaMax = fmin(alphaMax, fmax(first, last));
         if (alphaMin >= alphaMax) return;
-        const double low = source.coordinate[axis] + (delta > 0.0 ? alphaMin : alphaMax) * delta;
-        const double high = source.coordinate[axis] + (delta > 0.0 ? alphaMax : alphaMin) * delta;
-        const int begin = max(0, static_cast<int>(ceil((low - grid.origin[axis] + grid.spacing[axis] * 0.5) / grid.spacing[axis])));
-        const int end = min(grid.dimensions[axis], static_cast<int>(floor((high - grid.origin[axis] + grid.spacing[axis] * 0.5) / grid.spacing[axis])));
+        const double low = start + (delta > 0.0 ? alphaMin : alphaMax) * delta;
+        const double high = start + (delta > 0.0 ? alphaMax : alphaMin) * delta;
+        const int begin = max(0, static_cast<int>(ceil((low - orig + grid.spacing[axis] * 0.5) / grid.spacing[axis])));
+        const int end = min(grid.dimensions[axis], static_cast<int>(floor((high - orig + grid.spacing[axis] * 0.5) / grid.spacing[axis])));
         increment[axis] = delta > 0.0 ? 1 : -1;
         currentPlane[axis] = delta > 0.0 ? begin : end;
         lastPlane[axis] = delta > 0.0 ? end : begin;
-        if (begin <= end) hasPlanes = true;
-        else { currentPlane[axis] = 0; lastPlane[axis] = -1; increment[axis] = 1; }
+        // An axis whose clipped interval contains no interior plane is retired to the empty range,
+        // which aliveAxis reads as exhausted; the segment still has the entry and exit boundaries.
+        if (begin > end) { currentPlane[axis] = 0; lastPlane[axis] = -1; increment[axis] = 1; }
     }
-    if (!hasPlanes) return;
     // Incremental DDA. Crossing an axis plane always advances alpha by exactly one voxel spacing along
     // the ray, so the walk needs one division per axis here instead of three per step: nextAlpha holds
     // the current crossing of each axis (still the division form, so the first crossing stays exact) and
@@ -127,9 +133,16 @@ __global__ void traceDepths(TraceGrid grid, Point source, const Point* targets, 
         nextAlpha[axis] = CUDART_INF;
         stepAlpha[axis] = 0.0;
         if (!aliveAxis(axis, increment, currentPlane, lastPlane)) continue;
-        stepAlpha[axis] = grid.spacing[axis] / fabs(direction[axis]);
-        nextAlpha[axis] = (grid.origin[axis] + (currentPlane[axis] - 0.5) * grid.spacing[axis] -
-            source.coordinate[axis]) / direction[axis];
+        const double* unit = grid.indexAxis[axis];
+        // The signed projection: stepAlpha needs its magnitude, nextAlpha needs its sign.
+        const double delta = direction[0] * unit[0] + direction[1] * unit[1] +
+                             direction[2] * unit[2];
+        const double orig = grid.origin[0] * unit[0] + grid.origin[1] * unit[1] +
+                            grid.origin[2] * unit[2];
+        const double start = source.coordinate[0] * unit[0] + source.coordinate[1] * unit[1] +
+                             source.coordinate[2] * unit[2];
+        stepAlpha[axis] = grid.spacing[axis] / fabs(delta);
+        nextAlpha[axis] = (orig + (currentPlane[axis] - 0.5) * grid.spacing[axis] - start) / delta;
     }
     bool takeMin = true, takeMax = true, hasPrevious = false;
     double previous = 0.0, cumulative = 0.0, midpointDepth = 0.0;
@@ -247,6 +260,12 @@ CudaRayTracer::CudaRayTracer(const Grid& grid, const double* density) : m_impl(s
         m_impl->grid.spacing[axis] = spacing[axis];
         m_impl->grid.origin[axis] = origin[axis];
     }
+    m_impl->grid.indexAxis[0][0] = column[0]; m_impl->grid.indexAxis[0][1] = column[1];
+    m_impl->grid.indexAxis[0][2] = column[2];
+    m_impl->grid.indexAxis[1][0] = row[0];    m_impl->grid.indexAxis[1][1] = row[1];
+    m_impl->grid.indexAxis[1][2] = row[2];
+    m_impl->grid.indexAxis[2][0] = slice[0];  m_impl->grid.indexAxis[2][1] = slice[1];
+    m_impl->grid.indexAxis[2][2] = slice[2];
     for (int component = 0; component < 3; ++component) {
         Vec3 unit{0.0, 0.0, 0.0};
         unit[component] = 1.0;

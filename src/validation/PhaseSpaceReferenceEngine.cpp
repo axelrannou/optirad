@@ -151,49 +151,7 @@ DoseMatrix PhaseSpaceReferenceEngine::calculateDoseDirect(
         throw std::runtime_error("PhaseSpaceReferenceEngine: the dose grid has no voxels");
     }
 
-    // Guard: SiddonRayTracer::trace uses dims[axis] and spacing[axis] along LPS axis `axis`, but
-    // Grid::patientToVoxel advances index 0 along colDir and index 1 along rowDir, so with the
-    // default orientation index 0 runs along LPS y and index 1 along LPS x. Two things break when
-    // the in-plane axes are not interchangeable. The clip box is transposed against the bounds check
-    // it feeds, so a ray is cut short inside the volume. And the plane enumeration steps by the
-    // transposed spacing, so slab widths are wrong even when the physical in-plane extents are
-    // equal — which is why the spacing check below is not redundant with the extent check. The flat
-    // index is re-encoded further down, which fixes the ORDER but neither of those, so an in-plane
-    // mismatch has to be refused outright rather than scored.
-    //
-    // dims[2]/spacing[2] are not part of this: index 2 advances along sliceDir, which is LPS z for
-    // the orientation accepted here, so a dose grid whose z extent or z spacing differs from the
-    // in-plane axes — which is every real CT — is fine. Blast radius on shipped data is in
-    // docs/dose.md.
-    //
-    // This is a detector for a defect in SiddonRayTracer::trace, not a property of the physics. It
-    // must be DELETED when that tracer is fixed, not kept as belt-and-braces: left in place it
-    // permanently disqualifies legitimate anisotropic-in-plane dose grids.
-    if (dims[0] != dims[1]) {
-        throw std::runtime_error("PhaseSpaceReferenceEngine: the dose grid is " +
-            std::to_string(dims[0]) + "x" + std::to_string(dims[1]) + " in plane. SiddonRayTracer::trace"
-            " clips the ray with the in-plane extents transposed against the voxel bounds it checks,"
-            " which silently truncates the scored path; this scorer refuses to return a short number."
-            " Use a dose grid with equal in-plane dimensions.");
-    }
     const auto spacing = doseGrid.getSpacing();
-    if (spacing[0] != spacing[1]) {
-        throw std::runtime_error("PhaseSpaceReferenceEngine: the dose grid has anisotropic in-plane"
-            " spacing (" + std::to_string(spacing[0]) + " x " + std::to_string(spacing[1]) +
-            " mm). SiddonRayTracer::trace enumerates and clips the ray planes with the in-plane"
-            " spacings transposed against the voxel bounds it checks, which silently truncates the"
-            " scored path even when the physical in-plane extents are equal. Score with an"
-            " isotropic in-plane dose resolution.");
-    }
-    const auto orientation = doseGrid.getImageOrientation();
-    static constexpr std::array<double, 6> kDefaultOrientation = {1, 0, 0, 0, 1, 0};
-    if (orientation != kDefaultOrientation) {
-        throw std::runtime_error("PhaseSpaceReferenceEngine: the dose grid carries a non-default"
-            " image orientation. The in-plane axis mapping SiddonRayTracer::trace relies on is only"
-            " the one this scorer guards against above; anything else fails closed rather than"
-            " being guessed.");
-    }
-
     const size_t numBeams = m_sources.size();
     std::vector<double> beamWeights(numBeams, 1.0);
     if (!weights.empty()) {
@@ -387,8 +345,7 @@ DoseMatrix PhaseSpaceReferenceEngine::calculateDoseDirect(
                 for (size_t s = 0; s < trace.voxelIndices.size(); ++s) {
                     // The tracer names voxels `ix * ny + iy + iz * nx * ny` (DICOM row-major), while
                     // the dose buffer is `ix + iy * nx + iz * nx * ny` (DoseMatrix::at). The two
-                    // agree only on a square in-plane grid, which the guard above enforces; the
-                    // decode/re-encode keeps this correct for whatever the tracer emits.
+                    // orders differ whenever nx != ny, so the index is re-encoded rather than used.
                     const size_t traced = trace.voxelIndices[s];
                     const size_t iz = traced / planeSize;
                     const size_t rem = traced % planeSize;

@@ -290,6 +290,14 @@ target_include_directories(test_siddon_ray_tracer PRIVATE ${CMAKE_SOURCE_DIR}/sr
 target_link_libraries(test_siddon_ray_tracer PRIVATE optirad_dose optirad_geometry GTest::gtest GTest::gtest_main)
 add_test(NAME SiddonRayTracerTest COMMAND test_siddon_ray_tracer)
 
+# Geometric yardstick for both ray tracers; see tests/RayTracerOracle.hpp.
+add_executable(test_ray_tracer_oracle
+    dose/test_ray_tracer_oracle.cpp
+)
+target_include_directories(test_ray_tracer_oracle PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_ray_tracer_oracle PRIVATE optirad_dose optirad_geometry GTest::gtest GTest::gtest_main)
+add_test(NAME RayTracerOracleTest COMMAND test_ray_tracer_oracle)
+
 add_executable(test_ssd_calculator
     dose/test_ssd_calculator.cpp
 )

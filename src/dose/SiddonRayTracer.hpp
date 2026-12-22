@@ -24,6 +24,10 @@ struct RayTraceResult {
  * The algorithm computes parametric intersections of a ray (from source to target)
  * with all grid planes, then determines which voxels are traversed and the
  * intersection lengths within each voxel.
+ *
+ * `voxelIndices` and the slot `densityData` is read from are in DICOM storage order, deliberately,
+ * and not the order Volume::at uses: see the blockquote "The CT/ED volume index convention is a
+ * trap for future phantoms" in docs/dose.md.
  */
 class SiddonRayTracer {
 public:

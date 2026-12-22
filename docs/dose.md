@@ -540,10 +540,16 @@ class SiddonRayTracer {
 ```
 
 **Algorithm:**
-1. Compute parametric intersections of the ray with all grid planes (X, Y, Z)
+1. Project the source and direction onto each index axis — axis 0 is `colDir`, axis 1 `rowDir`,
+   axis 2 `sliceDir`, not LPS x/y/z — and compute the parametric intersections with that axis's
+   planes between the entry and exit of the index box
 2. Merge intersection parameters into sorted sequence
 3. For each segment between consecutive intersections, compute the voxel index and intersection length
 4. Optionally accumulate radiological depth (length × density)
+
+`voxelIndices` and the slot `densityData` is read from are in DICOM storage order,
+`row * Cols + column + slice * Rows * Cols` — see the blockquote "The CT/ED volume index convention
+is a trap for future phantoms" under "Regression anchors and how a dose sum is quoted".
 
 ### SSDCalculator
 
@@ -723,34 +729,51 @@ in water. It is **not this machine's** attenuation and is not read from the mach
 phase-space machine file carries no pencil-beam parameters at all. The engine logs the value it used
 and where it came from on every run.
 
-**Dose-grid requirement.** `SiddonRayTracer::trace` clips a ray with `dims[axis]`/`spacing[axis]`
-along LPS axis `axis`, while `Grid::patientToVoxel` advances index 0 along `colDir` and index 1
-along `rowDir` — with the default image orientation, index 0 runs along LPS y and index 1 along LPS
-x. Two things go wrong at once when the in-plane x and y are not interchangeable. The clip box is
-transposed against the bounds check it feeds, so a ray is cut short *inside* the volume. And the
-plane *enumeration* uses the transposed spacing, so slab widths are wrong even when the physical
-in-plane extents are equal: every other voxel along one axis is skipped. Measured against an
-independent ray-box clipper: a 6x5x5 grid of 10 mm voxels scores 50 mm of a true 60 mm chord; a
-5x5x5 grid with 10x5 mm in-plane spacing scores 25 mm of a true 50 mm chord; and a 5x10x5 grid at
-the same 10x5 mm spacing — equal 50x50 mm physical extents, so the clip box alone would not notice
-— still scores only 45 mm of a true 50 mm chord. All three figures are asserted in
-`RejectsNonSquareInPlaneExtent`, `RejectsAnisotropicInPlaneSpacing` and
-`SpacingClauseIsNotRedundantWithTheExtentClause`. `calculateDoseDirect` throws rather than return
-any of them. Index 2 advances along `sliceDir`, which is LPS z here, so the z extent and z spacing
-are unconstrained: a realistic dose grid whose z differs from the in-plane axes is accepted —
-`phspDose --resolution 5` on `data/dicom/patient1` produces 100x100x104, and the guard test pins a
-256x256x101 grid at 2x2x2.5 mm.
+**Index axes and dose grids.** `Grid::patientToVoxel` advances index 0 along `colDir`, index 1 along
+`rowDir` and index 2 along `sliceDir` — the **columns** of `Grid`'s direction matrix, not the LPS
+axes. This is the canonical statement of that convention; the tracers and the oracle cross-reference
+it rather than restating it. With the default image orientation it makes index 0 LPS y, index 1 LPS x
+and index 2 LPS z. Columns rather than rows because `patientToVoxel` inverts the matrix by
+transposing it, so `ijk[a] = dot(column_a, p - origin) / spacing[a]`; the two readings agree exactly
+when the matrix is symmetric, which every signed-permutation orientation is, and disagree otherwise.
+`SiddonRayTracer::trace` and `CudaRayTracer::depths` clip and enumerate planes against those index
+axes, projecting the source and direction onto each one. `DicomImporter` hands the tracer
+`dims = (Rows, Cols, Slices)` and `spacing = (PixelSpacing[0], PixelSpacing[1], spacingZ)`, which are
+index-order quantities.
 
-Blast radius: the exposure is an *imported or externally generated CT* whose own grid has
-`Rows != Cols` or `PixelSpacing[0] != PixelSpacing[1]`. That grid *is* traced by production —
-`PencilBeamEngine::buildFluenceModel` hands `patientData.getGrid()` to `CudaRayTracer`,
-`SiddonRayTracer::traceRadDepth` and `SSDCalculator::computeBeamSSDs`; the dose grid reaches the
-tracers only through `voxelToPatient`, which builds target points and never clips. So an
-anisotropic *dose* resolution is not a route to the defect: it cannot reach the tracer at all, and
-the only place a `createDoseGrid` output is traced is this engine, whose `phspDose` front end takes
-a single isotropic `--resolution`. No shipped data triggers it either way: every CT series under
-`data/dicom/` is 512x512 with square pixels and the identity image orientation, so at an isotropic
-dose resolution `Grid::createDoseGrid` yields equal in-plane dimensions. Regenerate that count with:
+This holds for **orthonormal** direction cosines, which is what a conformant DICOM carries.
+`DicomImporter` reads `ImageOrientationPatient` verbatim and `Grid::updateMatricesIfNeeded` never
+normalizes, so non-unit cosines make the transpose the wrong inverse and the tracer silently scores
+almost nothing — no throw.
+
+The tracers are more orientation-general than the code around them, so a rotated grid is not
+correctly handled end to end. `PlanAnalysis`'s mask resample detects a non-axis-aligned pair of
+grids and takes an exact-but-slower scan; `Structure::rasterizeContourOnSlice` does not — it reads
+`Grid::getXCoordinates()`/`getYCoordinates()`, which are per-axis LPS arrays only for an
+axis-aligned grid, and scanline-fills in LPS x/y.
+
+The clip and the plane enumeration are separate decisions: a segment can be inside the index box
+while crossing none of its interior planes, because it lies in one voxel throughout. Both tracers
+score that crossing rather than returning nothing;
+`RayTracerOracleTest.SegmentCrossingNoInteriorPlaneIsStillScored` pins it on both paths.
+
+**Which dose numbers this moves.** Two distinct classes of grid are affected, and they fail
+differently:
+
+* `dims[0] * spacing[0] != dims[1] * spacing[1]` — the clip box is transposed against the bounds
+  check it feeds, so the ray is cut short or extended *inside* the volume and the total path is
+  wrong.
+* equal in-plane extents with `spacing[0] != spacing[1]` — the clip box cannot notice anything, the
+  total chord is exactly right, and the plane enumeration attributes it to the wrong voxels.
+
+A grid whose two in-plane index axes are interchangeable — `dims[0] == dims[1]` and
+`spacing[0] == spacing[1]` — traces as before for every ray that crosses at least one interior
+plane, whatever its z extent and z spacing: index 2 runs along `sliceDir`, so z is not involved. On
+such a grid the only rays whose numbers move are the no-interior-plane segments above, which score
+nothing at all.
+
+Every CT series under `data/dicom/` is 512x512 with square pixels and the identity orientation, so
+none of them is in the first two classes; regenerate that count with:
 
 ```sh
 python3 - <<'PY'
@@ -766,13 +789,46 @@ for f in glob.glob('data/dicom/**/*.dcm', recursive=True):
         tuple(float(x) for x in ds.get('ImageOrientationPatient', [1,0,0,0,1,0]))))
 bad = [k for k, v in series.items()
        if any(r != c or ps[0] != ps[1] or iop != (1,0,0,0,1,0) for r,c,ps,iop in v)]
-print('CT series:', len(series), '| triggering the guard:', len(bad))
+print('CT series:', len(series), '| in-plane anisotropic:', len(bad))
 PY
 ```
 
-The 6x5x5, 5x5x5 and 5x10x5 grids above are constructed, not patient data. The tracer itself is
-shared by `PencilBeamEngine` and every production pipeline and is left alone; moving its numbers
-needs the user's sign-off.
+Square shape alone does not make a series untouched, because the no-interior-plane case depends on
+the ray geometry and on an origin that is not symmetric about the box — and every shipped series has
+a real, asymmetric `ImagePositionPatient`. Measured over all 76 series: the double-precision
+radiological depths differ on 8,195 of 4,584,984 rays. 6,485 of those are last-bit reassociation:
+rounding the radiological depth to `float` leaves every one of them unchanged, and the depth reaches
+a dose number only through the `float` depth-dose factors `PencilBeamEngine` stores in
+`FluenceDoseModel::VoxelRecord::d`. The remaining 1,710 rays in 30 series are ones the sweep scored
+as zero before the change and as a real path after it, each carrying at most 0.376 mm of
+water-equivalent depth and under 0.38% of any series' sampled rays. Those rays are a property of the
+sweep's ray set: it drove the CPU tracer with a synthetic geometry (36 beams at 0:10:350, a 5 mm
+dose grid, stride-97 targets). Under production geometry — CUDA tracer, beams at 5:10:355, a 2.5 mm
+dose grid, the RTPLAN isocenter — five shipped patients have been run end to end. `patient32`,
+`patient16` and `Burdenko-020` reach a bitwise identical final objective; `Burdenko-002` and
+`patient1` differ by 4.3e-12 and 2.5e-7 relative. Every reported plan-analysis statistic is
+byte-identical in all five. That is established for those five patients and bounded elsewhere; it is
+not a corpus-wide theorem. **Attributed — not reproducible in-repo:** these figures came from
+throwaway corpus-sweep and HEAD-versus-fixed plan-comparison harnesses that are not committed. What
+a committed test pins is the behaviour, not the count: `RayTracerOracleTest` and
+`PhaseSpaceReferenceAnisotropicGrid`.
+
+An anisotropic *dose resolution* reaches the tracers only through `PhaseSpaceReferenceEngine`, which
+is the one caller that passes a `Grid::createDoseGrid` output to `SiddonRayTracer::trace`;
+`PencilBeamEngine` traces the patient's own CT grid. `phspDose` takes a single isotropic
+`--resolution`, so its grids are square in plane by construction.
+
+The dose-grid shapes the scorer is pinned on are asserted in `PhaseSpaceReferenceAnisotropicGrid`
+(`ctest -R PhaseSpaceReferenceEngineTest`), which checks the traced path against an independent
+clipper rather than against the tracer itself: a 5x7x5 grid at 2/3/4 mm must score the 10 mm chord
+in 5 slabs, a 5x10x5 grid at 10/5 mm — equal 50x50 mm physical extents, so the clip box alone would
+not notice — must still split it into 5 planes of 10 mm, and a 20-degree couch tilt must score the
+oracle's chord. `tests/RayTracerOracle.hpp` is the same kind of yardstick for both tracers and
+derives everything from `Grid::voxelToPatient`; `RayTracerOracleTest` is the test to run if either
+tracer changes, including its non-symmetric-orientation cases, which are the only ones that tell the
+columns of the direction matrix from its rows. The flat index the tracers emit is DICOM storage
+order — see the blockquote "The CT/ED volume index convention is a trap for future phantoms" under
+"Regression anchors and how a dose sum is quoted".
 
 Its one advantage over `PencilBeamEngine` is that the source term is Monte Carlo truth rather than
 a parametric fit. It is not "more accurate" — it models strictly less physics. The phase space it
@@ -787,8 +843,8 @@ mean of the scored quantity and deliberately does not store the result in the `D
 the store's fields are named `maxDoseGy` and its contents feed DVH, gamma and RTDOSE export.
 
 Tests: `tests/validation/test_phase_space_reference_engine.cpp` — analytic track-length checks
-against a synthetic phase space written to a temp directory, the dose-grid guard (both directions:
-it fires on a mismatch, and it does not fire on a realistic 256x256x101 grid), a density-path test
+against a synthetic phase space written to a temp directory, the anisotropic-in-plane dose-grid
+checks described above (including a realistic 256x256x101 grid), a density-path test
 that pins the resample's edge clamp, a bitwise-invariance-across-thread-counts test, and a guarded
 real-data conservation test (`sum fluence * V == sum w * E * chord`) that `GTEST_SKIP()`s when the
 gitignored dataset is absent.

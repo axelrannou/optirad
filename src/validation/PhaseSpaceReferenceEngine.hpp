@@ -82,9 +82,10 @@ public:
 
     /// The Stf is unused: a phase-space machine has no rays, the beam geometry lives in the sources.
     ///
-    /// Requires a dose grid whose x and y index conventions agree (see the guard in the
-    /// implementation): square in-plane extent and in-plane spacing, with the default image
-    /// orientation. Throws otherwise rather than returning a quietly short path.
+    /// The dose grid needs non-zero dimensions and positive spacing. Its in-plane axes need not
+    /// match each other and its image orientation need not be the default: the tracer reads the
+    /// grid's own direction cosines, so an anisotropic or rotated dose grid scores the true chord.
+    /// Those cosines are assumed orthonormal, which is what a conformant DICOM carries.
     DoseMatrix calculateDoseDirect(
         const Plan& plan,
         const Stf& stf,

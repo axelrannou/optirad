@@ -11,6 +11,7 @@
 #include "geometry/Volume.hpp"
 #include "phsp/PhaseSpaceBeamSource.hpp"
 #include "validation/PhaseSpaceReferenceEngine.hpp"
+#include "../RayTracerOracle.hpp"
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -102,8 +103,8 @@ Machine makeSyntheticMachine(const std::filesystem::path& dir) {
     return machine;
 }
 
-/// A square-in-plane grid: the in-plane convention guard in calculateDoseDirect only accepts
-/// dims[0] == dims[1] with spacing[0] == spacing[1]. The z extent is free.
+/// The smallest grid the scorer is exercised on. Index 0 runs along LPS y and index 1 along LPS x,
+/// so the 10 mm in-plane spacing is the same in both directions and the z extent is free.
 Grid makeGrid(size_t nz = 5) {
     Grid grid;
     grid.setDimensions(5, 5, nz);
@@ -377,21 +378,18 @@ TEST_F(PhaseSpaceReferenceScoring, GantryRotationMovesTheBeamWithTheSource) {
 }
 
 // ============================================================================
-// The in-plane convention guard
+// Anisotropic-in-plane dose grids
 // ============================================================================
 //
-// SiddonRayTracer::trace clips a ray with dims[axis]/spacing[axis] along LPS axis `axis`, while
-// Grid::patientToVoxel advances index 0 along colDir (LPS y) and index 1 along rowDir (LPS x). The
-// clip is transposed against the bounds check it feeds, so on a grid whose in-plane x and y are not
-// interchangeable the ray is cut short INSIDE the volume and the scored path is silently too short.
-// Index 2 advances along sliceDir, which is LPS z, so the z extent is not involved: a realistic
-// 256x256x101 dose grid is fine. The scorer refuses the mismatch instead of returning a short
-// number.
+// Grid::patientToVoxel advances index 0 along colDir (LPS y) and index 1 along rowDir (LPS x), so
+// the two in-plane index axes are independent of each other and of LPS x/y. A dose grid whose
+// in-plane axes differ in count or in size is therefore an ordinary shape, not a special case: the
+// scorer must return the true chord for it. Index 2 advances along sliceDir, which is LPS z.
 
-class PhaseSpaceReferenceGridGuard : public PhaseSpaceReferenceScoring {
+class PhaseSpaceReferenceAnisotropicGrid : public PhaseSpaceReferenceScoring {
 protected:
     /// A dose grid whose z extent and z spacing both differ from the in-plane axes, which is the
-    /// shape every real patient produces. The guard must not fire on it.
+    /// shape every real patient produces.
     static Grid realisticDoseGrid() {
         Grid g;
         g.setDimensions(256, 256, 101);          // nz legitimately differs from nx/ny
@@ -401,60 +399,61 @@ protected:
     }
 };
 
-TEST_F(PhaseSpaceReferenceGridGuard, RejectsNonSquareInPlaneExtent) {
-    writeTwoPhotons();
+TEST_F(PhaseSpaceReferenceAnisotropicGrid, ScoresATrueChordOnAnAnisotropicInPlaneGrid) {
+    // Both in-plane index axes differ in count and in size, so their physical extents differ too.
+    // Index 0 is 5 voxels of 2 mm and runs along LPS y; index 1 is 7 voxels of 3 mm along LPS x.
+    // The beam travels along LPS y, so the chord is the index-0 extent, 10 mm, in 5 slabs of 2 mm.
+    const size_t nx = 5, ny = 7, nz = 5;
+    const double sp0 = 2.0, sp1 = 3.0, sp2 = 4.0;
     Grid g;
-    g.setDimensions(6, 5, 5);          // dims[0] != dims[1]
-    g.setSpacing(10.0, 10.0, 10.0);
+    g.setDimensions(nx, ny, nz);
+    g.setSpacing(sp0, sp1, sp2);
     g.setOrigin(Vec3{0.0, 0.0, 0.0});
-    auto engine = engineWith({makeSource(plan.getMachine())});
-    EXPECT_THROW(engine.calculateDoseDirect(plan, stf, patient, g, {}), std::runtime_error);
 
-    // The guard is a detector for a real shortening, not a formality: the same ray through the same
-    // grid, scored without the guard, loses a sixth of its path. chordThroughBox is the independent
-    // clipper; the traced total is what SiddonRayTracer::trace returns.
-    const Vec3 pos{15.0, -15.0, 15.0}, dir{0.0, 1.0, 0.0};
-    const Vec3 lo{0.0 - 5.0, 0.0 - 5.0, 0.0 - 5.0};
-    const Vec3 hi{5.0 * 10.0 - 5.0, 6.0 * 10.0 - 5.0, 5.0 * 10.0 - 5.0};
-    const double truth = chordThroughBox(pos, dir, lo, hi, 1000.0);
-    EXPECT_NEAR(truth, 60.0, 1e-9);
+    const Vec3 pos{0.0, -20.0, 0.0}, rayDir{0.0, 1.0, 0.0};
+    // chordThroughBox takes an LPS box, and the origin is the centre of voxel (0,0,0): LPS x
+    // carries index 1, LPS y carries index 0, LPS z carries index 2.
+    const Vec3 lo{-0.5 * sp1, -0.5 * sp0, -0.5 * sp2};
+    const Vec3 hi{(ny - 0.5) * sp1, (nx - 0.5) * sp0, (nz - 0.5) * sp2};
+    const double truth = chordThroughBox(pos, rayDir, lo, hi, 1000.0);
+    ASSERT_NEAR(truth, nx * sp0, 1e-12);
+
+    const RayTraceResult trace =
+        SiddonRayTracer::trace(pos, {pos[0], pos[1] + 1000.0, pos[2]}, g, nullptr);
     double traced = 0.0;
-    for (const double l : SiddonRayTracer::trace(pos, {pos[0], pos[1] + 1000.0, pos[2]},
-                                                 g, nullptr).intersectionLengths) {
-        traced += l;
+    for (const double l : trace.intersectionLengths) traced += l;
+    EXPECT_NEAR(traced, truth, 1e-9);
+    EXPECT_EQ(trace.voxelIndices.size(), nx);
+
+    writePhaseSpacePair(dir, "synthetic", {
+        {1, 2.0f, 0.0f, 0.0f, 20.0f, 0.0f, 0.0f},
+    }, 1, 0);
+    auto source = makeSource(plan.getMachine());
+    auto engine = engineWith({source});
+
+    DoseMatrix dose;
+    ASSERT_NO_THROW(dose = engine.calculateDoseDirect(plan, stf, patient, g, {}));
+    ASSERT_EQ(dose.size(), nx * ny * nz);
+
+    double total = 0.0;
+    for (size_t v = 0; v < dose.size(); ++v) total += dose.data()[v];
+    double expected = 0.0;
+    int64_t crossing = 0;
+    for (const auto& p : source->getData().particles()) {
+        if (p.type != ParticleType::Photon) continue;
+        const double chord = chordThroughBox(p.position, p.direction, lo, hi, 1000.0);
+        if (chord <= 0.0) continue;
+        expected += p.weight * p.energy * chord;
+        ++crossing;
     }
-    EXPECT_NEAR(traced, 50.0, 1e-9);
-    EXPECT_LT(traced, truth - 1.0) << "the tracer no longer truncates: delete the guard";
+    ASSERT_GT(crossing, 0);
+    EXPECT_NEAR(total * sp0 * sp1 * sp2, expected, 1e-6 * expected);
 }
 
-TEST_F(PhaseSpaceReferenceGridGuard, RejectsAnisotropicInPlaneSpacing) {
-    writeTwoPhotons();
-    Grid g;
-    g.setDimensions(5, 5, 5);
-    g.setSpacing(10.0, 5.0, 10.0);     // spacing[0] != spacing[1]
-    g.setOrigin(Vec3{0.0, 0.0, 0.0});
-    auto engine = engineWith({makeSource(plan.getMachine())});
-    EXPECT_THROW(engine.calculateDoseDirect(plan, stf, patient, g, {}), std::runtime_error);
-
-    const Vec3 pos{10.0, -15.0, 15.0}, dir{0.0, 1.0, 0.0};
-    const Vec3 lo{0.0 - 2.5, 0.0 - 5.0, 0.0 - 5.0};
-    const Vec3 hi{5.0 * 5.0 - 2.5, 5.0 * 10.0 - 5.0, 5.0 * 10.0 - 5.0};
-    const double truth = chordThroughBox(pos, dir, lo, hi, 1000.0);
-    EXPECT_NEAR(truth, 50.0, 1e-9);
-    double traced = 0.0;
-    for (const double l : SiddonRayTracer::trace(pos, {pos[0], pos[1] + 1000.0, pos[2]},
-                                                 g, nullptr).intersectionLengths) {
-        traced += l;
-    }
-    EXPECT_NEAR(traced, 25.0, 1e-9);
-    EXPECT_LT(traced, truth - 1.0) << "the tracer no longer truncates: delete the guard";
-}
-
-TEST_F(PhaseSpaceReferenceGridGuard, SpacingClauseIsNotRedundantWithTheExtentClause) {
-    // The clip box is not the only thing the transposition breaks: the PLANE ENUMERATION also uses
-    // the transposed spacing, so slab widths are wrong even when the physical in-plane extents are
-    // EQUAL. dims 5x10 with spacing 10x5 spans 50 mm along both LPS y and LPS x, so dims[0] !=
-    // dims[1] is the only thing the extent clause could catch here - and the path is still short.
+TEST_F(PhaseSpaceReferenceAnisotropicGrid, EqualInPlaneExtentsWithTransposedSpacingScoreEveryPlane) {
+    // dims 5x10 with spacing 10x5 spans 50 mm along both LPS y and LPS x, so the clip box cannot
+    // be the only thing at stake: the plane enumeration has to step by each index axis's own
+    // spacing. The beam runs along LPS y, which is 5 planes of 10 mm.
     Grid g;
     g.setDimensions(5, 10, 5);
     g.setSpacing(10.0, 5.0, 10.0);
@@ -462,33 +461,65 @@ TEST_F(PhaseSpaceReferenceGridGuard, SpacingClauseIsNotRedundantWithTheExtentCla
     ASSERT_EQ(g.getDimensions()[0] * g.getSpacing()[0],
               g.getDimensions()[1] * g.getSpacing()[1]) << "in-plane extents must be equal";
 
-    const Vec3 pos{10.0, -15.0, 15.0}, dir{0.0, 1.0, 0.0};
-    const Vec3 lo{0.0 - 2.5, 0.0 - 5.0, 0.0 - 5.0};
-    const Vec3 hi{10.0 * 5.0 - 2.5, 5.0 * 10.0 - 5.0, 5.0 * 10.0 - 5.0};
-    const double truth = chordThroughBox(pos, dir, lo, hi, 1000.0);
-    EXPECT_NEAR(truth, 50.0, 1e-9);
+    const Vec3 pos{10.3, -40.0, 17.0}, rayDir{0.0, 1.0, 0.0};
+    const Vec3 lo{-2.5, -5.0, -5.0}, hi{47.5, 45.0, 45.0};
+    const double truth = chordThroughBox(pos, rayDir, lo, hi, 1000.0);
+    ASSERT_NEAR(truth, 50.0, 1e-9);
 
+    const RayTraceResult trace =
+        SiddonRayTracer::trace(pos, {pos[0], pos[1] + 1000.0, pos[2]}, g, nullptr);
     double traced = 0.0;
-    for (const double l : SiddonRayTracer::trace(pos, {pos[0], pos[1] + 1000.0, pos[2]},
-                                                 g, nullptr).intersectionLengths) {
-        traced += l;
+    for (const double l : trace.intersectionLengths) traced += l;
+    EXPECT_NEAR(traced, truth, 1e-9);
+    EXPECT_EQ(trace.voxelIndices.size(), 5u);
+}
+
+TEST_F(PhaseSpaceReferenceAnisotropicGrid, ScoresATrueChordUnderANonDefaultImageOrientation) {
+    // A 20 degree couch tilt. The direction matrix is orthonormal but NOT symmetric, so a tracer
+    // that projects onto its rows instead of its columns scores a different path here; an axial or
+    // 90-degree grid cannot tell the two apart. The chord is taken from the oracle rather than
+    // chordThroughBox because a tilted grid's box is not axis-aligned in LPS.
+    const size_t nx = 5, ny = 7, nz = 5;
+    const double sp0 = 2.0, sp1 = 3.0, sp2 = 4.0;
+    Grid g;
+    g.setDimensions(nx, ny, nz);
+    g.setSpacing(sp0, sp1, sp2);
+    g.setOrigin(Vec3{0.0, 0.0, 0.0});
+    g.setImageOrientation({1, 0, 0, 0, 0.93969262078590843, 0.34202014332566871});
+
+    writePhaseSpacePair(dir, "synthetic", {
+        {1, 2.0f, 0.0f, 0.0f, 20.0f, 0.0f, 0.0f},
+    }, 1, 0);
+    auto source = makeSource(plan.getMachine());
+    auto engine = engineWith({source});
+
+    DoseMatrix dose;
+    ASSERT_NO_THROW(dose = engine.calculateDoseDirect(plan, stf, patient, g, {}));
+    ASSERT_EQ(dose.size(), nx * ny * nz);
+
+    double total = 0.0;
+    for (size_t v = 0; v < dose.size(); ++v) total += dose.data()[v];
+    double expected = 0.0;
+    int64_t crossing = 0;
+    for (const auto& p : source->getData().particles()) {
+        if (p.type != ParticleType::Photon) continue;
+        const Vec3 end = {p.position[0] + p.direction[0] * 3000.0,
+                          p.position[1] + p.direction[1] * 3000.0,
+                          p.position[2] + p.direction[2] * 3000.0};
+        double chord = 0.0;
+        for (const tests::OracleCrossing& c : tests::oracleCrossings(p.position, end, g))
+            chord += c.length;
+        if (chord <= 0.0) continue;
+        expected += p.weight * p.energy * chord;
+        ++crossing;
     }
-    EXPECT_NEAR(traced, 45.0, 1e-9);
-    EXPECT_LT(traced, truth - 1.0);
+    ASSERT_GT(crossing, 0);
+    EXPECT_NEAR(total * sp0 * sp1 * sp2, expected, 1e-6 * expected);
 }
 
-TEST_F(PhaseSpaceReferenceGridGuard, RejectsNonDefaultImageOrientation) {
-    writeTwoPhotons();
-    Grid g = makeGrid();
-    g.setImageOrientation({0, 1, 0, 1, 0, 0});   // in-plane axes swapped away from the default
-    auto engine = engineWith({makeSource(plan.getMachine())});
-    EXPECT_THROW(engine.calculateDoseDirect(plan, stf, patient, g, {}), std::runtime_error);
-}
-
-TEST_F(PhaseSpaceReferenceGridGuard, AcceptsARealisticDoseGridShape) {
+TEST_F(PhaseSpaceReferenceAnisotropicGrid, AcceptsARealisticDoseGridShape) {
     // Square in plane with a different z extent and z spacing: the shape a 512x512 CT produces once
-    // the dose grid is coarser along the slice axis. If the guard rejected this it would reject
-    // every real patient.
+    // the dose grid is coarser along the slice axis.
     writeTwoPhotons();
     const Grid g = realisticDoseGrid();
     auto engine = engineWith({makeSource(plan.getMachine())});
@@ -497,7 +528,7 @@ TEST_F(PhaseSpaceReferenceGridGuard, AcceptsARealisticDoseGridShape) {
     EXPECT_GT(dose.getMax(), 0.0);
 }
 
-TEST_F(PhaseSpaceReferenceGridGuard, DifferentZExtentDoesNotTruncateThePath) {
+TEST_F(PhaseSpaceReferenceAnisotropicGrid, DifferentZExtentDoesNotTruncateThePath) {
     // A square-in-plane grid with fewer slices along z. The beam runs along LPS y (grid index 0),
     // so the z extent must not shorten it: the scored integral still equals E times the true
     // 50 mm chord.
@@ -582,11 +613,10 @@ TEST_F(PhaseSpaceReferenceScoring, DensityIsReadFromTheClampedNearEdge) {
     EXPECT_NE(dose.at(0, 1, 1), wrongFarEdge);
 }
 
-TEST_F(PhaseSpaceReferenceGridGuard, AcceptsASquareGridWithAnAsymmetricOrigin) {
-    // The tracer's clip box and its bounds check both use origin[axis], so the origin cancels for a
-    // grid the guard accepts: the scored path is the true chord no matter where the grid sits. That
-    // cancellation is the easiest thing for a future reader to get wrong about this guard, so it is
-    // frozen here at an origin that is symmetric about nothing.
+TEST_F(PhaseSpaceReferenceAnisotropicGrid, AcceptsASquareGridWithAnAsymmetricOrigin) {
+    // The tracer's clip box and its bounds check both use the same origin[axis], so the origin
+    // cancels: the scored path is the true chord no matter where the grid sits. It is frozen here
+    // at an origin that is symmetric about nothing.
     //
     // Grid placement is constrained by two things besides asymmetry: the jaw filter keeps records
     // whose projection lands within +-200 mm of the beam axis, and the axis itself (isocenter at the

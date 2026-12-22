@@ -26,6 +26,10 @@ RayTraceResult SiddonRayTracer::trace(
 
     if (d12 < 1e-10) return result;
 
+    // docs/dose.md, "Index axes and dose grids": index axis a, not LPS axis a.
+    const Vec3 indexAxis[3] = {grid.getColumnDirection(), grid.getRowDirection(),
+                               grid.getSliceDirection()};
+
     // Grid plane positions (boundaries of voxels)
     // Plane i is at origin[d] + (i - 0.5) * spacing[d] for i = 0..N
     // Or equivalently: first plane at origin - spacing/2, last at origin + (N-0.5)*spacing
@@ -43,13 +47,17 @@ RayTraceResult SiddonRayTracer::trace(
     alphas.reserve(nx + ny + nz + 6);
 
     for (int axis = 0; axis < 3; ++axis) {
+        const Vec3& u = indexAxis[axis];
         size_t N = dims[axis];
         double sp = spacing[axis];
-        double orig = origin[axis];
-        double d = dir[axis];
-        double s = source[axis];
+        double orig = dot(u, origin);
+        double d = dot(u, dir);
+        double s = dot(u, source);
 
-        if (std::abs(d) < 1e-12) continue; // Ray parallel to this axis
+        // A ray parallel to this axis is not tested for containment here: a segment that starts
+        // outside the extent is dropped by the per-voxel bounds check further down, which is the
+        // only thing keeping an out-of-range index out of the result.
+        if (std::abs(d) < 1e-12) continue;
 
         // First and last planes
         double planeFirst = orig - sp * 0.5;
@@ -94,8 +102,8 @@ RayTraceResult SiddonRayTracer::trace(
         }
     }
 
-    if (alphas.empty()) return result;
-
+    // alphas can legitimately be empty: a segment can be inside the index box while crossing none
+    // of its interior planes. The clipped interval below is still the scored path.
     // Add alphaMin and alphaMax
     alphas.push_back(alphaMin);
     alphas.push_back(alphaMax);

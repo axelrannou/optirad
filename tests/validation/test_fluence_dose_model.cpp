@@ -14,6 +14,7 @@
 #include "optimization/ObjectiveBuilder.hpp"
 #include "dose/CudaRayTracer.hpp"
 #include "dose/SiddonRayTracer.hpp"
+#include "../RayTracerOracle.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1143,10 +1144,13 @@ TEST(CudaFluenceTest, WaterCubeDoseAndBixelGradientMatchCpu) {
 #endif
 }
 
-TEST(CudaRayTracerTest, MatchesCpuOnNonuniformDensityAndNoncubicGrid) {
+TEST(CudaRayTracerTest, MatchesCpuAndOracleOnNonuniformDensityAndNoncubicGrid) {
 #ifndef OPTIRAD_HAS_CUDA
     GTEST_SKIP() << "CUDA backend not compiled";
 #else
+    // An in-plane anisotropic grid: index 0 and index 1 differ in both count and size, so a tracer
+    // that clips or enumerates against the wrong axis cannot agree with the geometry here even
+    // while agreeing with the other tracer.
     Grid grid;
     grid.setDimensions(19, 23, 17);
     grid.setSpacing(2.0, 3.0, 4.0);
@@ -1161,7 +1165,11 @@ TEST(CudaRayTracerTest, MatchesCpuOnNonuniformDensityAndNoncubicGrid) {
         const auto actual = tracer.depths(source, targets);
         for (size_t ray = 0; ray < targets.size(); ++ray) {
             const auto cpu = SiddonRayTracer::traceRadDepth(source, targets[ray], grid, density.data());
+            const double expected = oracleMidpointDepth(source, targets[ray], grid, density.data());
             EXPECT_NEAR(actual[ray], cpu.empty() ? 0.0 : cpu.back().second, 1e-7) << "ray " << ray;
+            EXPECT_NEAR(actual[ray], expected, 1e-7) << "ray " << ray << " (GPU vs geometry)";
+            EXPECT_NEAR(cpu.empty() ? 0.0 : cpu.back().second, expected, 1e-7)
+                << "ray " << ray << " (CPU vs geometry)";
         }
     }
 #endif
